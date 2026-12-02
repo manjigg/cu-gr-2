@@ -283,11 +283,7 @@ std::set<Edges> PatternSearch::paths(GRPoint a,GRPoint b,bool detours,PathCache*
     }
     return out;
 }
-struct ProjectedTopology {
-    std::map<XY,std::vector<int>> projection;
-    std::map<XY,std::set<XY>> adjacent;
-};
-static std::shared_ptr<const ProjectedTopology> projectTopology(const RoutingGraph& g,int net) {
+std::shared_ptr<const ProjectedTopology> projectTopology(const RoutingGraph& g,int net) {
     const auto& pins=g.terminals(net);
     if(pins.empty()) throw std::invalid_argument("Cannot route an empty physical terminal set");
     auto output=std::make_shared<ProjectedTopology>();

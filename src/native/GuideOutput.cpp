@@ -8,7 +8,7 @@ static std::ofstream outputFile(const std::string& dir,const std::string& name) 
     os.open(dir+"/"+name);
     return os;
 }
-Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const std::string& dir) {
+Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const std::string& dir,const std::vector<bool>* selected) {
     auto top=outputFile(dir,"top.guide"),bottom=outputFile(dir,"bottom.guide");
     auto hbt=outputFile(dir,"hbt_assignment.tsv"),components=outputFile(dir,"components.jsonl");
     auto treeLog=outputFile(dir,"route_edges.tsv");
@@ -20,6 +20,7 @@ Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const 
     std::set<int> usedSites;
     int pinArea=0,wireArea=0;
     for(const auto& net:g.model.nets) {
+        if(selected && !selected->at(net.id)) continue;
         const auto& tree=routes.at(net.id);
         std::map<GRPoint,std::vector<Edge>> adj;
         adj[tree.root];

@@ -84,7 +84,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         vertexIndex.insert({boostBox(q,q),int(indexPoints.size())});indexPoints.push_back(p);
     };
     indexVertex(tree.root);
-    const bool cached=graph.model.config.value("routing_mode",std::string("exact"))=="fast" &&
+    const bool cached=(graph.jdagMode() || graph.model.config.value("routing_mode",std::string("exact"))=="fast") &&
                       graph.model.config.value("enable_maze_workspace",true);
     thread_local MazeWorkspace workspace;
     Demand treeDemand;
@@ -135,6 +135,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         // 任何边的代价至少是其 bonded L1 位移乘 distancePrice，
         // 包含两侧网格错位导致的 HBT 格中心跳跃。到目标包围盒的距离是一致下界。
         auto remaining=[&](GRPoint p) {
+            if(graph.jdagMode() && !graph.model.config.value("jdag_maze_astar",false)) return 0.;
             auto xy=graph.center(p);int64_t distance=0;
             for(int a:{0,1}) distance+=std::max<int64_t>({0,lo[a]-xy[a],xy[a]-hi[a]});
             return distance*graph.minimumCostPerBondDbu()+layerBound[graph.stateIndex(p)];
@@ -237,7 +238,7 @@ Routes SparseMaze::seed(int stride,bool allowDieDetour) const {
     const auto& pins=graph.terminals(net);
     if(pins.empty()) throw std::invalid_argument("Empty net");
     const auto& cfg=graph.model.config;
-    const bool window=cfg.value("routing_mode",std::string("exact"))=="fast" && cfg.value("enable_bounded_maze",true);
+    const bool window=(graph.jdagMode() || cfg.value("routing_mode",std::string("exact"))=="fast") && cfg.value("enable_bounded_maze",true);
     while(true) {
         for(auto source:pins.front()) {
             Route tree{source,{}};
@@ -254,6 +255,7 @@ Routes SparseMaze::seed(int stride,bool allowDieDetour) const {
 Routes SparseMaze::candidates(int stride,bool allowDieDetour) const {
     auto found=seed(stride,allowDieDetour);
     if(found.empty()) return {};
+    if(graph.jdagMode()) return found;
     try {Measured refine(Timing::MazeRefine);return PatternSearch(graph,net,time).refineMaze(found.front(),view);}
     catch(const SearchTimeout&) {
         if(graph.model.config.value("routing_mode",std::string("exact"))=="exact") throw;

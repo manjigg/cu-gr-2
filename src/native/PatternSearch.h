@@ -24,7 +24,11 @@ public:
     void check() const;
 };
 using Routes=std::vector<Route>;
-struct ProjectedTopology;
+struct ProjectedTopology {
+    std::map<XY,std::vector<int>> projection;
+    std::map<XY,std::set<XY>> adjacent;
+};
+std::shared_ptr<const ProjectedTopology> projectTopology(const RoutingGraph&,int net);
 struct FastPatternCache {
     std::shared_ptr<const ProjectedTopology> topology;
 };

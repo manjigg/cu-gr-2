@@ -35,8 +35,12 @@ GRPoint singletonAccess(const std::vector<std::vector<GRPoint>>& pins) {
     throw std::invalid_argument("Physical terminals cannot connect without an edge");
 }
 
-Json replay(const MultiDieDesign& model,std::istream& input) {
+Json replay(const MultiDieDesign& model,std::istream& input,const std::set<int>* selected,bool overflow) {
     RoutingGraph graph(model);
+    if(overflow) {
+        if(!graph.jdagMode()) throw std::invalid_argument("Overflow replay requires the explicit JDAG mode");
+        graph.capacityPolicy(CapacityPolicy::JDAGIntermediate);
+    }
     std::string header;
     std::getline(input,header);
     if(header!="net_id\ttype\tsite_id\td0\tl0\tx0\ty0\td1\tl1\tx1\ty1\twire_um")
@@ -45,6 +49,10 @@ Json replay(const MultiDieDesign& model,std::istream& input) {
     bool more=nextRecord(input,row);
     uint64_t dbu[2]={},vias[2]={},hbt=0,nets=0,terms=0;
     for(const auto& n:model.nets) {
+        if(selected && !selected->count(n.id)) {
+            if(more && row.net==n.id) throw std::invalid_argument("Edges for a declared unrouted net");
+            continue;
+        }
         Route tree{{0,0,0},{}};
         while(more && row.net==n.id) {
             if(!tree.edges.insert(row.edge).second) throw std::invalid_argument("Duplicate physical edge");
@@ -84,10 +92,11 @@ Json replay(const MultiDieDesign& model,std::istream& input) {
     }
     if(occupied!=hbt) throw std::logic_error("HBT physical identity mismatch");
     auto entries=graph.demand().size();
-    for(auto it=model.nets.rbegin();it!=model.nets.rend();++it) graph.release(it->id);
+    for(auto it=model.nets.rbegin();it!=model.nets.rend();++it)
+        if(!selected || selected->count(it->id)) graph.release(it->id);
     if(!graph.demand().empty()) throw std::logic_error("Demand remains after reverse replay");
     Json report;
-    report["nets"]=nets;report["physical_pins"]=terms;report["unconnected_nets"]=0;
+    report["nets"]=nets;report["physical_pins"]=terms;report["unconnected_nets"]=model.nets.size()-nets;
     report["via_by_die"]={vias[0],vias[1]};report["hbt_count"]=occupied;
     report["via_capacity_violations"]=viaBad;report["hbt_violations"]=hbtBad;
     report["wire_overflow_by_die"]={over[0],over[1]};report["max_wire_overflow_by_die"]={peak[0],peak[1]};
@@ -103,13 +112,27 @@ Json replay(const MultiDieDesign& model,std::istream& input) {
 }
 
 int main(int argc,char** argv) try {
-    if(argc!=4) throw std::invalid_argument("Usage: native_replay manifest.json route_edges.tsv new-report.json");
+    if(argc!=4 && argc!=6) throw std::invalid_argument("Usage: native_replay manifest.json edges.tsv new-report.json [--jdag-intermediate net_methods.tsv]");
     if(std::ifstream(argv[3])) throw std::invalid_argument("Replay output already exists");
     Parameters params(argc,argv);
     native3d::MultiDieDesign model(params,argv[1]);
     std::ifstream input(argv[2]);
     if(!input) throw std::runtime_error("Cannot open routed edge table");
-    auto result=replay(model,input);
+    std::set<int> selected;
+    if(argc==6) {
+        if(std::string(argv[4])!="--jdag-intermediate") throw std::invalid_argument("Unknown replay policy");
+        std::ifstream methods(argv[5]);std::string row;std::getline(methods,row);
+        if(row!="net_id\tmethod\treason") throw std::invalid_argument("Invalid net-method header");
+        int expected=0;
+        while(std::getline(methods,row)) {
+            std::istringstream fields(row);int id;std::string method;
+            if(!(fields>>id>>method) || id!=expected++ || id<0 || size_t(id)>=model.nets.size())
+                throw std::invalid_argument("Invalid net-method inventory");
+            if(method!="unrouted") selected.insert(id);
+        }
+        if(size_t(expected)!=model.nets.size()) throw std::invalid_argument("Incomplete net-method inventory");
+    }
+    auto result=replay(model,input,argc==6?&selected:nullptr,argc==6);
     std::ofstream output;
     output.exceptions(std::ios::badbit|std::ios::failbit);
     output.open(argv[3]);output<<result.dump(2)<<'\n';output.close();

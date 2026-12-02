@@ -64,15 +64,28 @@ class ResourceReadView {
     PreparedRoute old;
     PreparedRoute provisional;
 };
+enum class CapacityPolicy { LegacyStrict, JDAGIntermediate, JDAGFinalStrict };
 class RoutingGraph {
 public:
     explicit RoutingGraph(const MultiDieDesign&);
+    void capacityPolicy(CapacityPolicy policy) { policyMode=policy; }
+    CapacityPolicy capacityPolicy() const { return policyMode; }
+    bool jdagMode() const { return jdag; }
+    bool capacityAllows(Resource id,double demand) const;
+    bool physicalEdge(int net,const Edge& edge) const { return allowed(net,edge); }
+    bool strictAvailable(const RouteResourceSummary&,const ResourceReadView* view=nullptr) const;
+    double overflowSquared(const Demand* addition=nullptr,const ResourceReadView* view=nullptr) const;
+    double overflowSquaredDelta(const PreparedRoute& old,const PreparedRoute& next) const;
+    double searchCost(const RouteResourceSummary&) const;
+    void updateJdagPrices(double step);
+
     const MultiDieDesign& model;
     std::map<int,Site> sites;
     int cell(int d,int axis,int64_t local) const;
     XY center(GRPoint p) const;
     std::vector<Edge> seedLanding(int net,XY target,const Edges& chosen,const std::set<int>& excluded = {}) const;
     std::vector<const Site*> sitesNearRegion(XY low,XY high,size_t count) const;
+    std::vector<const Site*> sitesNearRegionFiltered(XY low,XY high,XY boxLow,XY boxHigh,size_t count) const;
     double singleHbtLowerBound(GRPoint a,GRPoint b,const Edge& landing) const;
     double landingRisk(const Edge&,const ResourceReadView* view=nullptr) const;
     std::vector<Edge> neighbors(GRPoint p,int net) const;
@@ -121,6 +134,8 @@ public:
     double minimumCostPerBondDbu() const {return distancePrice;}
     const std::set<int>& landingLines(int die,int axis) const {return siteLines[die][axis];}
 private:
+    bool jdag=false;
+    CapacityPolicy policyMode=CapacityPolicy::LegacyStrict;
     struct Footprint {
         double demand;
         bool low,high;

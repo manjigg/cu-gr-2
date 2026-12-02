@@ -21,7 +21,8 @@ XY RoutingGraph::center(GRPoint p) const {
 }
 RoutingGraph::RoutingGraph(const MultiDieDesign& m):model(m) {
     const auto& j=m.config;
-    indexOwners=j.value("enable_failure_driven_repair",false);
+    jdag=j.value("routing_mode",std::string("exact"))=="f2f_jdag";
+    indexOwners=jdag || j.value("enable_failure_driven_repair",false);
     const auto& b=j.at("bonding");
     coupled=j.value("enable_hbt_footprint",false);
     if(j.value("enable_hbt_access_model",false)) accessWeight=weight(j,"hbt_access_weight");
@@ -337,6 +338,16 @@ std::vector<const Site*> RoutingGraph::sitesNearRegion(XY low,XY high,size_t cou
         result.push_back(&sites.at(it->second));
     return result;
 }
+std::vector<const Site*> RoutingGraph::sitesNearRegionFiltered(XY low,XY high,XY boxLow,XY boxHigh,size_t count) const {
+    std::vector<const Site*> result;
+    if(!count || boxLow[0]>boxHigh[0] || boxLow[1]>boxHigh[1]) return result;
+    auto bound=[](int64_t x){return DBU(std::max<int64_t>(INT_MIN,std::min<int64_t>(INT_MAX,x)));};
+    const boostBox target(boostPoint(bound(low[0]),bound(low[1])),boostPoint(bound(high[0]),bound(high[1])));
+    const boostBox box(boostPoint(bound(boxLow[0]),bound(boxLow[1])),boostPoint(bound(boxHigh[0]),bound(boxHigh[1])));
+    auto predicate=bgi::intersects(box) && bgi::nearest(target,std::min(count,siteIndex.size()));
+    for(auto it=siteIndex.qbegin(predicate);it!=siteIndex.qend();++it) result.push_back(&sites.at(it->second));
+    return result;
+}
 double RoutingGraph::singleHbtLowerBound(GRPoint a,GRPoint b,const Edge& h) const {
     const GRPoint u=a.dieIdx?h.b:h.a,v=a.dieIdx?h.a:h.b;
     const auto pa=center(a),pb=center(b),pu=center(u),pv=center(v);
@@ -531,7 +542,7 @@ bool RoutingGraph::available(int net,const Edges& edges,const ResourceReadView* 
     std::vector<int> chosen;
     if(!collectHbtSites(net,edges,chosen) || !availableSites(chosen,releasedSites(view),view)) return false;
     for(const auto& r:resources(edges)) {
-        if(r.second+externalDemand(r.first,view)>capacity(r.first)+1e-12) return false;
+        if(!capacityAllows(r.first,r.second+externalDemand(r.first,view))) return false;
     }
     return true;
 }
@@ -541,7 +552,7 @@ bool RoutingGraph::available(const RouteResourceSummary& prepared,const Resource
     if(prepared.graph!=this) throw std::invalid_argument("Route summary belongs to another resource graph");
     if(!availableSites(prepared.sites,releasedSites(view),view)) return false;
     for(const auto& r:prepared.demand) {
-        if(r.second+externalDemand(r.first,view)>capacity(r.first)+1e-12) return false;
+        if(!capacityAllows(r.first,r.second+externalDemand(r.first,view))) return false;
     }
     return true;
 }
@@ -570,7 +581,7 @@ bool RoutingGraph::evaluateIncrement(int net,const std::vector<Edge>& parent,con
 }
 bool RoutingGraph::scoreCompact(const std::vector<Edge>& edges,const Demand& demand,PathQuality& quality,const ResourceReadView* view) const {
     for(const auto& r:demand) {
-        if(r.second+externalDemand(r.first,view)>capacity(r.first)+1e-12) return false;
+        if(!capacityAllows(r.first,r.second+externalDemand(r.first,view))) return false;
     }
     quality.cost=baseCost(edges,demand);
     for(const auto& r:demand) quality.cost+=extraPrice(r.first,r.second);
@@ -592,7 +603,7 @@ bool RoutingGraph::extendPath(int net,const Edges& path,Edges& tree,Demand& dema
     for(const auto& r:increase) {
         const auto local=demand.find(r.first);
         const double total=r.second+(local==demand.end()?0.:local->second)+externalDemand(r.first,view);
-        if(total>capacity(r.first)+1e-12) return false;
+        if(!capacityAllows(r.first,total)) return false;
     }
     tree.insert(added.begin(),added.end());
     for(const auto& r:increase) demand[r.first]+=r.second;
@@ -604,7 +615,7 @@ double RoutingGraph::baseCost(const Range& edges,const Demand& demand) const {
     double value=0;
     for(const auto& edge:edges)
         value+=edge.type==GREdgeType::WIRE?wireWeight*wireUm(edge):edge.type==GREdgeType::VIA?viaWeight:hbtWeight;
-    for(const auto& r:demand) value+=resourcePrice(r.first,capacity(r.first),r.second);
+    if(!jdag) for(const auto& r:demand) value+=resourcePrice(r.first,capacity(r.first),r.second);
     return value;
 }
 double RoutingGraph::cost(const Edges& edges) const {
@@ -640,6 +651,17 @@ void RoutingGraph::priceBlockedRequests(const std::map<Resource,unsigned>& reque
     }
 }
 double RoutingGraph::stepCost(int net,const Edge& edge,const ResourceReadView* view) const {
+    if(jdag) {
+        checkView(net,view);
+        if(!allowed(net,edge) || !available(net,{edge},view)) return std::numeric_limits<double>::infinity();
+        const auto demand=resources({edge});
+        double value=edge.type==GREdgeType::WIRE?wireWeight*wireUm(edge):
+                     edge.type==GREdgeType::VIA?viaWeight:hbtWeight;
+        for(const auto& item:demand) if(location(item.first).type!=GREdgeType::HBT)
+            value+=extraPrice(item.first,item.second);
+        return value;
+    }
+
     checkView(net,view);
     Measured measured(Timing::StepCost);
     const auto inf=std::numeric_limits<double>::infinity();
@@ -828,8 +850,10 @@ bool RoutingGraph::replaceGroup(const std::vector<int>& ids,const std::vector<Pr
     if(std::adjacent_find(sites.begin(),sites.end())!=sites.end() || !availableSites(sites,releasedSites(&view))) return false;
     for(const auto& r:view.old->demand) additions.emplace(r.first,0.);
     for(auto& r:additions) {
+        const bool removedOnly=r.second==0;
         r.second+=externalDemand(r.first,&view);
-        if(r.second>capacity(r.first)+1e-12) return false;
+        if(!capacityAllows(r.first,r.second) &&
+           !(jdag && policyMode==CapacityPolicy::JDAGFinalStrict && removedOnly && r.second>=-1e-12)) return false;
     }
     index.reserve();
     std::vector<Resource> inserted;
@@ -878,6 +902,10 @@ bool RoutingGraph::replacePrepared(int net,const PreparedRoute& prepared) {
     if(!owner) throw std::logic_error("Replacement by non-owner");
     if(!prepared || prepared->graph!=this || prepared->net!=net)
         throw std::invalid_argument("Invalid route summary for replacement");
+    if(jdag && policyMode==CapacityPolicy::JDAGFinalStrict) {
+        const auto view=readView(net);
+        if(!available(*prepared,&view)) return false;
+    }
     if(!availableSites(prepared->sites,&owner->sites)) return false;
     // 两个摘要都按资源 ID 排序。合并时先对新旧差量作全量预检，再发布变化。
     std::vector<std::pair<Resource,double>> updates;
@@ -892,7 +920,8 @@ bool RoutingGraph::replacePrepared(int net,const PreparedRoute& prepared) {
         double total=occupied==used.end()?0:occupied->second;
         if(total+1e-12<old) throw std::logic_error("Invalid replacement ledger");
         total=total-old+next;
-        if(total>capacity(id)+1e-12) return false;
+        if(!capacityAllows(id,total) &&
+           !(jdag && policyMode==CapacityPolicy::JDAGFinalStrict && next==0 && total>=-1e-12)) return false;
         updates.emplace_back(id,std::abs(total)<1e-12?0.:total);
     }
     OwnerEdit index(*this);index.change(net,owner,prepared);index.reserve();
@@ -976,6 +1005,76 @@ void RoutingGraph::captureCongestion() {
                     if(grid.getEdge(l,x,y).getResource()<1)
                         congestionView[d][dir][x][y]=true;
         }
+    }
+}
+}
+
+namespace native3d {
+bool RoutingGraph::capacityAllows(Resource id,double amount) const {
+    const double cap=capacity(id);
+    if(!std::isfinite(amount) || amount < -1e-12) return false;
+    if(jdag && amount>1e-12 && cap<=0) return false;
+    return jdag && policyMode==CapacityPolicy::JDAGIntermediate && location(id).type!=GREdgeType::HBT
+        ? true : amount<=cap+1e-12;
+}
+bool RoutingGraph::strictAvailable(const RouteResourceSummary& summary,const ResourceReadView* view) const {
+    checkView(summary.net,view);
+    if(summary.graph!=this || !availableSites(summary.sites,releasedSites(view),view)) return false;
+    for(const auto& r:summary.demand)
+        if(r.second+externalDemand(r.first,view)>capacity(r.first)+1e-12) return false;
+    return true;
+}
+double RoutingGraph::searchCost(const RouteResourceSummary& summary) const {
+    if(summary.graph!=this) throw std::invalid_argument("Foreign route summary");
+    double value=summary.cost();
+    for(const auto& item:summary.resources()) if(location(item.first).type!=GREdgeType::HBT)
+        value+=extraPrice(item.first,item.second);
+    return value;
+}
+double RoutingGraph::overflowSquared(const Demand* addition,const ResourceReadView* view) const {
+    double result=0;
+    if(!addition && !view) {
+        for(const auto& item:used) {
+            const double over=std::max(0.,item.second-capacity(item.first));
+            result+=over*over;
+        }
+        return result;
+    }
+    std::set<Resource> keys;
+    for(const auto& item:used) keys.insert(item.first);
+    if(addition) for(const auto& item:*addition) keys.insert(item.first);
+    for(auto id:keys) {
+        const double extra=addition && addition->count(id)?addition->at(id):0;
+        const double over=std::max(0.,externalDemand(id,view)+extra-capacity(id));
+        result+=over*over;
+    }
+    return result;
+}
+double RoutingGraph::overflowSquaredDelta(const PreparedRoute& old,const PreparedRoute& next) const {
+    if(!next || next->graph!=this || (old && (old->graph!=this || old->net!=next->net)))
+        throw std::invalid_argument("Incompatible overflow replacement summaries");
+    Demand delta(next->resources().begin(),next->resources().end());
+    if(old) for(const auto& r:old->resources()) delta[r.first]-=r.second;
+    double result=0;
+    for(const auto& r:delta) {
+        if(r.second==0) continue;
+        const auto at=used.find(r.first);
+        const double before=at==used.end()?0:at->second;
+        const double cap=capacity(r.first);
+        const double a=std::max(0.,before-cap),b=std::max(0.,before+r.second-cap);
+        result+=b*b-a*a;
+    }
+    return result;
+}
+void RoutingGraph::updateJdagPrices(double step) {
+    if(!jdag || !std::isfinite(step) || step<=0) throw std::invalid_argument("Invalid JDAG price step");
+    std::set<Resource> keys;
+    for(const auto& item:used) keys.insert(item.first);
+    for(const auto& item:dynamicPrice) keys.insert(item.first);
+    for(auto id:keys) if(location(id).type!=GREdgeType::HBT) {
+        const auto it=used.find(id);
+        const double next=std::max(0.,extraPrice(id)+step*((it==used.end()?0:it->second)-capacity(id)));
+        if(next) dynamicPrice[id]=next;else dynamicPrice.erase(id);
     }
 }
 }

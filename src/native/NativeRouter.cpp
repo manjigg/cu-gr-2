@@ -5,6 +5,7 @@
 #include "SparseMaze.h"
 #include "SeedTopology.h"
 #include "Profile.h"
+#include "F2FJDAG.h"
 #include <boost/filesystem.hpp>
 #include <sys/resource.h>
 
@@ -64,6 +65,10 @@ int GlobalRouter::route(native3d::MultiDieDesign& model,const std::string& outpu
     fs::current_path(working);
     const auto stages=requestedStages(model.config);
     const auto method=model.config.value("routing_mode",std::string("exact"));
+    if(method=="f2f_jdag") {
+        report["initialization_seconds"]=std::chrono::duration<double>(Clock::now()-begin).count();
+        return routeF2fJDAG(graph,stages,report,output);
+    }
     if(method!="exact" && method!="fast") throw std::invalid_argument("Unknown routing mode: "+method);
     if(method=="exact" && (model.config.value("optimization_mode",std::string("baseline"))!="baseline" ||
         model.config.count("hbt_budget"))) throw std::invalid_argument("Global HBT budget and joint updates require fast mode");
