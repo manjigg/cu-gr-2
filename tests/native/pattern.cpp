@@ -1,6 +1,7 @@
 #include "native/SparseMaze.h"
 #include "native/BranchRepair.h"
 #include "native/ConflictOptimizer.h"
+#include "native/SeedTopology.h"
 #include "gr/PatternRoute.h"
 using namespace native3d;
 int main(int argc,char** argv) {
@@ -31,6 +32,19 @@ int main(int argc,char** argv) {
         return 0;
     }
     PatternRoute::readFluteLUT();
+    for(int n=0;n<int(model.nets.size());++n) {
+        const auto reference=initialCandidates(graph,n,time);
+        PreparedRoute prepared;
+        const auto reused=initialCandidates(graph,n,time,&prepared);
+        if(reference.size()!=reused.size() || bool(prepared)!=!reused.empty()) return 1;
+        for(size_t i=0;i<reference.size();++i)
+            if(reference[i].root!=reused[i].root || reference[i].edges<reused[i].edges || reused[i].edges<reference[i].edges) return 1;
+        if(prepared) {
+            const auto full=graph.prepareRoute(n,reused.front());
+            if(prepared->cost()!=full->cost() || prepared->resources()!=full->resources() ||
+               prepared->wirelength()!=full->wirelength() || prepared->vias()!=full->vias() || prepared->hbtSites()!=full->hbtSites()) return 1;
+        }
+    }
     std::vector<Routes> pool;
     for(int n=0;n<int(model.nets.size());++n) pool.push_back(PatternSearch(graph,n,time).enumerate(false));
     const auto best=selectRoutes(graph,pool,time);
@@ -78,6 +92,11 @@ int main(int argc,char** argv) {
         {graph.prepareRoute(1,direct)}};
     for(int n=0;n<2;++n) graph.commitPrepared(n,contenders[n][0]);
     const auto conflict=buildConflictGroups(graph,contenders,4,0.5);
+    model.config["enable_conflict_resource_index"]=false;
+    const auto referenceConflict=buildConflictGroups(graph,contenders,4,0.5);
+    model.config["enable_conflict_resource_index"]=true;
+    if(conflict.groups!=referenceConflict.groups || conflict.prices!=referenceConflict.prices ||
+       conflict.contested!=referenceConflict.contested) return 1;
     if(conflict.groups!=std::vector<std::vector<int>>{{0,1}} || conflict.contested==0 || conflict.prices.empty()) return 1;
     for(int n=0;n<2;++n) graph.release(n);
     const auto local=selectLocal(graph,conflict.groups[0],contenders,time);

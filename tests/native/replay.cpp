@@ -44,11 +44,12 @@ Json replay(const MultiDieDesign& model,std::istream& input) {
     Record row{-1,Edge({0,0,0},{0,0,0},GREdgeType::WIRE),0};
     bool more=nextRecord(input,row);
     uint64_t dbu[2]={},vias[2]={},hbt=0,nets=0,terms=0;
+    double objective=0;
     for(const auto& n:model.nets) {
         Route tree{{0,0,0},{}};
         while(more && row.net==n.id) {
             if(!tree.edges.insert(row.edge).second) throw std::invalid_argument("Duplicate physical edge");
-            // graph.commit 将检查首尾点、类型、硬容量及所有真实终端。
+            // prepareRoute/commitPrepared check endpoints, types, hard capacity and real terminals.
             if(!graph.validPoint(row.edge.a) || !graph.validPoint(row.edge.b))
                 throw std::invalid_argument("Invalid physical endpoint");
             if(row.edge.type==GREdgeType::WIRE) {
@@ -65,7 +66,11 @@ Json replay(const MultiDieDesign& model,std::istream& input) {
             more=nextRecord(input,row);
         }
         tree.root=tree.edges.empty()?singletonAccess(graph.terminals(n.id)):tree.edges.begin()->a;
-        try {graph.commit(n.id,tree);}
+        try {
+            const auto prepared=graph.prepareRoute(n.id,tree);
+            graph.commitPrepared(n.id,prepared);
+            objective+=prepared->cost();
+        }
         catch(const std::exception& e) {throw std::runtime_error("Replaying net "+std::to_string(n.id)+": "+e.what());}
         ++nets;terms+=graph.terminals(n.id).size();
     }
@@ -87,6 +92,7 @@ Json replay(const MultiDieDesign& model,std::istream& input) {
     for(auto it=model.nets.rbegin();it!=model.nets.rend();++it) graph.release(it->id);
     if(!graph.demand().empty()) throw std::logic_error("Demand remains after reverse replay");
     Json report;
+    report["objective"]=objective;
     report["nets"]=nets;report["physical_pins"]=terms;report["unconnected_nets"]=0;
     report["via_by_die"]={vias[0],vias[1]};report["hbt_count"]=occupied;
     report["via_capacity_violations"]=viaBad;report["hbt_violations"]=hbtBad;

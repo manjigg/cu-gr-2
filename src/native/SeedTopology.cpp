@@ -12,17 +12,19 @@ struct Components {
     void merge(int u,int v) {parent[find(u)]=find(v);}
 };
 }
-Routes initialCandidates(const RoutingGraph& graph,int net,const Deadline& time) {
+Routes initialCandidates(const RoutingGraph& graph,int net,const Deadline& time,PreparedRoute* prepared) {
+    if(prepared) prepared->reset();
     const auto& pins=graph.terminals(net);
     const int count=pins.size();
     if(!count) return {};
     PatternSearch pattern(graph,net,time);
     if(graph.model.nets[net].localNet[0]<0 || graph.model.nets[net].localNet[1]<0)
-        return pattern.localSeed();
+        return pattern.localSeed(prepared);
     Measured measured(Timing::CrossDieSeed);
     std::vector<XY> xy;
     for(const auto& p:pins) xy.push_back(graph.center(p.front()));
     Routes candidates;
+    std::vector<PreparedRoute> summaries;
     auto realize=[&](Components parts,const std::vector<std::tuple<int,int,Edge>>& crossings) {
         std::map<int,std::vector<std::vector<GRPoint>>> local;
         for(int i=0;i<count;++i) local[parts.find(i)].push_back(pins[i]);
@@ -39,7 +41,17 @@ Routes initialCandidates(const RoutingGraph& graph,int net,const Deadline& time)
             if(component.first==parts.find(0)) route.root=tree.front().root;
             route.edges.insert(tree.front().edges.begin(),tree.front().edges.end());
         }
-        try {graph.validate(net,route);} catch(const std::invalid_argument&) {return;}
+        PreparedRoute summary;
+        try {
+            if(prepared) {
+                summary=graph.prepareRoute(net,route);
+                if(!graph.available(*summary)) return;
+            } else graph.validate(net,route);
+        } catch(const std::invalid_argument&) {return;}
+        if(prepared) {
+            summaries.push_back(summary);
+            if(candidates.empty()) *prepared=std::move(summary);
+        }
         candidates.push_back(std::move(route));
     };
     // 单 HBT 的可行初解，凸区域由所有真实端点的逐轴中位数给出。
@@ -49,7 +61,7 @@ Routes initialCandidates(const RoutingGraph& graph,int net,const Deadline& time)
         int d=pins[i].front().dieIdx;
         if(first[d]<0) first[d]=i;else single.merge(first[d],i);
     }
-    if(first[0]<0 || first[1]<0) return pattern.localSeed();
+    if(first[0]<0 || first[1]<0) return pattern.localSeed(prepared);
     std::vector<unsigned> weights;
     for(const auto& p:pins) weights.push_back(graph.l1Weight(p.front().dieIdx));
     auto region=weightedMedianRegion(xy,weights);
@@ -178,7 +190,15 @@ Routes initialCandidates(const RoutingGraph& graph,int net,const Deadline& time)
             if(!candidates.empty()) break;
         }
     }
-    std::sort(candidates.begin(),candidates.end(),[&](const Route& a,const Route& b) {
+    if(prepared && !candidates.empty()) {
+        // There are at most two seed candidates (single landing and Prim).
+        // Preserve the original strict-cost comparison and equal-cost order.
+        if(candidates.size()>2) throw std::logic_error("Unexpected seed candidate count");
+        if(candidates.size()==2 && summaries[1]->cost()<summaries[0]->cost()) {
+            std::swap(candidates[0],candidates[1]);std::swap(summaries[0],summaries[1]);
+        }
+        *prepared=summaries.front();
+    } else std::sort(candidates.begin(),candidates.end(),[&](const Route& a,const Route& b) {
         return graph.cost(a.edges)<graph.cost(b.edges);
     });
     return candidates;

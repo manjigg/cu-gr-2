@@ -33,7 +33,7 @@ public:
     PatternSearch(const RoutingGraph& graph,int net,const Deadline& time):g(graph),net(net),time(time) {}
     Routes enumerate(bool detours) const;
     Routes enumerateFast(bool detours,FastPatternCache& cache) const;
-    Routes localSeed() const;
+    Routes localSeed(PreparedRoute* prepared=nullptr) const;
     Routes localSeed(const std::vector<std::vector<GRPoint>>& pins) const;
     Routes refineMaze(const Route&,const ResourceReadView* view=nullptr) const;
     std::set<Edges> localPaths(GRPoint a,GRPoint b,const ResourceReadView* view=nullptr) const;

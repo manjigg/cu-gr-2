@@ -3,17 +3,24 @@
 #include <numeric>
 
 namespace native3d {
-ConflictGroups buildConflictGroups(const RoutingGraph& graph,const std::vector<std::vector<PreparedRoute>>& byNet,
-                                   size_t maxGroup,double step) {
+template<bool indexed>
+static ConflictGroups buildGroups(const RoutingGraph& graph,const std::vector<std::vector<PreparedRoute>>& byNet,
+                                 size_t maxGroup,double step) {
     struct Entry {
         std::vector<int> users;
         double active=0,potential=0,projectedDelta=0;
     };
-    std::map<Resource,Entry> demand;
+    using Index=typename std::conditional<indexed,std::unordered_map<Resource,Entry>,std::map<Resource,Entry>>::type;
+    Index demand;
+    std::vector<Resource> ordered;
     for(size_t id=0;id<byNet.size();++id) if(byNet[id].size()>1) {
         for(size_t i=1;i<byNet[id].size();++i) for(const auto& r:byNet[id][i]->resources())
-            demand[r.first];
+            if(demand.emplace(r.first,Entry{}).second) ordered.push_back(r.first);
     }
+    // Lookups dominate the scans of all incumbent resources. Hash indexing is
+    // local to this call; canonical resource order still controls grouping and
+    // price insertion, including floating sums and union-find tie decisions.
+    std::sort(ordered.begin(),ordered.end());
     for(size_t id=0;id<byNet.size();++id) {
         const auto& candidates=byNet[id];
         if(candidates.empty()) continue;
@@ -45,7 +52,8 @@ ConflictGroups buildConflictGroups(const RoutingGraph& graph,const std::vector<s
         for(int id:ids) parent[root(id)]=root(ids.front());
     };
     ConflictGroups result;
-    for(const auto& r:demand) {
+    for(Resource key:ordered) {
+        const auto& r=*demand.find(key);
         const auto loc=graph.location(r.first);
         const auto actual=graph.demand().find(r.first);
         const double used=actual==graph.demand().end()?0.:actual->second;
@@ -74,6 +82,18 @@ ConflictGroups buildConflictGroups(const RoutingGraph& graph,const std::vector<s
             auto first=ids.begin()+start,last=ids.begin()+std::min(ids.size(),start+maxGroup);
             if(last-first>=2) result.groups.emplace_back(first,last);
         }
+    }
+    return result;
+}
+
+ConflictGroups buildConflictGroups(const RoutingGraph& graph,const std::vector<std::vector<PreparedRoute>>& byNet,
+                                   size_t maxGroup,double step) {
+    const bool indexed=graph.model.config.value("enable_conflict_resource_index",true);
+    auto result=indexed?buildGroups<true>(graph,byNet,maxGroup,step):buildGroups<false>(graph,byNet,maxGroup,step);
+    if(graph.model.config.value("verify_conflict_resource_index",false)) {
+        const auto reference=indexed?buildGroups<false>(graph,byNet,maxGroup,step):buildGroups<true>(graph,byNet,maxGroup,step);
+        if(result.groups!=reference.groups || result.prices!=reference.prices || result.contested!=reference.contested)
+            throw std::logic_error("Conflict resource index changed groups or prices");
     }
     return result;
 }

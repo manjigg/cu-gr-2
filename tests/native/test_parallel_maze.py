@@ -32,6 +32,17 @@ with TemporaryDirectory() as temp:
             verified = check(manifest,dest)
             assert verified['hbt_count'] == 2
             stats = json.loads((dest/'routing_statistics.json').read_text())
+            profile = json.loads((dest/'profile.json').read_text())
+            if threads == 1:
+                stage = stats['stages'][0]
+                assert 'serial_maze' in stage and 'parallel_maze' not in stage
+                assert stage['accepted_nets'] == 2
+                assert profile['worker_modules']['stage_3_maze']['calls'] == 0
+                ledger = dest/'ledger.json'
+                subprocess.run([binary.parent/'native_replay',manifest,dest/'route_edges.tsv',ledger],
+                               check=True,stdout=subprocess.DEVNULL)
+                assert json.loads(ledger.read_text())['resource_keys_after_release'] == 0
+                continue
             stage = stats['stages'][0]['parallel_maze']
             if guided:
                 assert stage['resource_conflict_rejections'] == 0 and stage['conflict_deferrals'] > 0, stage
@@ -40,7 +51,6 @@ with TemporaryDirectory() as temp:
                 assert stage['resource_conflict_rejections'] >= 1 and stage['retry_count'] >= 1, stage
             assert stage['accepted'] == 2 and stage['maze_worker_cpu_seconds'] >= 0
             assert 1 <= stage['actual_workers'] <= threads
-            profile = json.loads((dest/'profile.json').read_text())
             assert profile['worker_modules']['stage_3_maze']['calls'] == stage['maze_tasks']
             assert profile['counters']['astar_expanded_nodes'] == stage['astar_expanded_nodes']
             ledger = dest/'ledger.json'

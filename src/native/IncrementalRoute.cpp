@@ -127,7 +127,9 @@ Json optimizeConflicts(IncumbentSolution& solution) {
         choices[id].push_back(old.summary);
         for(const auto& route:old.alternatives) choices[id].push_back(graph.prepareRoute(id,route));
     }
+    const auto buildStart=Clock::now();
     const auto conflict=buildConflictGroups(graph,choices,maxGroup,step);
+    const double buildSeconds=std::chrono::duration<double>(Clock::now()-buildStart).count();
     if(cfg.value("enable_dynamic_pricing",true)) graph.searchPrices(conflict.prices);
     size_t changed=0,attempted=0,completed=0,visited=0;
     size_t regenerated=0,maxWorkers=1;
@@ -213,7 +215,7 @@ Json optimizeConflicts(IncumbentSolution& solution) {
     } catch(const SearchTimeout&) {
         // 已接受的分量保留，未开始的分量继续使用原有可行树。
     }
-    return {{"groups",conflict.groups.size()},{"groups_attempted",attempted},{"groups_completed",completed},
+    return {{"groups",conflict.groups.size()},{"groups_attempted",attempted},{"groups_completed",completed},{"group_build_seconds",buildSeconds},
             {"contested_resources",conflict.contested},{"priced_resources",conflict.prices.size()},
             {"nets_changed",changed},{"visited",visited},{"regenerated_candidates",regenerated},{"workers",maxWorkers}};
 }
@@ -258,7 +260,9 @@ IncrementalResult routeIncrementally(RoutingGraph& graph,const std::vector<int>&
                     ++attempted;
                     MeasuredNet measureNet(id,NetMethod::Seed);
                     const auto begin=Clock::now();
-                    auto candidates=initialCandidates(graph,id,budget);
+                    PreparedRoute summary;
+                    auto candidates=initialCandidates(graph,id,budget,
+                        cfg.value("enable_seed_summary_reuse",true)?&summary:nullptr);
                     if(candidates.empty()) {
                         Profile::retry();
                         MeasuredNet maze(id,NetMethod::Maze);
@@ -270,7 +274,7 @@ IncrementalResult routeIncrementally(RoutingGraph& graph,const std::vector<int>&
                     if(candidates.empty()) {
                         ++incumbent.current[id].failures;
                     } else {
-                        auto summary=graph.prepareRoute(id,candidates.front());
+                        if(!summary) summary=graph.prepareRoute(id,candidates.front());
                         incumbent.publish(id,std::move(candidates.front()),std::move(summary));
                         if(candidates.size()>1) {
                             auto& stored=incumbent.current[id].alternatives;
@@ -340,7 +344,7 @@ IncrementalResult routeIncrementally(RoutingGraph& graph,const std::vector<int>&
                 report["maze_memory_policy"]={{"rss_before_stage3_kb",usage.ru_maxrss},{"worker_reserve_kb",reserve},
                     {"fraction",fraction},{"worker_limit",workers},{"serial_fallback",serialMemory}};
             }
-            if(parallel && !serialMemory) {
+            if(parallel && !serialMemory && workers>1) {
                 parallelMaze=routeMazeBatches(incumbent,priority,budget,stride,netSeconds,workers);
                 attempted=parallelMaze.at("maze_tasks").get<size_t>();
                 accepted=parallelMaze.at("accepted").get<size_t>();

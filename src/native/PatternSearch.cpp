@@ -66,10 +66,17 @@ std::set<Edges> PatternSearch::localPaths(GRPoint a,GRPoint b,const ResourceRead
     }
     return results;
 }
-Routes PatternSearch::localSeed() const {
+Routes PatternSearch::localSeed(PreparedRoute* prepared) const {
+    if(prepared) prepared->reset();
     auto r=localSeed(g.terminals(net));
     if(!r.empty()) {
-        try {g.validate(net,r.front());} catch(const std::invalid_argument&) {return {};}
+        try {
+            if(prepared) {
+                auto summary=g.prepareRoute(net,r.front());
+                if(!g.available(*summary)) return {};
+                *prepared=std::move(summary);
+            } else g.validate(net,r.front());
+        } catch(const std::invalid_argument&) {return {};}
     }
     return r;
 }
