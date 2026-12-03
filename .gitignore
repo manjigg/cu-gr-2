@@ -15,4 +15,8 @@ benchmarks_old
 results-3D
 change3dResultsOne
 benchmarksProbefore
-
+build-baseline-3d
+build-jdag
+build-new3d
+build-timeopt
+result-3
