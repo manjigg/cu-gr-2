@@ -74,13 +74,16 @@ def main():
     args.final.mkdir(parents=True, exist_ok=True)
     selection = {
         "algorithm": "F2F-JDAG",
-        "policy": "routable CUGR weights; portal width 32 for <=100000 global nets, otherwise 16; identical DP/stages/fallback/validation",
+        "policy": "routable CUGR weights; portal width 32 for <=100000 global nets, otherwise 16; identical DP/stages/fallback/validation; per-design stage budgets are search limits recorded in each manifest and config",
         "weights": {"wire_um": 1.0, "via": 1.0, "hbt": 4.0, "congestion": 1.0, "overflow": 1.0},
         "git_commit": os.popen("git rev-parse HEAD").read().strip(),
         "binary": str(args.binary),
         "binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
         "cases": selected,
     }
+    assembly_path = args.round16 / "assembly.json"
+    if assembly_path.exists():
+        selection["large_assembly"] = json.loads(assembly_path.read_text())
     (args.final / "final_selection.json").write_text(json.dumps(selection, indent=2) + "\n")
     # Summaries must cover all seven selected cases, not one partial round.
     here = Path(__file__).resolve().parent

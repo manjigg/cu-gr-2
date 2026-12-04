@@ -219,3 +219,11 @@ high-fanout restricted candidate fallback, the strict overflow repair, and the
 same validation.  Per-benchmark stage budgets are search limits recorded in the
 final `final_selection.json` and each benchmark manifest.  They are not
 objective weights.
+
+A concrete search-limit effect appears on `bp`: with a 200/40/150 s budget, 16
+cross-die nets of 538-543 pins remained unrouted; the high-fanout candidate
+fallback also failed on them.  With a 400/80/300 s budget and no change to the
+weights, DP, portal width, or fallback, the native Stage 3 sparse maze routed
+all 16 nets and the run finished with zero unrouted nets and zero overflow.
+The fallback was not invoked in that run.  This is reported as a search-budget
+result, not as evidence that the fallback is unnecessary in general.

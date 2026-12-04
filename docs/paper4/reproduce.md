@@ -105,8 +105,13 @@ not per-benchmark weight choices.  The selected global runs are
 (large designs):
 
 ```bash
+python3 scripts/paper4/assemble_large.py result-3/paper4/roundD16final \
+    --jpegencode result-3/paper4/roundD16/jpegencode \
+    --ariane result-3/paper4/roundD16/ariane \
+    --bp result-3/paper4/roundD16e/bp
+
 python3 scripts/paper4/publish_final.py \
-    result-3/paper4/roundD32 result-3/paper4/roundD16 \
+    result-3/paper4/roundD32 result-3/paper4/roundD16final \
     result-3/paper4/final --binary build-paper4/route
 
 python3 scripts/paper4/run_detail_batch.py \
