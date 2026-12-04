@@ -31,6 +31,8 @@
 | Detail-routing DEF derivation | `scripts/paper4/detail.py`, `derive` |
 | OpenDB conductor audit | `scripts/paper4/native_geometry.py` |
 | Joint cross-die connectivity | `scripts/paper4/native_joint.py`, `verify_routes` |
+| Final source assembly and selection | `scripts/paper4/assemble_large.py`, `publish_final.py` |
+| Final provenance check | `scripts/paper4/verify_final_provenance.py` |
 
 ## Provenance of reused infrastructure
 
