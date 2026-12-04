@@ -134,8 +134,8 @@ def main():
             "both_better_count": sum(1 for r in complete
                                      if (r["wl_change_pct"] or 0) < 0 and (r["hbt_change_pct"] or 0) < 0),
             "q_norm": mean([r["q_norm"] for r in complete]),
-            "rt_4x_count": sum(1 for r in complete if (r["rt_ratio"] or 0) <= 4),
-            "rt_5x_count": sum(1 for r in complete if (r["rt_ratio"] or 0) <= 5),
+            "rt_4x_count": sum(1 for r in complete if r["rt_ratio"] is not None and r["rt_ratio"] <= 4),
+            "rt_5x_count": sum(1 for r in complete if r["rt_ratio"] is not None and r["rt_ratio"] <= 5),
         }
     else:
         summary = {"cases": 0}
