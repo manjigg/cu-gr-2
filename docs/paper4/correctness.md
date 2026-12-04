@@ -93,9 +93,19 @@ only through the two endpoints of the same physical HBT site.  A case passes
 only if both dies have zero DRC, the design is routed, both geometry audits
 pass, and every global net is one connected conductor component.
 
-The completed Round 1 results are recorded in
-`result-3/paper4detail/round1/summary.md`.  Values are reported as measured;
-missing or failed cases remain `MISSING`/`FAILED`, never zero.
+The completed small-design final results are:
+
+| Benchmark | Total WL (um) | Total vias | HBTs | Total DRC | Joint |
+| --- | ---: | ---: | ---: | ---: | --- |
+| aes | 151,806 | 125,207 | 408 | 0 | passed |
+| tinyRocket | 328,884 | 207,489 | 1,971 | 0 | passed |
+| ethmac | 395,738 | 217,541 | 3,835 | 0 | passed |
+| mor1kx | 1,343,689 | 560,316 | 4,714 | 0 | passed |
+
+The four cases use the final `roundD32` guides.  The large-design
+(`roundD16`/fallback-budget) results are recorded only after their TritonRoute
+and joint checks complete.  Values are reported as measured; missing or failed
+cases remain `MISSING`/`FAILED`, never zero.
 
 ## 6. Legacy 2D regression
 
@@ -109,8 +119,10 @@ The original single-die flow was smoke-tested on
 
 Exit code 0 and a nonempty guide were produced; the log and guide SHA-256 are in
 `result-3/paper4/correctness_tests/legacy_2d_regression.log` and
-`legacy_2d_guide.sha256`.  The F2F-JDAG path does not call the legacy
-single-die topology optimizers.
+`legacy_2d_guide.sha256`.  The final binary was re-smoked in
+`legacy_2d_regression_final.log` and reproduced the same guide SHA-256
+`4e6238fc...1804`.  The F2F-JDAG path does not call the legacy single-die
+topology optimizers.
 
 ## 7. Input integrity
 
