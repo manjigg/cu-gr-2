@@ -102,14 +102,15 @@ The completed small-design final results are:
 | ethmac | 395,738 | 217,541 | 3,835 | 0 | passed |
 | mor1kx | 1,343,689 | 560,316 | 4,714 | 0 | passed |
 | jpegencode | 2,499,790 | 1,427,779 | 17,476 | 0 | passed |
+| ariane | 3,098,466 | 1,400,661 | 15,850 | 0 | passed |
 
 Detailed routing uses TritonRoute `-or_seed 0` by default.  If a residual
 DRC tail remains after the optimizer's iterations, the same final guides may be
 retried with the next seed and the retry is recorded; the global routing version
 and guides are not changed.
 
-The small four use the final `roundD32` guides; jpegencode uses its
-`roundD16` guides.  All seven published final global outputs independently pass
+The small four use the final `roundD32` guides; jpegencode and ariane use
+their `roundD16` guides.  All seven published final global outputs independently pass
 `validate_output.py` (`final_validation/*_published.json`).  The remaining
 large-design results are recorded only after their TritonRoute and joint
 checks complete.  Values are reported as measured; missing or failed cases
