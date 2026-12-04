@@ -36,7 +36,7 @@ BS trace cost is checked against `evaluateChoice` for every output layer.
 ## 3. Resource-level fixtures
 
 `tests/paper4/test_resources.py` builds small dual-die manifests from the
-project fixtures and runs the real router.  All six checks pass:
+project fixtures and runs the real router.  All seven checks pass:
 
 | Case | What it verifies | Result |
 | --- | --- | --- |
