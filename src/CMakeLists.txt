@@ -36,7 +36,23 @@ set(CMAKE_CXX_FLAGS  "${CMAKE_CXX_FLAGS} -Werror=return-type")
 # Check Dependencies #
 ######################
 set(Boost_USE_STATIC_LIBS ON)
-find_package(Boost COMPONENTS system filesystem program_options REQUIRED)
+find_package(Boost COMPONENTS system filesystem program_options serialization REQUIRED)
+
+# Native dual-die F2F-JDAG support.  The object model snapshot used to import
+# each die in an isolated child process requires Boost.Serialization.
+option(CUGR_NATIVE_3D "Build the native dual-die F2F-JDAG router" ON)
+if(CUGR_NATIVE_3D)
+    add_definitions(-DCUGR_NATIVE_3D)
+    execute_process(COMMAND git rev-parse HEAD
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        OUTPUT_VARIABLE CUGR_JDAG_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    if(NOT CUGR_JDAG_COMMIT)
+        set(CUGR_JDAG_COMMIT "unknown")
+    endif()
+    add_definitions(-DCUGR_JDAG_COMMIT="${CUGR_JDAG_COMMIT}")
+    add_definitions(-DCUGR_FLUTE_LUT="${PATH_FLUTE}")
+endif()
 # find_package(Threads)
 
 ###############
@@ -98,3 +114,23 @@ target_link_libraries(route def)
 # Boost
 target_include_directories(route PUBLIC ${Boost_INCLUDE_DIR})
 target_link_libraries(route ${Boost_LIBRARIES})
+
+#################
+# Paper 4 tests #
+#################
+if(CUGR_NATIVE_3D)
+    include(CTest)
+    if(BUILD_TESTING)
+        add_executable(paper4_dp_equivalence
+            ../tests/paper4/dp_equivalence.cpp
+            native/UnifiedLayerDP.cpp)
+        target_include_directories(paper4_dp_equivalence PRIVATE ${PATH_CUGR})
+        add_test(NAME paper4_dp_equivalence COMMAND paper4_dp_equivalence)
+        add_executable(paper4_dp_microbench
+            ../tests/paper4/dp_microbench.cpp
+            native/UnifiedLayerDP.cpp)
+        target_include_directories(paper4_dp_microbench PRIVATE ${PATH_CUGR})
+        add_test(NAME paper4_dp_microbench
+            COMMAND paper4_dp_microbench ${CMAKE_BINARY_DIR}/paper4_dp_microbench.csv)
+    endif()
+endif()

@@ -51,6 +51,7 @@ struct Parameters {
     std::string lef_file;
     std::string def_file;
     std::string out_file;
+    std::string native_design;
     int threads = 1;
     // 
     const double weight_wire_length = 0.5;
@@ -78,7 +79,10 @@ struct Parameters {
             exit(1);
         }
         for (int i = 1; i < argc; i++) {
-            if (strcmp(argv[i], "-lef") == 0) {
+            if (strcmp(argv[i], "-native") == 0) {
+                if (++i >= argc) throw std::invalid_argument("Missing -native manifest");
+                native_design = argv[i];
+            } else if (strcmp(argv[i], "-lef") == 0) {
                 lef_file = argv[++i];
             } else if (strcmp(argv[i], "-def") == 0) {
                 def_file = argv[++i];

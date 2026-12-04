@@ -1,0 +1,1150 @@
+#include "JdagRouter.h"
+#include "FluteTopology.h"
+#include "GuideOutput.h"
+#include "SparseMaze.h"
+#include "MedianRegion.h"
+#include "gr/PatternRoute.h"
+#include <chrono>
+#include <fstream>
+#include <numeric>
+#include <sys/resource.h>
+#include <unordered_map>
+#include <boost/filesystem.hpp>
+
+namespace native3d {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using Key = std::array<int, 6>;
+
+double secondsSince(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+struct Accumulator {
+    double& target;
+    Clock::time_point start = Clock::now();
+    explicit Accumulator(double& value) : target(value) {}
+    ~Accumulator() { target += secondsSince(start); }
+};
+
+double positive(const Json& cfg, const char* key, double fallback) {
+    const double value = cfg.value(key, fallback);
+    if (!std::isfinite(value) || value <= 0)
+        throw std::invalid_argument(std::string("Invalid ") + key);
+    return value;
+}
+
+struct Counters {
+    size_t dagNodes = 0, dagEdges = 0, dagStreams = 0;
+    size_t portalVisited = 0, portalIncluded = 0, portalTruncations = 0;
+    size_t intervalNodes = 0, bsNodes = 0, naiveNodes = 0, singleStreamNodes = 0;
+    size_t dpFallbacks = 0, dpIntervals = 0, dpMaskUpdates = 0;
+    size_t dpCalls = 0, dpSuccess = 0, dpFailed = 0, dpTimeout = 0;
+    size_t dagAttempts = 0, dagWorkLimit = 0;
+    size_t stage2Attempts = 0, stage2Accepted = 0;
+    size_t stage3Attempts = 0, stage3Accepted = 0;
+    size_t mazeTimeouts = 0;
+    size_t traceFailures = 0, validationFailures = 0, highFanoutAccepted = 0;
+    double attachSeconds = 0, dpCoreSeconds = 0;
+    size_t streamDistribution[65] = {0};
+    std::map<std::string, size_t> fallbackReasons;
+};
+
+struct NetState {
+    Route route{{0, 0, 0}, {}};
+    PreparedRoute prepared;
+    std::shared_ptr<const ProjectedTopology> topology;
+    std::string method = "unrouted";
+    std::string reason;
+    std::set<int> blockers;
+    double proxy = jdag::infinity;
+};
+
+struct DagSolution {
+    Route route{{0, 0, 0}, {}};
+    double proxy = jdag::infinity;
+    std::vector<int> hbtSites;
+    bool solved = false;
+};
+
+// A single-net solver over one frozen resource snapshot.  Resource prices are
+// read once through edgeCost() and remain fixed during the entire DAG DP.
+class JdagSolver {
+public:
+    JdagSolver(const RoutingGraph& graph, int net, const ResourceReadView* view,
+               const Deadline& deadline, const jdag::Options& options,
+               Counters& counters)
+        : graph(graph), net(net), view(view), deadline(deadline),
+          options(options), counters(counters) {
+        bottom = bottomLayerCount(graph);
+        top = int(graph.model.dies[1]->grid.getNumLayers());
+        layers = bottom + top;
+        interface = bottom - 1;
+    }
+
+    DagSolution solve(const PortalDAG& dag) {
+        this->dag = &dag;
+        choices.assign(dag.nodes.size(), {});
+        predecessor.assign(dag.nodes.size(), {});
+        attachments.assign(dag.nodes.size(), {});
+        for (size_t id = 0; id < dag.nodes.size(); ++id) {
+            deadline.check();
+            solveNode(int(id));
+        }
+        DagSolution result;
+        int root = -1, rootLayer = -1;
+        double best = jdag::infinity;
+        for (int candidate : dag.roots) {
+            for (int k = 0; k < layers; ++k) {
+                const auto& choice = choices[candidate][k];
+                if (choice.cost < best) {
+                    best = choice.cost;
+                    root = candidate;
+                    rootLayer = k;
+                }
+            }
+        }
+        if (root < 0 || !std::isfinite(best)) return result;
+        const int die = dieOfUnified(graph, rootLayer);
+        GRPoint point = dag.nodes[root].point[die];
+        point.layerIdx = localOfUnified(graph, rootLayer);
+        result.route.root = point;
+        result.proxy = best;
+        std::set<int> sites;
+        trace(root, rootLayer, result.route.edges, sites);
+        result.hbtSites.assign(sites.begin(), sites.end());
+        result.solved = true;
+        return result;
+    }
+
+private:
+    const RoutingGraph& graph;
+    int net;
+    const ResourceReadView* view;
+    const Deadline& deadline;
+    const jdag::Options& options;
+    Counters& counters;
+    int bottom = 0, top = 0, layers = 0, interface = -1;
+    const PortalDAG* dag = nullptr;
+    std::vector<std::vector<jdag::Choice>> choices;
+    std::vector<std::vector<std::vector<int>>> predecessor;
+    std::vector<std::vector<int>> attachments;
+    std::unordered_map<Resource, double> edgeCache;
+    std::map<Key, double> segmentCache;
+
+    static double safeAdd(double a, double b) {
+        if (!std::isfinite(a) || !std::isfinite(b)) return jdag::infinity;
+        const double value = a + b;
+        return std::isfinite(value) ? value : jdag::infinity;
+    }
+
+    double edgeCost(const Edge& edge) {
+        const Resource id = graph.resourceId(edge);
+        const auto found = edgeCache.find(id);
+        if (found != edgeCache.end()) return found->second;
+        const double value = graph.stepCost(net, edge, view);
+        edgeCache.emplace(id, value);
+        return value;
+    }
+
+    double lineCost(GRPoint from, GRPoint to, int die, int localLayer) {
+        if (from.x == to.x && from.y == to.y) return 0.;
+        if (localLayer < 1) return jdag::infinity;
+        const Key key{{die, localLayer,
+                       std::min(from.x, to.x), std::min(from.y, to.y),
+                       std::max(from.x, to.x), std::max(from.y, to.y)}};
+        const auto cached = segmentCache.find(key);
+        if (cached != segmentCache.end()) return cached->second;
+        const auto& grid = graph.model.dies[die]->grid;
+        const int axis = int(grid.getLayerDirection(localLayer));
+        if (from[1 - axis] != to[1 - axis]) {
+            segmentCache.emplace(key, jdag::infinity);
+            return jdag::infinity;
+        }
+        double cost = 0;
+        GRPoint p = from;
+        while (p != to) {
+            deadline.check();
+            GRPoint q = p;
+            q[axis] += p[axis] < to[axis] ? 1 : -1;
+            const double step = edgeCost(Edge(p, q, GREdgeType::WIRE));
+            if (!std::isfinite(step)) {
+                cost = jdag::infinity;
+                break;
+            }
+            cost += step;
+            p = q;
+        }
+        segmentCache.emplace(key, cost);
+        return cost;
+    }
+
+    void lineEdges(GRPoint from, GRPoint to, int localLayer) {
+        if (from.x == to.x && from.y == to.y) return;
+        const int axis = int(graph.model.dies[from.dieIdx]->grid.getLayerDirection(localLayer));
+        GRPoint p = from;
+        while (p != to) {
+            GRPoint q = p;
+            q[axis] += p[axis] < to[axis] ? 1 : -1;
+            lineBuffer->insert(Edge(p, q, GREdgeType::WIRE));
+            p = q;
+        }
+    }
+
+    double verticalCost(int nodeId, int k) {
+        const auto& node = dag->nodes[nodeId];
+        if (k == interface) {
+            if (node.site < 0) return jdag::infinity;
+            const auto& site = graph.sites.at(node.site);
+            if (site.transitions.size() != 1) return jdag::infinity;
+            return edgeCost(site.transitions.front());
+        }
+        const int die = k < interface ? 0 : 1;
+        if (!node.valid[die]) return jdag::infinity;
+        const int local0 = localOfUnified(graph, k);
+        const int local1 = localOfUnified(graph, k + 1);
+        GRPoint a = node.point[die], b = a;
+        a.layerIdx = std::min(local0, local1);
+        b.layerIdx = std::max(local0, local1);
+        return edgeCost(Edge(a, b, GREdgeType::VIA));
+    }
+
+    void solveNode(int id) {
+        const auto& node = dag->nodes[id];
+        choices[id].assign(layers, jdag::Choice{});
+        for (auto& choice : choices[id]) choice.layers.assign(node.streams.size(), -1);
+        if (node.pin >= 0) {
+            for (int die : {0, 1}) {
+                if (!node.valid[die]) continue;
+                const int k = unifiedOfLocal(graph, die, node.point[die].layerIdx);
+                if (k >= 0 && k < layers) {
+                    choices[id][k].cost = 0;
+                    choices[id][k].low = choices[id][k].high = k;
+                }
+            }
+            return;
+        }
+        const int streams = int(node.streams.size());
+        if (streams < 0 || streams > 64) throw std::logic_error("Invalid stream count");
+        counters.streamDistribution[streams]++;
+
+        jdag::Problem problem;
+        problem.bottomLayers = bottom;
+        problem.topLayers = top;
+        problem.vertical.assign(layers - 1, jdag::infinity);
+        problem.layerValid.assign(layers, 0);
+        for (int k = 0; k < layers; ++k)
+            problem.layerValid[k] = node.valid[dieOfUnified(graph, k)];
+        for (int k = 0; k + 1 < layers; ++k) problem.vertical[k] = verticalCost(id, k);
+
+        problem.attach.assign(streams, std::vector<double>(layers, jdag::infinity));
+        predecessor[id].assign(streams, std::vector<int>(layers, -1));
+        const auto attachStart = Clock::now();
+        for (int stream = 0; stream < streams; ++stream) {
+            const auto& arcs = node.streams[stream];
+            for (int k = 0; k < layers; ++k) {
+                const int die = dieOfUnified(graph, k);
+                if (!node.valid[die]) continue;
+                const int local = localOfUnified(graph, k);
+                double best = jdag::infinity;
+                int bestArc = -1;
+                for (int a = 0; a < int(arcs.size()); ++a) {
+                    const DAGArc& arc = arcs[a];
+                    if (arc.die >= 0 && arc.die != die) continue;
+                    const auto& source = dag->nodes[arc.source];
+                    if (!source.valid[die]) continue;
+                    if (!std::isfinite(choices[arc.source][k].cost)) continue;
+                    GRPoint from = source.point[die], to = node.point[die];
+                    from.layerIdx = to.layerIdx = local;
+                    const double wire = lineCost(from, to, die, local);
+                    const double candidate = safeAdd(choices[arc.source][k].cost, wire);
+                    if (candidate < best) {
+                        best = candidate;
+                        bestArc = a;
+                    }
+                }
+                problem.attach[stream][k] = best;
+                predecessor[id][stream][k] = bestArc;
+            }
+        }
+        counters.attachSeconds += secondsSince(attachStart);
+        deadline.check();
+        ++counters.dpCalls;
+        const auto coreStart = Clock::now();
+        jdag::Result solved = jdag::solve(problem, options);
+        counters.dpCoreSeconds += secondsSince(coreStart);
+        counters.dpIntervals += solved.stats.intervals;
+        counters.dpMaskUpdates += solved.stats.maskUpdates;
+        if (solved.stats.used == jdag::Solver::BS) ++counters.bsNodes;
+        else if (solved.stats.used == jdag::Solver::Naive) ++counters.naiveNodes;
+        else ++counters.intervalNodes;
+        if (solved.stats.singleStream) ++counters.singleStreamNodes;
+        if (!solved.stats.fallback.empty()) {
+            ++counters.dpFallbacks;
+            ++counters.fallbackReasons[solved.stats.fallback];
+        }
+        choices[id] = std::move(solved.exposed);
+        attachments[id] = std::move(solved.attachment);
+        if (attachments[id].size() != size_t(layers) * size_t(streams))
+            throw std::logic_error("Unified DP returned an invalid flat trace");
+    }
+
+    void trace(int id, int k, Edges& output, std::set<int>& sites) {
+        deadline.check();
+        const auto& node = dag->nodes[id];
+        if (node.pin >= 0) return;
+        const auto& choice = choices[id][k];
+        if (!std::isfinite(choice.cost))
+            throw std::logic_error("Backtrack reached an unreachable state");
+        for (int q = choice.low; q < choice.high; ++q) {
+            if (q == interface) {
+                if (node.site < 0) throw std::logic_error("Vertical chain crosses the interface without a portal");
+                const auto& site = graph.sites.at(node.site);
+                if (site.transitions.size() != 1)
+                    throw std::logic_error("Portal transition is not unique");
+                output.insert(site.transitions.front());
+                sites.insert(node.site);
+                continue;
+            }
+            const int die = q < interface ? 0 : 1;
+            const int local0 = localOfUnified(graph, q);
+            const int local1 = localOfUnified(graph, q + 1);
+            GRPoint a = node.point[die], b = a;
+            a.layerIdx = std::min(local0, local1);
+            b.layerIdx = std::max(local0, local1);
+            output.insert(Edge(a, b, GREdgeType::VIA));
+        }
+        const int streamCount = int(node.streams.size());
+        for (int stream = 0; stream < streamCount; ++stream) {
+            const int q = attachments[id][size_t(k) * streamCount + stream];
+            if (q < 0) throw std::logic_error("Missing flat stream attachment");
+            const int arcIndex = predecessor[id][stream][q];
+            if (arcIndex < 0) throw std::logic_error("Missing stream predecessor trace");
+            const DAGArc& arc = node.streams[stream][arcIndex];
+            const int die = dieOfUnified(graph, q);
+            const auto& source = dag->nodes[arc.source];
+            GRPoint from = source.point[die], to = node.point[die];
+            from.layerIdx = to.layerIdx = localOfUnified(graph, q);
+            lineBuffer = &output;
+            lineEdges(from, to, localOfUnified(graph, q));
+            trace(arc.source, q, output, sites);
+        }
+    }
+
+    Edges* lineBuffer = nullptr;
+};
+
+bool normalizeRoute(const RoutingGraph& graph, int net, Route& route) {
+    std::map<GRPoint, GRPoint> parent;
+    std::function<GRPoint(GRPoint)> find = [&](GRPoint p) {
+        auto it = parent.emplace(p, p).first;
+        if (it->second != p) it->second = find(it->second);
+        return it->second;
+    };
+    std::vector<Edge> order(route.edges.begin(), route.edges.end());
+    Edges tree;
+    for (const auto& edge : order) {
+        const GRPoint a = find(edge.a), b = find(edge.b);
+        if (a == b) continue;
+        parent.emplace(a, b);
+        tree.insert(edge);
+    }
+    std::map<GRPoint, std::set<Edge>> adj;
+    adj[route.root];
+    for (const auto& edge : tree) {
+        adj[edge.a].insert(edge);
+        adj[edge.b].insert(edge);
+    }
+    // The physical tree must be a single connected component containing one
+    // access point of every original terminal.
+    std::set<GRPoint> seen{route.root};
+    std::vector<GRPoint> todo{route.root};
+    while (!todo.empty()) {
+        const GRPoint p = todo.back();
+        todo.pop_back();
+        const auto at = adj.find(p);
+        if (at == adj.end()) continue;
+        for (const auto& edge : at->second) {
+            const GRPoint q = edge.a == p ? edge.b : edge.a;
+            if (seen.insert(q).second) todo.push_back(q);
+        }
+    }
+    if (seen.size() != adj.size()) return false;
+    std::set<GRPoint> required{route.root};
+    for (const auto& terminal : graph.terminals(net)) {
+        auto hit = std::find_if(terminal.begin(), terminal.end(),
+                                [&](GRPoint p) { return adj.count(p) != 0; });
+        if (hit == terminal.end()) return false;
+        required.insert(*hit);
+    }
+    // Remove dangling non-terminal leaves left by alternative candidates.
+    std::vector<GRPoint> leaves;
+    for (const auto& entry : adj)
+        if (entry.second.size() == 1) leaves.push_back(entry.first);
+    for (size_t i = 0; i < leaves.size(); ++i) {
+        const GRPoint p = leaves[i];
+        if (required.count(p)) continue;
+        auto at = adj.find(p);
+        if (at == adj.end() || at->second.size() != 1) continue;
+        const Edge edge = *at->second.begin();
+        const GRPoint other = edge.a == p ? edge.b : edge.a;
+        tree.erase(edge);
+        adj.erase(p);
+        auto otherIt = adj.find(other);
+        if (otherIt != adj.end()) {
+            otherIt->second.erase(edge);
+            if (otherIt->second.size() == 1) leaves.push_back(other);
+        }
+    }
+    route.edges.swap(tree);
+    if (!required.empty()) route.root = *required.begin();
+    return true;
+}
+
+bool pressured(const RoutingGraph& graph, const NetState& state) {
+    if (!state.prepared) return true;
+    const auto& demand = graph.demand();
+    for (const auto& item : state.prepared->resources()) {
+        const auto at = demand.find(item.first);
+        if (at != demand.end() && at->second > graph.capacity(item.first) + 1e-12)
+            return true;
+    }
+    return false;
+}
+
+struct RouteQuality {
+    size_t unrouted = 0;
+    double overflow = 0;
+    double base = 0;
+};
+
+RouteQuality qualityOf(const RoutingGraph& graph, const std::vector<NetState>& states) {
+    RouteQuality q;
+    for (const auto& state : states) {
+        if (!state.prepared) ++q.unrouted;
+        else q.base += state.prepared->cost();
+    }
+    q.overflow = graph.overflowSquared();
+    return q;
+}
+
+}  // namespace
+
+int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
+    if (output.empty()) throw std::invalid_argument("Specify -output with a new directory");
+    const auto& cfg = model.config;
+    if (cfg.value("routing_mode", std::string("exact")) != "f2f_jdag")
+        throw std::invalid_argument("routeF2fJdag requires routing_mode=f2f_jdag");
+    if (model.parameters.threads != 1)
+        throw std::invalid_argument("F2F-JDAG formal mode is single-threaded");
+    if (cfg.value("prefer_hbt_nonincrease", false) || cfg.count("hbt_budget"))
+        throw std::invalid_argument("F2F-JDAG excludes HBT quantity protection or budget");
+    if (cfg.value("enable_hbt_footprint", false))
+        throw std::invalid_argument("F2F-JDAG does not enable coupled landing footprints");
+    boost::filesystem::create_directories(output);
+    if (!boost::filesystem::is_empty(output))
+        throw std::invalid_argument("Output directory already contains files: " + output);
+
+    Json report;
+    const auto wallStart = Clock::now();
+    double initializationSeconds = 0, dagBuildSeconds = 0, dpSeconds = 0,
+           fluteSeconds = 0, traceSeconds = 0, validationSeconds = 0,
+           commitSeconds = 0, mazeSeconds = 0, outputSeconds = 0;
+    Counters counters;
+
+    std::unique_ptr<RoutingGraph> graph;
+    {
+        Accumulator timer(initializationSeconds);
+        graph.reset(new RoutingGraph(model));
+    }
+    for (const auto& site : graph->sites) {
+        if (site.second.transitions.empty()) continue;
+        if (site.second.transitions.size() != 1)
+            throw std::invalid_argument("F2F-JDAG requires one HBT landing layer pair");
+        for (const auto& p : {site.second.transitions.front().a, site.second.transitions.front().b})
+            if (p.layerIdx + 1 != int(graph->model.dies[p.dieIdx]->grid.getNumLayers()))
+                throw std::invalid_argument("F2F-JDAG requires topmost-metal HBT landing on both dies");
+    }
+    initializeFlute();
+
+    JdagConfig config;
+    config.dp.solver = jdag::Solver::Adaptive;
+    const std::string solverName = cfg.value("dp_solver", std::string("adaptive"));
+    if (solverName == "interval") config.dp.solver = jdag::Solver::Interval;
+    else if (solverName == "bs") config.dp.solver = jdag::Solver::BS;
+    else if (solverName == "naive") config.dp.solver = jdag::Solver::Naive;
+    else if (solverName != "adaptive") throw std::invalid_argument("Unknown dp_solver");
+    config.dp.maxSubsetStates = static_cast<size_t>(
+        cfg.value("dp_max_subset_states", Json(1048576)).get<uint64_t>());
+    config.dp.maxStreamsForBS = cfg.value("dp_max_streams_bs", Json(12)).get<int>();
+    config.dp.intervalConstant = cfg.value("dp_interval_constant", 1.0);
+    config.dp.bsConstant = cfg.value("dp_bs_constant", 0.55);
+    config.portalWidth = cfg.value("jdag_portal_width", Json(4)).get<uint64_t>();
+    config.maxPortalWidth = cfg.value("jdag_max_portal_width", Json(32)).get<uint64_t>();
+    config.stage2Rounds = cfg.value("jdag_stage2_rounds", Json(3)).get<unsigned>();
+    config.stage3Rounds = cfg.value("jdag_stage3_rounds", Json(4)).get<unsigned>();
+    config.sparseStride = cfg.value("sparse_stride", Json(4)).get<int>();
+    config.netSeconds = positive(cfg, "jdag_net_seconds", 1.0);
+    config.largeNetPins = cfg.value("jdag_large_net_pins", Json(128)).get<int>();
+    config.largeNetSeconds = positive(cfg, "jdag_large_net_seconds", 10.0);
+    config.mazeLargeNetSeconds = positive(cfg, "jdag_maze_large_net_seconds", 60.0);
+    if (config.largeNetPins < 1) throw std::invalid_argument("Invalid large-net pin threshold");
+    if (config.portalWidth < 1 || config.maxPortalWidth < config.portalWidth ||
+        config.sparseStride < 1 || config.stage2Rounds > 100 || config.stage3Rounds > 100)
+        throw std::invalid_argument("Invalid F2F-JDAG search dimensions");
+    const double seedSeconds = positive(cfg, "seed_seconds", 1200);
+    const double stageSeconds = positive(cfg, "stage_seconds", 120);
+    const double stage2Seconds = positive(cfg, "jdag_stage2_seconds", stageSeconds);
+    const double stage3Seconds = positive(cfg, "jdag_stage3_seconds", stageSeconds);
+    const double mazeNetSeconds = positive(cfg, "jdag_maze_net_seconds", config.netSeconds);
+    const double repairSeconds = cfg.value("jdag_repair_seconds", 30.0);
+    config.hugeFallbackPins = cfg.value("jdag_huge_fallback_pins", Json(200)).get<int>();
+    config.hugeFallbackSites = cfg.value("jdag_huge_fallback_sites", Json(8)).get<int>();
+    config.hugeFallbackNetSeconds = positive(cfg, "jdag_huge_fallback_net_seconds", 60.0);
+    const double hugeFallbackSeconds = cfg.value("jdag_huge_fallback_seconds", 0.0);
+    if (!std::isfinite(hugeFallbackSeconds) || hugeFallbackSeconds < 0)
+        throw std::invalid_argument("Invalid huge-net fallback budget");
+    auto globalNetName = [&](int net) {
+        return graph->model.nets[net].localNet[0] >= 0 ?
+            graph->model.dies[0]->design->getAllNets().at(graph->model.nets[net].localNet[0]).getName() :
+            std::string("NET_") + std::to_string(net);
+    };
+    if (!std::isfinite(repairSeconds) || repairSeconds < 0)
+        throw std::invalid_argument("Invalid repair budget");
+    const double alphaO = cfg.value("jdag_overflow_weight", 1.0);
+    if (!std::isfinite(alphaO) || alphaO < 0)
+        throw std::invalid_argument("Invalid overflow weight");
+
+    report["inventory"] = model.inventory();
+    report["algorithm"] = "F2F-JDAG";
+    report["routing_mode"] = "f2f_jdag";
+    report["thread_count"] = 1;
+    report["dp_solver"] = solverName;
+    report["capacity_policy"] = "wire/via negotiable in stages 1/2; strict in stage 3; HBT always exclusive";
+    report["weights"] = cfg.at("weights");
+
+    std::vector<NetState> state(model.nets.size());
+    std::vector<int> order(model.nets.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::vector<int64_t> hpwl(model.nets.size());
+    for (int net : order) {
+        const auto& pins = graph->terminals(net);
+        XY low = graph->center(pins.front().front());
+        XY high = low;
+        for (const auto& group : pins) {
+            const XY xy = graph->center(group.front());
+            for (int axis : {0, 1}) {
+                low[axis] = std::min(low[axis], xy[axis]);
+                high[axis] = std::max(high[axis], xy[axis]);
+            }
+        }
+        hpwl[net] = (high[0] - low[0]) + (high[1] - low[1]);
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return std::tie(hpwl[a], a) < std::tie(hpwl[b], b);
+    });
+
+    graph->capacityPolicy(CapacityPolicy::JDAGIntermediate);
+
+    // Attempt one net.  Stage 1 commits a new route; later stages use a
+    // transaction and accept only a lexicographic quality improvement.
+    auto attempt = [&](int net, unsigned expansion, size_t width, const Deadline& parent,
+                       int stage, bool allowReplace) -> bool {
+        const int pinCount = int(graph->terminals(net).size());
+        const double netLimit = pinCount >= config.largeNetPins
+            ? config.largeNetSeconds : config.netSeconds;
+        Deadline limit(parent, netLimit);
+        auto& current = state[net];
+        try {
+            const auto view = graph->readView(net);
+            if (!current.topology) {
+                Accumulator timer(fluteSeconds);
+                current.topology = projectTopology(*graph, net);
+            }
+            PortalDAG dag;
+            {
+                Accumulator timer(dagBuildSeconds);
+                ++counters.dagAttempts;
+                dag = buildPortalDAG(*graph, net, *current.topology, width, expansion, &view, limit);
+            }
+            counters.dagNodes += dag.nodes.size();
+            counters.dagEdges += dag.edgeCount();
+            counters.dagStreams += dag.streamCount();
+            counters.portalVisited += dag.portalVisited;
+            counters.portalIncluded += dag.portalIncluded;
+            counters.portalTruncations += dag.portalTruncations;
+            for (Resource resource : dag.blocked)
+                for (int owner : graph->users(resource))
+                    if (owner != net) current.blockers.insert(owner);
+
+            DagSolution solution;
+            {
+                Accumulator timer(dpSeconds);
+                JdagSolver solver(*graph, net, &view, limit, config.dp, counters);
+                solution = solver.solve(dag);
+            }
+            if (!solution.solved) {
+                ++counters.dpFailed;
+                current.reason = "NO_DAG_ROUTE";
+                return false;
+            }
+            ++counters.dpSuccess;
+            {
+                Accumulator timer(traceSeconds);
+                if (!normalizeRoute(*graph, net, solution.route)) {
+                    ++counters.traceFailures;
+                    current.reason = "NORMALIZE_FAILED";
+                    return false;
+                }
+            }
+            PreparedRoute prepared;
+            {
+                Accumulator timer(validationSeconds);
+                graph->validate(net, solution.route, &view);
+                prepared = graph->prepareRoute(net, solution.route);
+            }
+            if (current.prepared) {
+                if (!allowReplace) return false;
+                const double deltaOverflow = graph->overflowSquaredDelta(current.prepared, prepared);
+                const double deltaCost = prepared->cost() - current.prepared->cost();
+                const bool better = deltaOverflow < -1e-12 ||
+                    (std::abs(deltaOverflow) <= 1e-12 && deltaCost < -1e-9);
+                if (!better) return false;
+            }
+            {
+                Accumulator timer(commitSeconds);
+                bool committed = false;
+                if (current.prepared) committed = graph->replacePrepared(net, prepared);
+                else committed = (graph->commitPrepared(net, prepared), true);
+                if (!committed) {
+                    ++counters.validationFailures;
+                    current.reason = "RESOURCE_COMMIT_REJECTED";
+                    return false;
+                }
+            }
+            current.route = std::move(solution.route);
+            current.prepared = prepared;
+            current.proxy = solution.proxy;
+            current.reason.clear();
+            current.method = stage == 1 ? "joint_DP_stage1" :
+                             stage == 2 ? "joint_DP_stage2" : "sparse_maze";
+            current.topology.reset();
+            if (stage == 2) ++counters.stage2Accepted;
+            if (stage == 3) ++counters.stage3Accepted;
+            return true;
+        } catch (const SearchTimeout&) {
+            if (stage == 3) ++counters.mazeTimeouts;
+            else ++counters.dpTimeout;
+            current.reason = "SEARCH_LIMIT";
+            return false;
+        } catch (const DAGWorkLimit&) {
+            ++counters.dagWorkLimit;
+            current.reason = "DAG_NODE_LIMIT";
+            return false;
+        } catch (const std::exception& error) {
+            ++counters.dpFailed;
+            current.reason = error.what();
+            return false;
+        }
+    };
+
+    auto mazeAttempt = [&](int net, const Deadline& parent) -> bool {
+        const int pinCount = int(graph->terminals(net).size());
+        const double netLimit = pinCount >= config.largeNetPins
+            ? config.mazeLargeNetSeconds : mazeNetSeconds;
+        Deadline limit(parent, netLimit);
+        auto& current = state[net];
+        try {
+            const auto view = graph->readView(net);
+            Routes routes;
+            {
+                Accumulator timer(mazeSeconds);
+                ++counters.stage3Attempts;
+                SparseMaze maze(*graph, net, limit, &view);
+                routes = maze.seed(config.sparseStride, false);
+            }
+            if (routes.empty()) {
+                current.reason = "MAZE_FAILED";
+                return false;
+            }
+            Route candidate = std::move(routes.front());
+            if (!normalizeRoute(*graph, net, candidate)) return false;
+            PreparedRoute prepared;
+            {
+                Accumulator timer(validationSeconds);
+                graph->validate(net, candidate, &view);
+                prepared = graph->prepareRoute(net, candidate);
+            }
+            if (current.prepared) {
+                const double deltaOverflow = graph->overflowSquaredDelta(current.prepared, prepared);
+                const double deltaCost = prepared->cost() - current.prepared->cost();
+                const bool better = deltaOverflow < -1e-12 ||
+                    (std::abs(deltaOverflow) <= 1e-12 && deltaCost < -1e-9);
+                if (!better) return false;
+                Accumulator timer(commitSeconds);
+                if (!graph->replacePrepared(net, prepared)) return false;
+            } else {
+                Accumulator timer(commitSeconds);
+                graph->commitPrepared(net, prepared);
+            }
+            current.route = std::move(candidate);
+            current.prepared = prepared;
+            current.method = "sparse_maze";
+            current.reason.clear();
+            current.proxy = jdag::infinity;
+            ++counters.stage3Accepted;
+            return true;
+        } catch (const SearchTimeout&) {
+            ++counters.mazeTimeouts;
+            current.reason = "MAZE_LIMIT";
+            return false;
+        } catch (const std::exception& error) {
+            current.reason = error.what();
+            return false;
+        }
+    };
+
+    // Stage 1: native joint initial routing on every net.
+    report["stages"] = Json::array();
+    {
+        const auto start = Clock::now();
+        Deadline deadline(seedSeconds);
+        size_t processed = 0;
+        for (int net : order) {
+            if (deadline.expired()) break;
+            attempt(net, 0, config.portalWidth, deadline, 1, false);
+            if (++processed % 1000 == 0)
+                std::cout << "JDAG_PROGRESS stage=1 nets=" << processed
+                          << " seconds=" << secondsSince(start) << std::endl;
+        }
+        report["stages"].push_back({{"stage", 1}, {"seconds", secondsSince(start)},
+            {"processed", processed}, {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
+    }
+
+    std::vector<NetState> best;
+    auto saveBest = [&]() {
+        const auto q = qualityOf(*graph, state);
+        if (q.unrouted || q.overflow > 1e-20) return;
+        best = state;
+    };
+    saveBest();
+
+    // Stage 2: portal-aware DAG augmentation and transactional rerouting.
+    {
+        const auto start = Clock::now();
+        Deadline deadline(stage2Seconds);
+        size_t processed = 0;
+        for (unsigned round = 0; round < config.stage2Rounds && !deadline.expired(); ++round) {
+            bool changed = false;
+            const size_t width = std::min(config.maxPortalWidth,
+                config.portalWidth * (size_t(1) << std::min<unsigned>(round + 1, 5)));
+            std::vector<int> work = order;
+            std::stable_sort(work.begin(), work.end(), [&](int a, int b) {
+                return bool(state[a].prepared) < bool(state[b].prepared);
+            });
+            for (int net : work) {
+                if (deadline.expired()) break;
+                if (!pressured(*graph, state[net])) continue;
+                ++counters.stage2Attempts;
+                if (attempt(net, round + 1, width, deadline, 2, true)) changed = true;
+                ++processed;
+            }
+            saveBest();
+            if (!changed) break;
+        }
+        report["stages"].push_back({{"stage", 2}, {"seconds", secondsSince(start)},
+            {"processed", processed}, {"attempts", counters.stage2Attempts},
+            {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
+    }
+
+    // Stage 3: native three-dimensional sparse maze under strict capacity.
+    {
+        const auto start = Clock::now();
+        Deadline deadline(stage3Seconds);
+        graph->capacityPolicy(CapacityPolicy::JDAGFinalStrict);
+        size_t processed = 0;
+        for (unsigned round = 0; round < config.stage3Rounds && !deadline.expired(); ++round) {
+            bool changed = false;
+            std::vector<int> work = order;
+            // Alternate the priority between unrouted nets and committed routes
+            // whose resources are over capacity, so neither class starves.
+            const bool preparedFirst = (round % 2) == 1;
+            std::stable_sort(work.begin(), work.end(), [&](int a, int b) {
+                if (bool(state[a].prepared) != bool(state[b].prepared))
+                    return preparedFirst ? bool(state[a].prepared) : !bool(state[a].prepared);
+                return false;
+            });
+            for (int net : work) {
+                if (deadline.expired()) break;
+                if (!pressured(*graph, state[net])) continue;
+                ++processed;
+                if (mazeAttempt(net, deadline)) changed = true;
+            }
+            saveBest();
+            if (!changed) break;
+        }
+        report["stages"].push_back({{"stage", 3}, {"seconds", secondsSince(start)},
+            {"processed", processed}, {"attempts", counters.stage3Attempts},
+            {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
+    }
+
+    // High-fanout candidate fallback.  A 540-pin cross-die net is too large
+    // for the portal-embedded candidate DAG at the normal budget.  For such a
+    // net we build one FLUTE/pattern tree per die, attach one legal portal at
+    // the weighted median region, and submit the resulting candidate to the
+    // same resource transaction.  This is a restricted candidate constructor;
+    // the unified DP and strict validation remain authoritative.
+    auto patternFallback = [&](int net, const Deadline& parent) -> bool {
+        const int pinCount = int(graph->terminals(net).size());
+        if (pinCount < config.hugeFallbackPins) return false;
+        const double netLimit = config.hugeFallbackNetSeconds;
+        Deadline limit(parent, netLimit);
+        const auto view = graph->readView(net);
+        const auto& globalNet = graph->model.nets[net];
+        std::vector<XY> centers;
+        for (const auto& terminal : graph->terminals(net))
+            centers.push_back(graph->center(terminal.front()));
+        std::vector<unsigned> weights(centers.size(), 1);
+        const MedianRegion region = weightedMedianRegion(centers, weights);
+        const int width = std::max(8, config.hugeFallbackSites);
+        auto sites = graph->sitesNearRegion(region.low, region.high, size_t(width));
+        int tried = 0;
+        for (const Site* site : sites) {
+            if (++tried > config.hugeFallbackSites || limit.expired()) break;
+            if (site->transitions.size() != 1) continue;
+            const Edge hbt = site->transitions.front();
+            if (!graph->available(net, {hbt}, &view)) continue;
+            Edges edges;
+            bool ok = true;
+            GRPoint root(0, 0, 0, 0);
+            bool haveRoot = false;
+            for (int die = 0; die < 2 && ok; ++die) {
+                std::vector<std::vector<GRPoint>> access;
+                size_t ordinal = 0;
+                for (int d = 0; d < 2; ++d)
+                    for (const auto& pin : globalNet.pins) {
+                        if (pin.die != d || pin.mappingPort) continue;
+                        if (d == die) access.push_back(graph->terminals(net)[ordinal]);
+                        ++ordinal;
+                    }
+                const GRPoint landing = die == 0 ? hbt.a : hbt.b;
+                access.push_back({landing});
+                if (access.size() == 1) {
+                    if (!haveRoot) { root = landing; haveRoot = true; }
+                    continue;
+                }
+                GRNet local(net, globalNet.localNet[die] >= 0 ?
+                    graph->model.dies[die]->design->getAllNets().at(globalNet.localNet[die]).getName() :
+                    globalNetName(net), access, nullptr);
+                try {
+                    PatternRoute pattern(local, graph->model.dies[die]->grid, graph->parameters());
+                    pattern.constructSteinerTree();
+                    pattern.constructRoutingDAG();
+                    pattern.run();
+                    const auto tree = local.getRoutingTree();
+                    if (!tree) { ok = false; break; }
+                    if (!haveRoot) {
+                        root = GRPoint(die, tree->layerIdx, tree->x, tree->y);
+                        haveRoot = true;
+                    }
+                    std::function<void(std::shared_ptr<GRTreeNode>)> collect =
+                        [&](std::shared_ptr<GRTreeNode> node) {
+                            for (const auto& child : node->children) {
+                                if (node->layerIdx == child->layerIdx) {
+                                    const int axis = int(graph->model.dies[die]->grid.getLayerDirection(node->layerIdx));
+                                    int l = std::min((*node)[axis], (*child)[axis]);
+                                    int h = std::max((*node)[axis], (*child)[axis]);
+                                    int r = (*node)[1 - axis];
+                                    for (int c = l; c < h; ++c) {
+                                        GRPoint a(die, node->layerIdx, axis == 0 ? c : r, axis == 0 ? r : c);
+                                        GRPoint b(die, node->layerIdx, axis == 0 ? c + 1 : r, axis == 0 ? r : c + 1);
+                                        edges.insert(Edge(a, b, GREdgeType::WIRE));
+                                    }
+                                } else {
+                                    int l = std::min(node->layerIdx, child->layerIdx);
+                                    int h = std::max(node->layerIdx, child->layerIdx);
+                                    for (int layer = l; layer < h; ++layer) {
+                                        GRPoint a(die, layer, node->x, node->y);
+                                        GRPoint b(die, layer + 1, node->x, node->y);
+                                        edges.insert(Edge(a, b, GREdgeType::VIA));
+                                    }
+                                }
+                                collect(child);
+                            }
+                        };
+                    collect(tree);
+                } catch (const std::exception&) {
+                    ok = false;
+                }
+            }
+            if (!ok || !haveRoot) continue;
+            edges.insert(hbt);
+            Route route{root, edges};
+            if (!normalizeRoute(*graph, net, route)) continue;
+            PreparedRoute prepared;
+            try {
+                graph->validate(net, route, &view);
+                prepared = graph->prepareRoute(net, route);
+            } catch (const std::exception&) {
+                continue;
+            }
+            const auto policy = graph->capacityPolicy();
+            graph->capacityPolicy(CapacityPolicy::JDAGIntermediate);
+            bool committed = false;
+            try {
+                graph->commitPrepared(net, prepared);
+                committed = true;
+            } catch (const std::exception&) {
+                committed = false;
+            }
+            graph->capacityPolicy(policy);
+            if (!committed) continue;
+            state[net].route = std::move(route);
+            state[net].prepared = prepared;
+            state[net].method = "high_fanout_pattern_fallback";
+            state[net].reason.clear();
+            state[net].proxy = jdag::infinity;
+            ++counters.highFanoutAccepted;
+            return true;
+        }
+        return false;
+    };
+
+    // Give high-fanout nets a dedicated candidate-construction budget.  Normal
+    // nets never enter this path; the fallback is a restricted candidate set,
+    // and every committed result still passes RoutingGraph validation.
+    if (hugeFallbackSeconds > 0) {
+        const auto start = Clock::now();
+        Deadline deadline(hugeFallbackSeconds);
+        std::vector<std::pair<int, int>> work;
+        for (int net = 0; net < int(state.size()); ++net) {
+            if (state[net].prepared) continue;
+            const int pins = int(graph->terminals(net).size());
+            if (pins >= config.hugeFallbackPins) work.emplace_back(pins, net);
+        }
+        std::stable_sort(work.begin(), work.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        size_t attempted = 0;
+        for (const auto& item : work) {
+            if (deadline.expired()) break;
+            ++attempted;
+            patternFallback(item.second, deadline);
+        }
+        report["high_fanout_fallback_seconds"] = secondsSince(start);
+        report["high_fanout_fallback_attempted"] = attempted;
+        saveBest();
+    }
+
+    // Stage 3 repair: strict-capacity rerouting of committed nets that still
+    // overflow.  This is separate from the unrouted-first maze rounds above.
+    if (repairSeconds > 0 && graph->overflowSquared() > 1e-20) {
+        const auto start = Clock::now();
+        Deadline deadline(repairSeconds);
+        size_t processed = 0;
+        for (unsigned round = 0; round < 4 && !deadline.expired(); ++round) {
+            std::vector<std::pair<double, int>> work;
+            const auto& demand = graph->demand();
+            for (int net = 0; net < int(state.size()); ++net) {
+                if (!state[net].prepared) continue;
+                double over = 0;
+                for (const auto& item : state[net].prepared->resources()) {
+                    const auto at = demand.find(item.first);
+                    if (at != demand.end())
+                        over += std::max(0., at->second - graph->capacity(item.first));
+                }
+                if (over > 1e-12) work.emplace_back(over, net);
+            }
+            if (work.empty()) break;
+            std::stable_sort(work.begin(), work.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            bool changed = false;
+            for (const auto& item : work) {
+                if (deadline.expired()) break;
+                ++processed;
+                if (mazeAttempt(item.second, deadline)) changed = true;
+            }
+            saveBest();
+            if (!changed) break;
+        }
+        report["repair_seconds"] = secondsSince(start);
+        report["repair_processed"] = processed;
+    }
+
+    if (!best.empty()) {
+        // Publish the best complete zero-overflow snapshot as one transaction.
+        for (int net = 0; net < int(state.size()); ++net)
+            if (state[net].prepared) graph->release(net);
+        for (int net = 0; net < int(best.size()); ++net) {
+            state[net] = best[net];
+            if (state[net].prepared) graph->commitPrepared(net, state[net].prepared);
+        }
+    }
+
+    const auto quality = qualityOf(*graph, state);
+    Routes routes;
+    routes.reserve(state.size());
+    std::vector<bool> routed(state.size(), false);
+    size_t unrouted = 0, usedHbt = 0, hbtAssignments = 0;
+    double wireOverflow = 0, viaOverflow = 0, hbtOverflow = 0, maxOverflow = 0;
+    std::set<int> usedSites;
+    for (size_t net = 0; net < state.size(); ++net) {
+        routes.push_back(state[net].route);
+        routed[net] = bool(state[net].prepared);
+        if (!state[net].prepared) {
+            ++unrouted;
+            continue;
+        }
+        for (int site : state[net].prepared->hbtSites()) {
+            ++hbtAssignments;
+            usedSites.insert(site);
+        }
+    }
+    for (const auto& demand : graph->demand()) {
+        const double over = std::max(0., demand.second - graph->capacity(demand.first));
+        maxOverflow = std::max(maxOverflow, over);
+        const auto location = graph->location(demand.first);
+        if (location.type == GREdgeType::WIRE) wireOverflow += over;
+        else if (location.type == GREdgeType::VIA) viaOverflow += over;
+        else hbtOverflow += over;
+    }
+    usedHbt = usedSites.size();
+
+    Json metrics;
+    {
+        Accumulator timer(outputSeconds);
+        metrics = writeSolution(*graph, routes, output, &routed);
+    }
+    const double processWall = secondsSince(wallStart);
+    const auto status = unrouted ? "PARTIAL_ROUTE" :
+                        maxOverflow > 1e-12 ? "ROUTED_WITH_OVERFLOW" : "SUCCESS";
+
+    report["status"] = status;
+    report["metrics"] = metrics;
+    report["total_nets"] = state.size();
+    report["routed_nets"] = state.size() - unrouted;
+    report["unrouted_nets"] = unrouted;
+    report["cross_die_nets"] = report["inventory"]["cross_die_nets"];
+    report["wire_overflow"] = wireOverflow;
+    report["via_capacity_overflow"] = viaOverflow;
+    report["hbt_capacity_overflow"] = hbtOverflow;
+    report["via_capacity_violations"] = viaOverflow > 1e-12 ? 1 : 0;
+    report["hbt_violations"] = hbtOverflow > 1e-12 ? 1 : 0;
+    report["hbt_conflict_count"] = 0;
+    report["illegal_hbt_count"] = 0;
+    report["max_overflow"] = maxOverflow;
+    report["base_objective"] = quality.base;
+    report["overflow_penalty"] = alphaO * quality.overflow;
+    report["total_objective"] = quality.base + alphaO * quality.overflow;
+    report["gr_wirelength_um"] = metrics.value("wirelength_um", Json(nullptr));
+    report["gr_via_count"] = metrics.value("via_count", Json(nullptr));
+    report["gr_hbt_count"] = usedHbt;
+    report["hbt_assignments"] = hbtAssignments;
+    report["legal_hbt_sites"] = graph->sites.size();
+    report["used_hbt"] = usedHbt;
+    report["hbt_utilization"] = graph->sites.empty() ? 0.0 : double(usedHbt) / graph->sites.size();
+    report["dag_nodes"] = counters.dagNodes;
+    report["dag_edges"] = counters.dagEdges;
+    report["dag_streams"] = counters.dagStreams;
+    report["portal_candidates_visited"] = counters.portalVisited;
+    report["portal_candidates_included"] = counters.portalIncluded;
+    report["portal_candidate_truncations"] = counters.portalTruncations;
+    report["interval_dp_nodes"] = counters.intervalNodes;
+    report["bs_jdp_nodes"] = counters.bsNodes;
+    report["naive_dp_nodes"] = counters.naiveNodes;
+    report["single_stream_dp_nodes"] = counters.singleStreamNodes;
+    report["dp_calls"] = counters.dpCalls;
+    report["dp_success"] = counters.dpSuccess;
+    report["dp_failed"] = counters.dpFailed;
+    report["dp_timeout"] = counters.dpTimeout;
+    report["dp_fallbacks"] = counters.dpFallbacks;
+    report["dp_interval_updates"] = counters.dpIntervals;
+    report["dp_mask_updates"] = counters.dpMaskUpdates;
+    report["dag_attempts"] = counters.dagAttempts;
+    report["dag_work_limit"] = counters.dagWorkLimit;
+    report["stage2_reroute_attempts"] = counters.stage2Attempts;
+    report["stage2_accepted"] = counters.stage2Accepted;
+    report["stage3_maze_attempts"] = counters.stage3Attempts;
+    report["stage3_accepted"] = counters.stage3Accepted;
+    report["maze_timeouts"] = counters.mazeTimeouts;
+    report["trace_failures"] = counters.traceFailures;
+    report["validation_failures"] = counters.validationFailures;
+    report["high_fanout_fallback_accepted"] = counters.highFanoutAccepted;
+    {
+        Json distribution = Json::object();
+        for (int i = 0; i <= 64; ++i)
+            if (counters.streamDistribution[i])
+                distribution[std::to_string(i)] = counters.streamDistribution[i];
+        report["stream_count_distribution"] = distribution;
+        Json fallbacks = Json::object();
+        for (const auto& item : counters.fallbackReasons)
+            fallbacks[item.first] = item.second;
+        report["dp_fallback_reasons"] = fallbacks;
+    }
+    report["initialization_seconds"] = initializationSeconds;
+    report["flute_seconds"] = fluteSeconds;
+    report["dag_build_seconds"] = dagBuildSeconds;
+    report["joint_dp_seconds"] = dpSeconds;
+    report["backtrace_seconds"] = traceSeconds;
+    report["validation_seconds"] = validationSeconds;
+    report["commit_seconds"] = commitSeconds;
+    report["maze_seconds"] = mazeSeconds;
+    report["dp_attach_seconds"] = counters.attachSeconds;
+    report["dp_core_seconds"] = counters.dpCoreSeconds;
+    report["guide_output_seconds"] = outputSeconds;
+    report["global_routing_seconds"] = initializationSeconds + fluteSeconds + dagBuildSeconds +
+        dpSeconds + traceSeconds + validationSeconds + commitSeconds + mazeSeconds;
+    report["process_wall_seconds"] = processWall;
+    report["timing_scope"] = "initialization through guide output; input import excluded; module times may nest";
+    for (const auto& stage : report["stages"])
+        report["stage" + std::to_string(stage["stage"].get<int>()) + "_seconds"] = stage["seconds"];
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    report["peak_rss_kb"] = usage.ru_maxrss;
+    report["git_commit"] = CUGR_JDAG_COMMIT;
+    report["dp_solver_selection"] =
+        "adaptive estimate cI*K^2*(m+1) versus cB*K*(m+1)*2^m; explicit subset-state budget";
+
+    {
+        std::ofstream file(output + "/unrouted_nets.tsv");
+        file << "net_id\tpins\thpwl_bonded_dbu\tmethod\treason\n";
+        for (size_t net = 0; net < state.size(); ++net) {
+            if (state[net].prepared) continue;
+            const auto& pins = graph->terminals(int(net));
+            XY low = graph->center(pins.front().front()), high = low;
+            for (const auto& group : pins) {
+                const XY xy = graph->center(group.front());
+                for (int axis : {0, 1}) {
+                    low[axis] = std::min(low[axis], xy[axis]);
+                    high[axis] = std::max(high[axis], xy[axis]);
+                }
+            }
+            file << net << '\t' << pins.size() << '\t'
+                 << (high[0] - low[0] + high[1] - low[1]) << '\t'
+                 << state[net].method << '\t' << state[net].reason << '\n';
+        }
+    }
+    {
+        std::ofstream file(output + "/net_methods.tsv");
+        file << "net_id\tmethod\treason\tproxy\n";
+        for (size_t net = 0; net < state.size(); ++net)
+            file << net << '\t' << state[net].method << '\t' << state[net].reason
+                 << '\t' << state[net].proxy << '\n';
+    }
+    {
+        std::ofstream file(output + "/routing_statistics.json");
+        file << report.dump(2) << '\n';
+    }
+    {
+        std::ofstream file(output + "/config.json");
+        file << model.config.dump(2) << '\n';
+    }
+    std::cout << "JDAG_RESULT " << Json({{"status", status}, {"unrouted", unrouted},
+        {"wire_overflow", wireOverflow}, {"hbt", usedHbt},
+        {"seconds", processWall}}).dump() << std::endl;
+    return unrouted || maxOverflow > 1e-12 ? 2 : 0;
+}
+
+}  // namespace native3d

@@ -20,3 +20,6 @@ build-jdag
 build-new3d
 build-timeopt
 result-3
+build-paper4
+tests/paper4/generated
+tests/paper4/__pycache__

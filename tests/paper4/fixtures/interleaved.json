@@ -1,0 +1,150 @@
+{
+  "bonded_dbu": 2000,
+  "dies": [
+    {
+      "lef": "three-metal.lef",
+      "def": "interleaved-top.def",
+      "transform": {
+        "axes": [
+          0,
+          1
+        ],
+        "signs": [
+          1,
+          1
+        ],
+        "offset": [
+          0,
+          0
+        ]
+      },
+      "via_capacity": 100,
+      "landing_half_width_dbu": 100
+    },
+    {
+      "lef": "three-metal.lef",
+      "def": "interleaved-bottom.def",
+      "transform": {
+        "axes": [
+          0,
+          1
+        ],
+        "signs": [
+          1,
+          1
+        ],
+        "offset": [
+          0,
+          0
+        ]
+      },
+      "via_capacity": 100,
+      "landing_half_width_dbu": 100
+    }
+  ],
+  "mapping": [
+    {
+      "top": {
+        "net": "N"
+      },
+      "bottom": {
+        "net": "N"
+      }
+    }
+  ],
+  "weights": {
+    "wire_um": 1,
+    "via": 1,
+    "hbt": 0.1,
+    "congestion": 0
+  },
+  "bonding": {
+    "origin": [
+      2100,
+      2100
+    ],
+    "pitch": [
+      4200,
+      4200
+    ],
+    "min_spacing": 4200,
+    "keepouts": [],
+    "sites": [
+      {
+        "id": 0,
+        "xy": [
+          2100,
+          2100
+        ],
+        "capacity": 1,
+        "layers": [
+          [
+            "metal3",
+            "metal3"
+          ]
+        ]
+      },
+      {
+        "id": 1,
+        "xy": [
+          6300,
+          2100
+        ],
+        "capacity": 1,
+        "layers": [
+          [
+            "metal3",
+            "metal3"
+          ]
+        ]
+      },
+      {
+        "id": 2,
+        "xy": [
+          10500,
+          2100
+        ],
+        "capacity": 1,
+        "layers": [
+          [
+            "metal3",
+            "metal3"
+          ]
+        ]
+      },
+      {
+        "id": 3,
+        "xy": [
+          14700,
+          2100
+        ],
+        "capacity": 1,
+        "layers": [
+          [
+            "metal3",
+            "metal3"
+          ]
+        ]
+      },
+      {
+        "id": 4,
+        "xy": [
+          18900,
+          2100
+        ],
+        "capacity": 1,
+        "layers": [
+          [
+            "metal3",
+            "metal3"
+          ]
+        ]
+      }
+    ]
+  },
+  "stage_seconds": 5,
+  "routing_mode": "f2f_jdag",
+  "jdag_portal_width": 5,
+  "jdag_net_seconds": 20,
+  "seed_seconds": 30
+}
