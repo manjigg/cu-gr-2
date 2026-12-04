@@ -70,17 +70,18 @@ The test also checks:
 ## 4. Real-benchmark structural validation
 
 `scripts/paper4/validate_output.py` independently checks components,
-assignments, guides, inventory counts, and overflow status.  The six complete
-Round 1 designs pass:
+assignments, guides, inventory counts, and overflow status.  The six completed
+final candidates pass (the machine-readable outputs are in
+`result-3/paper4/final_validation/`):
 
 | Benchmark | Components | Global nets | Unique HBT sites | Result |
 | --- | ---: | ---: | ---: | --- |
-| aes | 13,571 | 13,158 | 413 | PASSED |
-| tinyRocket | 28,073 | 26,084 | 1,989 | PASSED |
-| ethmac | 27,788 | 23,900 | 3,888 | PASSED |
-| mor1kx | 62,514 | 57,521 | 4,993 | PASSED |
-| jpegencode | 223,511 | 205,921 | 17,590 | PASSED |
-| ariane | 173,086 | 157,126 | 15,960 | PASSED |
+| aes | 13,566 | 13,158 | 408 | PASSED |
+| tinyRocket | 28,055 | 26,084 | 1,971 | PASSED |
+| ethmac | 27,735 | 23,900 | 3,835 | PASSED |
+| mor1kx | 62,235 | 57,521 | 4,714 | PASSED |
+| jpegencode | 223,397 | 205,921 | 17,476 | PASSED |
+| ariane | 172,976 | 157,126 | 15,850 | PASSED |
 
 `bp` is still in its long completeness run; it is not reported as passed here.
 
