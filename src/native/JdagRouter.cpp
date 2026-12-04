@@ -883,16 +883,15 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             Route route{root, edges};
             if (!normalizeRoute(*graph, net, route)) continue;
             PreparedRoute prepared;
-            try {
-                graph->validate(net, route, &view);
-                prepared = graph->prepareRoute(net, route);
-            } catch (const std::exception&) {
-                continue;
-            }
             const auto policy = graph->capacityPolicy();
+            // The fallback candidate may temporarily overflow wire/via
+            // resources; the repair pass below restores the final strict
+            // policy.  HBT ownership remains a hard constraint in every mode.
             graph->capacityPolicy(CapacityPolicy::JDAGIntermediate);
             bool committed = false;
             try {
+                graph->validate(net, route, &view);
+                prepared = graph->prepareRoute(net, route);
                 graph->commitPrepared(net, prepared);
                 committed = true;
             } catch (const std::exception&) {
