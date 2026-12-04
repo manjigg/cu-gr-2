@@ -36,7 +36,9 @@ BS trace cost is checked against `evaluateChoice` for every output layer.
 ## 3. Resource-level fixtures
 
 `tests/paper4/test_resources.py` builds small dual-die manifests from the
-project fixtures and runs the real router.  All seven checks pass:
+project fixtures and runs the real router.  The seven fixtures cover 16 named
+resource scenarios; `report.json` records `scenario_count = 16` and all 16 are
+`PASSED`:
 
 | Case | What it verifies | Result |
 | --- | --- | --- |
@@ -47,6 +49,13 @@ project fixtures and runs the real router.  All seven checks pass:
 | `two_nets_compete` | two cross-die nets, two sites in the same GCell, distinct physical IDs | SUCCESS, 2 distinct sites |
 | `hbt_exhaustion` | one site for two nets; exclusive ownership and rollback | PARTIAL_ROUTE, 1 site, 1 unrouted, no double assignment |
 | `high_fanout_fallback` | DAG forced to fail, Stage 3 disabled; per-die FLUTE/pattern + one portal candidate | SUCCESS, 1 HBT, fallback path recorded |
+
+The 16 scenarios are `portal_success`, `portal_single_hbt`, `portal_hbt_edge`,
+`cut_port_movable`, `coincident_xy_terminals`, `single_die_no_hbt`,
+`single_die_no_crossing`, `competition_two_sites`, `competition_same_gcell`,
+`competition_via`, `exhaustion_no_double`, `exhaustion_rollback`,
+`high_fanout_method`, `terminal_coverage`, `no_duplicate_edges`, and
+`hbt_endpoint_components`.
 
 The test also checks:
 
