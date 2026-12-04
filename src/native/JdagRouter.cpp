@@ -529,8 +529,10 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     std::vector<int> order(model.nets.size());
     std::iota(order.begin(), order.end(), 0);
     std::vector<int64_t> hpwl(model.nets.size());
+    std::vector<int64_t> netPins(model.nets.size());
     for (int net : order) {
         const auto& pins = graph->terminals(net);
+        netPins[net] = int64_t(pins.size());
         XY low = graph->center(pins.front().front());
         XY high = low;
         for (const auto& group : pins) {
@@ -542,9 +544,17 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         }
         hpwl[net] = (high[0] - low[0]) + (high[1] - low[1]);
     }
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-        return std::tie(hpwl[a], a) < std::tie(hpwl[b], b);
-    });
+    const std::string netOrder = cfg.value("jdag_order", std::string("hpwl"));
+    if (netOrder == "pin_hpwl") {
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return std::tie(netPins[a], hpwl[a], a) <
+                   std::tie(netPins[b], hpwl[b], b);
+        });
+    } else {
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return std::tie(hpwl[a], a) < std::tie(hpwl[b], b);
+        });
+    }
 
     graph->capacityPolicy(CapacityPolicy::JDAGIntermediate);
 

@@ -141,6 +141,7 @@ def manifest(case, stage_seconds, seed_seconds, options):
         "jdag_portal_width": options.get("jdag_portal_width", 4),
         "jdag_max_portal_width": options.get("jdag_max_portal_width", 32),
         "jdag_stage2_rounds": options.get("jdag_stage2_rounds", 3),
+        "jdag_order": options.get("jdag_order", "hpwl"),
         "jdag_stage3_rounds": options.get("jdag_stage3_rounds", 4),
         "sparse_stride": options.get("sparse_stride", 4),
         "dp_solver": options.get("dp_solver", "adaptive"),
