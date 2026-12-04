@@ -4,10 +4,12 @@
 #include "SparseMaze.h"
 #include "MedianRegion.h"
 #include "gr/PatternRoute.h"
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <numeric>
 #include <sys/resource.h>
+#include <thread>
 #include <unordered_map>
 #include <boost/filesystem.hpp>
 
@@ -67,6 +69,84 @@ struct DagSolution {
     std::vector<int> hbtSites;
     bool solved = false;
 };
+
+// Per-batch evaluation result.  Workers only touch their own slot; all ledger
+// mutation happens in the serial commit loop, so the batch barrier is the
+// single synchronization point between candidate generation and bookkeeping.
+struct JointCandidate {
+    Route route{{0, 0, 0}, {}};
+    PreparedRoute prepared;
+    std::vector<int> hbtSites;
+    std::set<int> blockers;
+    std::string reason;
+    std::string method;
+    double proxy = jdag::infinity;
+    double fluteSeconds = 0, dagSeconds = 0, dpSeconds = 0;
+    double traceSeconds = 0, validationSeconds = 0;
+    Counters counters;
+    bool solved = false;
+};
+
+struct MazeCandidate {
+    Route route{{0, 0, 0}, {}};
+    PreparedRoute prepared;
+    std::string reason;
+    double mazeSeconds = 0, validationSeconds = 0;
+    size_t attempts = 0;
+    bool timeout = false;
+    bool solved = false;
+};
+
+void mergeCounters(Counters& dst, const Counters& src) {
+    dst.dagNodes += src.dagNodes;
+    dst.dagEdges += src.dagEdges;
+    dst.dagStreams += src.dagStreams;
+    dst.portalVisited += src.portalVisited;
+    dst.portalIncluded += src.portalIncluded;
+    dst.portalTruncations += src.portalTruncations;
+    dst.intervalNodes += src.intervalNodes;
+    dst.bsNodes += src.bsNodes;
+    dst.naiveNodes += src.naiveNodes;
+    dst.singleStreamNodes += src.singleStreamNodes;
+    dst.dpFallbacks += src.dpFallbacks;
+    dst.dpIntervals += src.dpIntervals;
+    dst.dpMaskUpdates += src.dpMaskUpdates;
+    dst.dpCalls += src.dpCalls;
+    dst.dpSuccess += src.dpSuccess;
+    dst.dpFailed += src.dpFailed;
+    dst.dpTimeout += src.dpTimeout;
+    dst.dagAttempts += src.dagAttempts;
+    dst.dagWorkLimit += src.dagWorkLimit;
+    dst.mazeTimeouts += src.mazeTimeouts;
+    dst.traceFailures += src.traceFailures;
+    dst.validationFailures += src.validationFailures;
+    dst.attachSeconds += src.attachSeconds;
+    dst.dpCoreSeconds += src.dpCoreSeconds;
+    for (int i = 0; i <= 64; ++i) dst.streamDistribution[i] += src.streamDistribution[i];
+    for (const auto& item : src.fallbackReasons)
+        dst.fallbackReasons[item.first] += item.second;
+}
+
+// Deterministic fork/join over a fixed candidate count.  The worker only fills
+// its own result slot; no graph or state mutation is allowed inside `task`.
+template <typename Task>
+void parallelFor(int count, int threads, Task task) {
+    if (count <= 0) return;
+    const int workers = std::max(1, std::min(threads, count));
+    if (workers == 1) {
+        for (int i = 0; i < count; ++i) task(i);
+        return;
+    }
+    std::atomic<int> next{0};
+    std::vector<std::thread> pool;
+    pool.reserve(workers);
+    for (int t = 0; t < workers; ++t)
+        pool.emplace_back([&]() {
+            int index = 0;
+            while ((index = next.fetch_add(1)) < count) task(index);
+        });
+    for (auto& worker : pool) worker.join();
+}
 
 // A single-net solver over one frozen resource snapshot.  Resource prices are
 // read once through edgeCost() and remain fixed during the entire DAG DP.
@@ -436,8 +516,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     const auto& cfg = model.config;
     if (cfg.value("routing_mode", std::string("exact")) != "f2f_jdag")
         throw std::invalid_argument("routeF2fJdag requires routing_mode=f2f_jdag");
-    if (model.parameters.threads != 1)
-        throw std::invalid_argument("F2F-JDAG formal mode is single-threaded");
+    if (model.parameters.threads < 1 || model.parameters.threads > 64)
+        throw std::invalid_argument("Invalid F2F-JDAG thread count");
     if (cfg.value("prefer_hbt_nonincrease", false) || cfg.count("hbt_budget"))
         throw std::invalid_argument("F2F-JDAG excludes HBT quantity protection or budget");
     if (cfg.value("enable_hbt_footprint", false))
@@ -516,11 +596,28 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     const double alphaO = cfg.value("jdag_overflow_weight", 1.0);
     if (!std::isfinite(alphaO) || alphaO < 0)
         throw std::invalid_argument("Invalid overflow weight");
+    const int threadCount = model.parameters.threads;
+    // Candidate evaluation is batched.  A batch of 4*threads nets keeps every
+    // worker busy while bounding the number of candidates that become stale
+    // between the snapshot barrier and the serial commit.
+    const int batchSize = std::max(1, cfg.value("jdag_batch",
+        Json(threadCount > 1 ? threadCount * 4 : 1)).get<int>());
+    // Strict-capacity batches are kept smaller: stale HBT choices within one
+    // batch are rejected by the serial commit and must be recomputed.
+    const int stage3Batch = std::max(1, cfg.value("jdag_stage3_batch",
+        Json(threadCount > 1 ? threadCount : 1)).get<int>());
+    // Strict-capacity batches are much more sensitive to snapshot staleness
+    // (an HBT site taken by an earlier commit invalidates the candidate), so
+    // parallel Stage 3 is opt-in; Stage 1 uses the negotiable policy and is
+    // safely batch-parallel by default.
+    const bool parallelStage3 = cfg.value("jdag_parallel_stage3", false);
 
     report["inventory"] = model.inventory();
     report["algorithm"] = "F2F-JDAG";
     report["routing_mode"] = "f2f_jdag";
-    report["thread_count"] = 1;
+    report["thread_count"] = threadCount;
+    report["batch_size"] = batchSize;
+    report["parallel_stage3"] = parallelStage3;
     report["dp_solver"] = solverName;
     report["capacity_policy"] = "wire/via negotiable in stages 1/2; strict in stage 3; HBT always exclusive";
     report["weights"] = cfg.at("weights");
@@ -548,6 +645,13 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     if (netOrder == "pin_hpwl") {
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
             return std::tie(netPins[a], hpwl[a], a) <
+                   std::tie(netPins[b], hpwl[b], b);
+        });
+    } else if (netOrder == "hard_first") {
+        // Hardest (largest fanout) nets first.  A time-limited Stage 1 must not
+        // leave the nets that Stage 3 maze cannot recover at the tail.
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return std::tie(netPins[a], hpwl[a], a) >
                    std::tie(netPins[b], hpwl[b], b);
         });
     } else {
@@ -716,18 +820,187 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         }
     };
 
+    // Snapshot-era joint candidate used by the batched Stage 1 path.  The
+    // frozen view is read-only; ledger mutation happens in the commit loop.
+    auto computeJoint = [&](int net, unsigned expansion, size_t width,
+                            const Deadline& parent) -> JointCandidate {
+        JointCandidate candidate;
+        const int pinCount = int(graph->terminals(net).size());
+        const double netLimit = pinCount >= config.largeNetPins
+            ? config.largeNetSeconds : config.netSeconds;
+        Deadline limit(parent, netLimit);
+        auto& local = candidate.counters;
+        try {
+            const auto view = graph->readView(net);
+            std::shared_ptr<const ProjectedTopology> topology;
+            {
+                const auto start = Clock::now();
+                topology = projectTopology(*graph, net);
+                candidate.fluteSeconds = secondsSince(start);
+            }
+            PortalDAG dag;
+            {
+                const auto start = Clock::now();
+                ++local.dagAttempts;
+                dag = buildPortalDAG(*graph, net, *topology, width, expansion, &view, limit);
+                candidate.dagSeconds = secondsSince(start);
+            }
+            local.dagNodes += dag.nodes.size();
+            local.dagEdges += dag.edgeCount();
+            local.dagStreams += dag.streamCount();
+            local.portalVisited += dag.portalVisited;
+            local.portalIncluded += dag.portalIncluded;
+            local.portalTruncations += dag.portalTruncations;
+            for (Resource resource : dag.blocked)
+                for (int owner : graph->users(resource))
+                    if (owner != net) candidate.blockers.insert(owner);
+
+            DagSolution solution;
+            {
+                const auto start = Clock::now();
+                JdagSolver solver(*graph, net, &view, limit, config.dp, local);
+                solution = solver.solve(dag);
+                candidate.dpSeconds = secondsSince(start);
+            }
+            if (!solution.solved) {
+                ++local.dpFailed;
+                candidate.reason = "NO_DAG_ROUTE";
+                return candidate;
+            }
+            ++local.dpSuccess;
+            {
+                const auto start = Clock::now();
+                if (!normalizeRoute(*graph, net, solution.route)) {
+                    ++local.traceFailures;
+                    candidate.reason = "NORMALIZE_FAILED";
+                    return candidate;
+                }
+                candidate.traceSeconds = secondsSince(start);
+            }
+            {
+                const auto start = Clock::now();
+                graph->validate(net, solution.route, &view);
+                candidate.prepared = graph->prepareRoute(net, solution.route);
+                candidate.validationSeconds = secondsSince(start);
+            }
+            candidate.route = std::move(solution.route);
+            candidate.proxy = solution.proxy;
+            candidate.hbtSites = std::move(solution.hbtSites);
+            candidate.method = "joint_DP_stage1";
+            candidate.solved = true;
+        } catch (const SearchTimeout&) {
+            ++local.dpTimeout;
+            candidate.reason = "SEARCH_LIMIT";
+        } catch (const DAGWorkLimit&) {
+            ++local.dagWorkLimit;
+            candidate.reason = "DAG_NODE_LIMIT";
+        } catch (const std::exception& error) {
+            ++local.dpFailed;
+            candidate.reason = error.what();
+        }
+        return candidate;
+    };
+
+    // Snapshot-era maze candidate used by the batched Stage 3 path.
+    auto computeMaze = [&](int net, const Deadline& parent) -> MazeCandidate {
+        MazeCandidate candidate;
+        const int pinCount = int(graph->terminals(net).size());
+        const double netLimit = pinCount >= config.largeNetPins
+            ? config.mazeLargeNetSeconds : mazeNetSeconds;
+        Deadline limit(parent, netLimit);
+        try {
+            const auto view = graph->readView(net);
+            Routes routes;
+            {
+                const auto start = Clock::now();
+                ++candidate.attempts;
+                SparseMaze maze(*graph, net, limit, &view);
+                routes = maze.seed(config.sparseStride, false);
+                candidate.mazeSeconds = secondsSince(start);
+            }
+            if (routes.empty()) {
+                candidate.reason = "MAZE_FAILED";
+                return candidate;
+            }
+            Route route = std::move(routes.front());
+            if (!normalizeRoute(*graph, net, route)) {
+                candidate.reason = "NORMALIZE_FAILED";
+                return candidate;
+            }
+            {
+                const auto start = Clock::now();
+                graph->validate(net, route, &view);
+                candidate.prepared = graph->prepareRoute(net, route);
+                candidate.validationSeconds = secondsSince(start);
+            }
+            candidate.route = std::move(route);
+            candidate.solved = true;
+        } catch (const SearchTimeout&) {
+            candidate.timeout = true;
+            candidate.reason = "MAZE_LIMIT";
+        } catch (const std::exception& error) {
+            candidate.reason = error.what();
+        }
+        return candidate;
+    };
+
     // Stage 1: native joint initial routing on every net.
     report["stages"] = Json::array();
     {
         const auto start = Clock::now();
         Deadline deadline(seedSeconds);
         size_t processed = 0;
-        for (int net : order) {
-            if (deadline.expired()) break;
-            attempt(net, 0, config.portalWidth, deadline, 1, false);
-            if (++processed % 1000 == 0)
-                std::cout << "JDAG_PROGRESS stage=1 nets=" << processed
-                          << " seconds=" << secondsSince(start) << std::endl;
+        if (threadCount == 1) {
+            for (int net : order) {
+                if (deadline.expired()) break;
+                attempt(net, 0, config.portalWidth, deadline, 1, false);
+                if (++processed % 1000 == 0)
+                    std::cout << "JDAG_PROGRESS stage=1 nets=" << processed
+                              << " seconds=" << secondsSince(start) << std::endl;
+            }
+        } else {
+            for (size_t begin = 0; begin < order.size(); begin += batchSize) {
+                if (deadline.expired()) break;
+                const size_t end = std::min(order.size(), begin + batchSize);
+                const int count = int(end - begin);
+                std::vector<JointCandidate> batch(count);
+                parallelFor(count, threadCount, [&](int i) {
+                    batch[i] = computeJoint(order[begin + i], 0, config.portalWidth, deadline);
+                });
+                for (int i = 0; i < count; ++i) {
+                    const int net = order[begin + i];
+                    auto& candidate = batch[i];
+                    Accumulator commitTimer(commitSeconds);
+                    mergeCounters(counters, candidate.counters);
+                    fluteSeconds += candidate.fluteSeconds;
+                    dagBuildSeconds += candidate.dagSeconds;
+                    dpSeconds += candidate.dpSeconds;
+                    traceSeconds += candidate.traceSeconds;
+                    validationSeconds += candidate.validationSeconds;
+                    for (int owner : candidate.blockers)
+                        state[net].blockers.insert(owner);
+                    ++processed;
+                    if (!candidate.solved) {
+                        state[net].reason = candidate.reason;
+                    } else if (!graph->available(*candidate.prepared)) {
+                        // Another net earlier in this batch took the same HBT
+                        // site (or a spacing neighbor).  Recompute this net
+                        // against the live ledger, exactly as the serial path
+                        // would have seen it.
+                        attempt(net, 0, config.portalWidth, deadline, 1, false);
+                    } else {
+                        graph->commitPrepared(net, candidate.prepared);
+                        state[net].route = std::move(candidate.route);
+                        state[net].prepared = candidate.prepared;
+                        state[net].proxy = candidate.proxy;
+                        state[net].method = candidate.method;
+                        state[net].reason.clear();
+                    }
+                    if (processed % 1000 == 0)
+                        std::cout << "JDAG_PROGRESS stage=1 nets=" << processed
+                                  << " seconds=" << secondsSince(start) << std::endl;
+                }
+            }
         }
         report["stages"].push_back({{"stage", 1}, {"seconds", secondsSince(start)},
             {"processed", processed}, {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
@@ -774,6 +1047,12 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         const auto start = Clock::now();
         Deadline deadline(stage3Seconds);
         graph->capacityPolicy(CapacityPolicy::JDAGFinalStrict);
+        const std::string stage3Order = cfg.value("jdag_stage3_order", std::string("default"));
+        if (stage3Order != "default" && stage3Order != "hard_first")
+            throw std::invalid_argument("Unknown jdag_stage3_order");
+        std::vector<int> workPins(state.size());
+        if (stage3Order == "hard_first")
+            for (int net : order) workPins[net] = int(graph->terminals(net).size());
         size_t processed = 0;
         for (unsigned round = 0; round < config.stage3Rounds && !deadline.expired(); ++round) {
             bool changed = false;
@@ -784,13 +1063,76 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             std::stable_sort(work.begin(), work.end(), [&](int a, int b) {
                 if (bool(state[a].prepared) != bool(state[b].prepared))
                     return preparedFirst ? bool(state[a].prepared) : !bool(state[a].prepared);
+                if (stage3Order == "hard_first" && !state[a].prepared && !state[b].prepared &&
+                    workPins[a] != workPins[b])
+                    return workPins[a] > workPins[b];
                 return false;
             });
-            for (int net : work) {
-                if (deadline.expired()) break;
-                if (!pressured(*graph, state[net])) continue;
-                ++processed;
-                if (mazeAttempt(net, deadline)) changed = true;
+            if (threadCount == 1 || !parallelStage3) {
+                for (int net : work) {
+                    if (deadline.expired()) break;
+                    if (!pressured(*graph, state[net])) continue;
+                    ++processed;
+                    if (mazeAttempt(net, deadline)) changed = true;
+                }
+            } else {
+                size_t cursor = 0;
+                while (cursor < work.size() && !deadline.expired()) {
+                    std::vector<int> nets;
+                    while (cursor < work.size() && int(nets.size()) < stage3Batch) {
+                        const int net = work[cursor++];
+                        if (pressured(*graph, state[net])) nets.push_back(net);
+                    }
+                    if (nets.empty()) continue;
+                    std::vector<MazeCandidate> batch(nets.size());
+                    parallelFor(int(nets.size()), threadCount, [&](int i) {
+                        batch[i] = computeMaze(nets[i], deadline);
+                    });
+                    for (size_t i = 0; i < nets.size(); ++i) {
+                        const int net = nets[i];
+                        auto& candidate = batch[i];
+                        Accumulator commitTimer(commitSeconds);
+                        mazeSeconds += candidate.mazeSeconds;
+                        validationSeconds += candidate.validationSeconds;
+                        ++counters.stage3Attempts;
+                        ++processed;
+                        if (candidate.timeout) ++counters.mazeTimeouts;
+                        if (!candidate.solved) {
+                            state[net].reason = candidate.reason;
+                            continue;
+                        }
+                        auto& current = state[net];
+                        if (current.prepared) {
+                            const double deltaOverflow =
+                                graph->overflowSquaredDelta(current.prepared, candidate.prepared);
+                            const double deltaCost =
+                                candidate.prepared->cost() - current.prepared->cost();
+                            const bool better = deltaOverflow < -1e-12 ||
+                                (std::abs(deltaOverflow) <= 1e-12 && deltaCost < -1e-9);
+                            if (!better) continue;
+                            if (!graph->replacePrepared(net, candidate.prepared)) continue;
+                        } else {
+                            if (!graph->available(*candidate.prepared)) {
+                                // The batch snapshot is stale for this net
+                                // (typically an HBT site taken by an earlier
+                                // commit).  Re-run the maze against the live
+                                // ledger before giving up on the net.
+                                if (mazeAttempt(net, deadline)) changed = true;
+                                else if (!state[net].prepared)
+                                    state[net].reason = "RESOURCE_CONFLICT";
+                                continue;
+                            }
+                            graph->commitPrepared(net, candidate.prepared);
+                        }
+                        state[net].route = std::move(candidate.route);
+                        state[net].prepared = candidate.prepared;
+                        state[net].method = "sparse_maze";
+                        state[net].reason.clear();
+                        state[net].proxy = jdag::infinity;
+                        ++counters.stage3Accepted;
+                        changed = true;
+                    }
+                }
             }
             saveBest();
             if (!changed) break;
@@ -1034,6 +1376,10 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         }
     }
 
+    // Module timers accumulate worker time in parallel mode, so the routing
+    // wall is captured separately.  Serial mode keeps the historical sum for
+    // bit-compatible reporting with the frozen single-thread artifacts.
+    const double routingWallSeconds = secondsSince(wallStart);
     const auto quality = qualityOf(*graph, state);
     Routes routes;
     routes.reserve(state.size());
@@ -1146,10 +1492,16 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     report["dp_attach_seconds"] = counters.attachSeconds;
     report["dp_core_seconds"] = counters.dpCoreSeconds;
     report["guide_output_seconds"] = outputSeconds;
-    report["global_routing_seconds"] = initializationSeconds + fluteSeconds + dagBuildSeconds +
+    const double moduleSeconds = initializationSeconds + fluteSeconds + dagBuildSeconds +
         dpSeconds + traceSeconds + validationSeconds + commitSeconds + mazeSeconds;
+    report["module_worker_seconds"] = moduleSeconds;
+    report["global_routing_seconds"] = threadCount > 1 ? routingWallSeconds : moduleSeconds;
+    report["routing_wall_seconds"] = routingWallSeconds;
     report["process_wall_seconds"] = processWall;
-    report["timing_scope"] = "initialization through guide output; input import excluded; module times may nest";
+    report["timing_scope"] = threadCount > 1
+        ? "global_routing_seconds is wall time from router entry through the final commit; "
+          "module_worker_seconds sums per-worker candidate time and may exceed wall time"
+        : "initialization through guide output; input import excluded; module times may nest";
     for (const auto& stage : report["stages"])
         report["stage" + std::to_string(stage["stage"].get<int>()) + "_seconds"] = stage["seconds"];
     rusage usage{};

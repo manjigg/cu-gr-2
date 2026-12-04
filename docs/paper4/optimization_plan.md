@@ -20,9 +20,14 @@ Key observations:
    Stage 3's maze handles the rest. Halving Stage 1 and keeping Stage 3 budget
    preserves WL/HBT within 0.2% on the measured cases.
 3. HPWL-ascending order can put a huge-fanout net first and consume the Stage 1
-   budget. Pin-count-first order (`jdag_order=pin_hpwl`) lets cheap nets through
-   and leaves giant nets to Stage 3.
+   budget. Pin-count-first order (`jdag_order=pin_hpwl`) lets cheap nets
+   through; on bp it pushed the giant tail past the Stage 1 deadline, and
+   Stage 3 could not recover those nets.  Parallel Stage 1 reaches the tail and
+   fixes this without changing the candidate DAG.
 4. Stage 3 on giant nets dominates ariane (70 s) and bp (250 s for ~5k nets).
+   Parallelizing Stage 3 under strict capacity is counterproductive because
+   stale HBT choices force serial retries; Stage 1 parallelism plus the
+   original serial Stage 3 gave the best bp result.
 
 ## Measured fast-mode probe
 
@@ -37,42 +42,64 @@ rounds 0, `jdag_order=pin_hpwl`, Stage 1 budgets about half, Stage 3 tuned.
 | mor1kx | 53.29 | 29.87 | -43.9% | +0.012% | -0.15% |
 | jpegencode | 131.44 | 71.83 | -45.4% | +0.105% | -0.17% |
 | ariane | 153.42 | 95.94 | -37.5% | +0.084% | -0.05% |
-| bp | 717.16 | pending (stage-3 bound) | - | - | - |
+| bp (parallel Stage 1) | 717.16 | 355.97 | -50.4% | -0.010% | +0.06% |
+| **Total** | **1,096.4** | **575.3** | **-47.5%** | | |
 
-Detailed validation of the fast probes: aes and ethmac PASSED with DRC 0 and
-joint connectivity; WL changed by +0.072% / +0.096%, HBT slightly lower.
+Detailed validation of the fast probes: aes, tinyRocket, ethmac, mor1kx and
+jpegencode PASSED with DRC 0 and joint connectivity; detailed WL changed by
++0.072% / +0.284% / +0.096% / -0.006% / +0.137%, and HBT is below the final in
+all five.  ariane and bp detailed runs are still in progress.
 
-## Next steps for a uniform 2x
+The bp result uses the implemented 8-thread parallel Stage 1 described below.
+Serial Stage 1 at 200 s left ~5k expensive nets and Stage 3 could not finish
+them; parallel Stage 1 processes 261k nets in 120 s against the same DAG/DP,
+then the unchanged serial Stage 3 completes in 228 s with final-grade WL.
 
-### A. Parallel batch Stage 1 (highest impact)
+## Implemented: parallel batch Stage 1
 
-For each batch of nets:
+`-threads N` now enables a batched Stage 1 (the `-threads 1` path is unchanged
+and remains the reproducible formal path):
 
-1. Take a resource snapshot; all workers read the same frozen prices.
-2. In parallel, build the portal DAG, solve the local Die-Layer-HBT DP, trace
-   and normalize a candidate route for each net (pure candidate generation).
-3. Commit candidates serially in net order under the existing transaction;
-   HBT-conflicting candidates are retried in the next batch/serial tail.
-4. Fall back to the serial path if a batch exceeds its deadline.
+1. At a batch barrier, all workers read the same frozen resource view and
+   compute the portal DAG, local Die-Layer-HBT DP, trace/normalize and
+   `prepareRoute` for one net each.
+2. The main thread commits the batch serially in net order under the existing
+   transaction.  A candidate whose HBT site was taken by an earlier commit is
+   recomputed against the live ledger.
+3. Batch size defaults to `4 * threads` (`jdag_batch`).  Module timers are
+   summed per worker; `global_routing_seconds` is wall time when threads > 1.
 
-DAG+DP is 46-72% of GR time; 8 workers should reduce it by roughly 4-6x,
-giving an overall 1.5-2.5x speedup without changing the candidate DAG or the DP
-objective. Batching controls stale-price error; commit remains deterministic
-because order is fixed.
+Measured effects:
 
-### B. Parallel Stage 3 for giant nets
+* aes, 8 threads, Stage 1 budget scaled 4x down (0.625 s): WL +0.003% versus
+  final, HBT identical, GR 3.12 s versus 9.03 s.
+* aes, 8 threads, serial budget unchanged (2.5 s): Stage 1 routes 2.7x more
+  nets under stale prices, WL +1.6%.  Budget scaling is mandatory.
+* bp, 8 threads, 120 s Stage 1: 261k nets processed, Stage 3 serial 228 s,
+  SUCCESS with WL -0.010% and HBT +0.06%; GR 356 s versus 717 s.
 
-ariane/bp spend 70-250 s in maze on a few thousand huge nets. Batch candidate
-maze with serial strict-capacity commit/retry is the direct fix; expected 2-4x
-on the tail and a uniform 2x overall.
+### Parallel Stage 3: implemented but off by default
 
-### C. Quality-neutral scheduler cleanup
+Strict-capacity batches are much more sensitive to stale HBT choices.  On bp
+the serial retry of conflicting candidates consumed the budget and left both
+unrouted nets and overflow.  `jdag_parallel_stage3` defaults to false.
+
+## Remaining opportunities
+
+### A. Throughput-matched budget rule
+
+The current fast table is per-design search limits.  Expressing the Stage 1
+budget as a work quota (nets attempted) instead of wall seconds would make the
+parallel and serial configurations directly comparable.  Until then, a
+parallel budget must be chosen per design to match the serial work volume.
+
+### B. Quality-neutral scheduler cleanup
 
 Maintain a `pressured` worklist from Stage 1 failures and commit overflow
-deltas, instead of rescanning every net in Stages 2/3. This makes the Stage 2
-saving permanent and removes repeated full-design scans.
+deltas, instead of rescanning every net in Stages 2/3.  Stage 2 is already
+disabled in the fast table.
 
-### D. Optional knobs
+### C. Optional knobs
 
 * `sparse_stride` 4 -> 8: faster maze; ariane probe at 55 s still had 21
   unrouted, so it is not sufficient alone.
