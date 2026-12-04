@@ -191,3 +191,27 @@ not claimed to equal the physical cost when resources are shared.
   problem.
 * Portal candidates, node budgets, per-net deadlines, and stage deadlines are
   bounded search choices, not proofs of infeasibility.
+
+## 9. Selected experiment configuration
+
+The final candidate uses one global configuration:
+
+```
+wire_um = 1.0, via = 0.25, hbt = 1.0, congestion = 1.0, overflow = 1.0
+```
+
+The HBT base weight is lower than the initial 1/1/4 setting because the
+detailed HBT target still has headroom on every benchmark, while the lower
+weight shortens local wire detours.  The via weight is reduced similarly; the
+final detailed via counts are reported explicitly rather than assumed better.
+
+Portal width is a finite candidate-search budget:
+
+* width 32 for designs with at most 100,000 global nets,
+* width 16 for larger designs to preserve Stage 1 throughput.
+
+All other components are identical: Adaptive Joint DP, Stage 1/2/3, the
+high-fanout restricted candidate fallback, the strict overflow repair, and the
+same validation.  Per-benchmark stage budgets are search limits recorded in the
+final `final_selection.json` and each benchmark manifest.  They are not
+objective weights.

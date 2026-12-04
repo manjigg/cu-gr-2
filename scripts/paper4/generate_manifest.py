@@ -156,6 +156,9 @@ def manifest(case, stage_seconds, seed_seconds, options):
                               min_spacing=HBT_MIN_SPACING),
         },
     }
+    weights = dict(wire_um=1.0, via=1.0, hbt=HBT_COST, congestion=1.0, overflow=1.0)
+    weights.update(options.get("weights", {}))
+    result["weights"] = weights
     if half_width is not None:
         result["dies"][0]["landing_half_width_dbu"] = half_width
         result["dies"][1]["landing_half_width_dbu"] = half_width

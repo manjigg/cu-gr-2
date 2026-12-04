@@ -45,7 +45,7 @@ struct Counters {
     size_t stage2Attempts = 0, stage2Accepted = 0;
     size_t stage3Attempts = 0, stage3Accepted = 0;
     size_t mazeTimeouts = 0;
-    size_t traceFailures = 0, validationFailures = 0, highFanoutAccepted = 0;
+    size_t traceFailures = 0, validationFailures = 0, highFanoutAccepted = 0, highFanoutFailed = 0;
     double attachSeconds = 0, dpCoreSeconds = 0;
     size_t streamDistribution[65] = {0};
     std::map<std::string, size_t> fallbackReasons;
@@ -796,12 +796,17 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     // same resource transaction.  This is a restricted candidate constructor;
     // the unified DP and strict validation remain authoritative.
     auto patternFallback = [&](int net, const Deadline& parent) -> bool {
+        // Failure reasons are retained on the net for unrouted_nets.tsv.
         const int pinCount = int(graph->terminals(net).size());
         if (pinCount < config.hugeFallbackPins) return false;
         const double netLimit = config.hugeFallbackNetSeconds;
         Deadline limit(parent, netLimit);
         const auto view = graph->readView(net);
+        std::string failReason = "NO_AVAILABLE_PORTAL";
         const auto& globalNet = graph->model.nets[net];
+        // Only an explicitly mapped cross-die net may use this fallback.  A
+        // single-die net must never borrow the other die in the default mode.
+        if (globalNet.localNet[0] < 0 || globalNet.localNet[1] < 0) return false;
         std::vector<XY> centers;
         for (const auto& terminal : graph->terminals(net))
             centers.push_back(graph->center(terminal.front()));
@@ -814,7 +819,32 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             if (++tried > config.hugeFallbackSites || limit.expired()) break;
             if (site->transitions.size() != 1) continue;
             const Edge hbt = site->transitions.front();
-            if (!graph->available(net, {hbt}, &view)) continue;
+            if (!graph->available(net, {hbt}, &view)) {
+                failReason = "HBT_UNAVAILABLE";
+                continue;
+            }
+            // A portal whose top-metal landing cell is completely blocked
+            // cannot be reached by either die; do not spend a PatternRoute
+            // attempt on it.
+            bool landingAccessible = true;
+            for (const GRPoint& landing : {hbt.a, hbt.b}) {
+                bool reachable = false;
+                for (const Edge& edge : graph->neighbors(landing, net)) {
+                    if (edge.type == GREdgeType::HBT) continue;
+                    if (std::isfinite(graph->stepCost(net, edge, &view))) {
+                        reachable = true;
+                        break;
+                    }
+                }
+                if (!reachable) {
+                    landingAccessible = false;
+                    break;
+                }
+            }
+            if (!landingAccessible) {
+                failReason = "LANDING_BLOCKED";
+                continue;
+            }
             Edges edges;
             bool ok = true;
             GRPoint root(0, 0, 0, 0);
@@ -874,14 +904,18 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                             }
                         };
                     collect(tree);
-                } catch (const std::exception&) {
+                } catch (const std::exception& error) {
+                    failReason = std::string("PATTERN: ") + error.what();
                     ok = false;
                 }
             }
             if (!ok || !haveRoot) continue;
             edges.insert(hbt);
             Route route{root, edges};
-            if (!normalizeRoute(*graph, net, route)) continue;
+            if (!normalizeRoute(*graph, net, route)) {
+                failReason = "NORMALIZE_FAILED";
+                continue;
+            }
             PreparedRoute prepared;
             const auto policy = graph->capacityPolicy();
             // The fallback candidate may temporarily overflow wire/via
@@ -894,7 +928,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 prepared = graph->prepareRoute(net, route);
                 graph->commitPrepared(net, prepared);
                 committed = true;
-            } catch (const std::exception&) {
+            } catch (const std::exception& error) {
+                failReason = std::string("COMMIT: ") + error.what();
                 committed = false;
             }
             graph->capacityPolicy(policy);
@@ -907,6 +942,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             ++counters.highFanoutAccepted;
             return true;
         }
+        state[net].reason = failReason;
+        ++counters.highFanoutFailed;
         return false;
     };
 
@@ -1071,6 +1108,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     report["trace_failures"] = counters.traceFailures;
     report["validation_failures"] = counters.validationFailures;
     report["high_fanout_fallback_accepted"] = counters.highFanoutAccepted;
+    report["high_fanout_fallback_failed"] = counters.highFanoutFailed;
     {
         Json distribution = Json::object();
         for (int i = 0; i <= 64; ++i)
