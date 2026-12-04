@@ -101,11 +101,14 @@ The completed small-design final results are:
 | tinyRocket | 328,884 | 207,489 | 1,971 | 0 | passed |
 | ethmac | 395,738 | 217,541 | 3,835 | 0 | passed |
 | mor1kx | 1,343,689 | 560,316 | 4,714 | 0 | passed |
+| jpegencode | 2,499,790 | 1,427,779 | 17,476 | 0 | passed |
 
-The four cases use the final `roundD32` guides.  The large-design
-(`roundD16`/fallback-budget) results are recorded only after their TritonRoute
-and joint checks complete.  Values are reported as measured; missing or failed
-cases remain `MISSING`/`FAILED`, never zero.
+The small four use the final `roundD32` guides; jpegencode uses its
+`roundD16` guides.  All seven published final global outputs independently pass
+`validate_output.py` (`final_validation/*_published.json`).  The remaining
+large-design results are recorded only after their TritonRoute and joint
+checks complete.  Values are reported as measured; missing or failed cases
+remain `MISSING`/`FAILED`, never zero.
 
 ## 6. Legacy 2D regression
 
