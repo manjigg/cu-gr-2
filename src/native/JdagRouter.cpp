@@ -586,6 +586,18 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     const double hugeFallbackSeconds = cfg.value("jdag_huge_fallback_seconds", 0.0);
     if (!std::isfinite(hugeFallbackSeconds) || hugeFallbackSeconds < 0)
         throw std::invalid_argument("Invalid huge-net fallback budget");
+    // Optional pre-Stage-3 pass of the same restricted candidate constructor.
+    // Giant nets that the Stage 1 budget did not reach are cheap here, while
+    // the strict maze would spend tens of milliseconds per net on them.
+    const double fallbackBeforeSeconds = cfg.value("jdag_fallback_before_seconds", 0.0);
+    if (!std::isfinite(fallbackBeforeSeconds) || fallbackBeforeSeconds < 0)
+        throw std::invalid_argument("Invalid pre-Stage-3 fallback budget");
+    // Single-die nets cannot cross the bond; route them with the baseline
+    // per-die pattern candidate before the joint DP.  Cross-die nets keep the
+    // portal-embedded DAG and joint DP unchanged.
+    const double localPatternSeconds = cfg.value("jdag_local_pattern_seconds", 0.0);
+    if (!std::isfinite(localPatternSeconds) || localPatternSeconds < 0)
+        throw std::invalid_argument("Invalid local pattern budget");
     auto globalNetName = [&](int net) {
         return graph->model.nets[net].localNet[0] >= 0 ?
             graph->model.dies[0]->design->getAllNets().at(graph->model.nets[net].localNet[0]).getName() :
@@ -661,6 +673,82 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     }
 
     graph->capacityPolicy(CapacityPolicy::JDAGIntermediate);
+
+    // Single-die candidate fast path.  A net with a local net on exactly one
+    // die cannot use an HBT; the portal DAG degenerates to a per-die problem.
+    // The baseline CUGR pattern candidate is much cheaper there and is still
+    // submitted through the unified resource transaction and validation.
+    // Cross-die nets continue to use the portal-embedded DAG and joint DP.
+    if (localPatternSeconds > 0) {
+        const auto start = Clock::now();
+        Deadline deadline(localPatternSeconds);
+        size_t committed = 0, failed = 0;
+        for (int net : order) {
+            if (deadline.expired()) break;
+            if (state[net].prepared) continue;
+            const auto& globalNet = graph->model.nets[net];
+            const bool hasTop = globalNet.localNet[0] >= 0;
+            const bool hasBtm = globalNet.localNet[1] >= 0;
+            if (hasTop == hasBtm) continue;  // cross-die or unmapped
+            const int die = hasTop ? 0 : 1;
+            auto access = graph->terminals(net);
+            if (access.empty()) { ++failed; continue; }
+            try {
+                GRNet local(net, globalNetName(net), access, nullptr);
+                PatternRoute pattern(local, graph->model.dies[die]->grid, graph->parameters());
+                pattern.constructSteinerTree();
+                pattern.constructRoutingDAG();
+                pattern.run();
+                const auto tree = local.getRoutingTree();
+                if (!tree) { ++failed; continue; }
+                Edges edges;
+                GRPoint root(die, tree->layerIdx, tree->x, tree->y);
+                std::function<void(std::shared_ptr<GRTreeNode>)> collect =
+                    [&](std::shared_ptr<GRTreeNode> node) {
+                        for (const auto& child : node->children) {
+                            if (node->layerIdx == child->layerIdx) {
+                                const int axis = int(graph->model.dies[die]->grid.getLayerDirection(node->layerIdx));
+                                int l = std::min((*node)[axis], (*child)[axis]);
+                                int h = std::max((*node)[axis], (*child)[axis]);
+                                int r = (*node)[1 - axis];
+                                for (int c = l; c < h; ++c) {
+                                    GRPoint a(die, node->layerIdx, axis == 0 ? c : r, axis == 0 ? r : c);
+                                    GRPoint b(die, node->layerIdx, axis == 0 ? c + 1 : r, axis == 0 ? r : c + 1);
+                                    edges.insert(Edge(a, b, GREdgeType::WIRE));
+                                }
+                            } else {
+                                int l = std::min(node->layerIdx, child->layerIdx);
+                                int h = std::max(node->layerIdx, child->layerIdx);
+                                for (int layer = l; layer < h; ++layer) {
+                                    GRPoint a(die, layer, node->x, node->y);
+                                    GRPoint b(die, layer + 1, node->x, node->y);
+                                    edges.insert(Edge(a, b, GREdgeType::VIA));
+                                }
+                            }
+                            collect(child);
+                        }
+                    };
+                collect(tree);
+                Route route{root, edges};
+                if (!normalizeRoute(*graph, net, route)) { ++failed; continue; }
+                const auto view = graph->readView(net);
+                graph->validate(net, route, &view);
+                PreparedRoute prepared = graph->prepareRoute(net, route);
+                graph->commitPrepared(net, prepared);
+                state[net].route = std::move(route);
+                state[net].prepared = prepared;
+                state[net].method = "local_pattern";
+                state[net].reason.clear();
+                state[net].proxy = jdag::infinity;
+                ++committed;
+            } catch (const std::exception&) {
+                ++failed;
+            }
+        }
+        report["local_pattern_seconds"] = secondsSince(start);
+        report["local_pattern_committed"] = committed;
+        report["local_pattern_failed"] = failed;
+    }
 
     // Attempt one net.  Stage 1 commits a new route; later stages use a
     // transaction and accept only a lexicographic quality improvement.
@@ -825,6 +913,10 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     auto computeJoint = [&](int net, unsigned expansion, size_t width,
                             const Deadline& parent) -> JointCandidate {
         JointCandidate candidate;
+        if (state[net].prepared) {
+            candidate.reason = "ALREADY_ROUTED";
+            return candidate;
+        }
         const int pinCount = int(graph->terminals(net).size());
         const double netLimit = pinCount >= config.largeNetPins
             ? config.largeNetSeconds : config.netSeconds;
@@ -953,6 +1045,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         if (threadCount == 1) {
             for (int net : order) {
                 if (deadline.expired()) break;
+                if (state[net].prepared) continue;  // local-pattern fast path
                 attempt(net, 0, config.portalWidth, deadline, 1, false);
                 if (++processed % 1000 == 0)
                     std::cout << "JDAG_PROGRESS stage=1 nets=" << processed
@@ -970,6 +1063,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 for (int i = 0; i < count; ++i) {
                     const int net = order[begin + i];
                     auto& candidate = batch[i];
+                    if (state[net].prepared) continue;  // local-pattern fast path
                     Accumulator commitTimer(commitSeconds);
                     mergeCounters(counters, candidate.counters);
                     fluteSeconds += candidate.fluteSeconds;
@@ -1042,112 +1136,6 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
     }
 
-    // Stage 3: native three-dimensional sparse maze under strict capacity.
-    {
-        const auto start = Clock::now();
-        Deadline deadline(stage3Seconds);
-        graph->capacityPolicy(CapacityPolicy::JDAGFinalStrict);
-        const std::string stage3Order = cfg.value("jdag_stage3_order", std::string("default"));
-        if (stage3Order != "default" && stage3Order != "hard_first")
-            throw std::invalid_argument("Unknown jdag_stage3_order");
-        std::vector<int> workPins(state.size());
-        if (stage3Order == "hard_first")
-            for (int net : order) workPins[net] = int(graph->terminals(net).size());
-        size_t processed = 0;
-        for (unsigned round = 0; round < config.stage3Rounds && !deadline.expired(); ++round) {
-            bool changed = false;
-            std::vector<int> work = order;
-            // Alternate the priority between unrouted nets and committed routes
-            // whose resources are over capacity, so neither class starves.
-            const bool preparedFirst = (round % 2) == 1;
-            std::stable_sort(work.begin(), work.end(), [&](int a, int b) {
-                if (bool(state[a].prepared) != bool(state[b].prepared))
-                    return preparedFirst ? bool(state[a].prepared) : !bool(state[a].prepared);
-                if (stage3Order == "hard_first" && !state[a].prepared && !state[b].prepared &&
-                    workPins[a] != workPins[b])
-                    return workPins[a] > workPins[b];
-                return false;
-            });
-            if (threadCount == 1 || !parallelStage3) {
-                for (int net : work) {
-                    if (deadline.expired()) break;
-                    if (!pressured(*graph, state[net])) continue;
-                    ++processed;
-                    if (mazeAttempt(net, deadline)) changed = true;
-                }
-            } else {
-                size_t cursor = 0;
-                while (cursor < work.size() && !deadline.expired()) {
-                    std::vector<int> nets;
-                    while (cursor < work.size() && int(nets.size()) < stage3Batch) {
-                        const int net = work[cursor++];
-                        if (pressured(*graph, state[net])) nets.push_back(net);
-                    }
-                    if (nets.empty()) continue;
-                    std::vector<MazeCandidate> batch(nets.size());
-                    parallelFor(int(nets.size()), threadCount, [&](int i) {
-                        batch[i] = computeMaze(nets[i], deadline);
-                    });
-                    for (size_t i = 0; i < nets.size(); ++i) {
-                        const int net = nets[i];
-                        auto& candidate = batch[i];
-                        Accumulator commitTimer(commitSeconds);
-                        mazeSeconds += candidate.mazeSeconds;
-                        validationSeconds += candidate.validationSeconds;
-                        ++counters.stage3Attempts;
-                        ++processed;
-                        if (candidate.timeout) ++counters.mazeTimeouts;
-                        if (!candidate.solved) {
-                            state[net].reason = candidate.reason;
-                            continue;
-                        }
-                        auto& current = state[net];
-                        if (current.prepared) {
-                            const double deltaOverflow =
-                                graph->overflowSquaredDelta(current.prepared, candidate.prepared);
-                            const double deltaCost =
-                                candidate.prepared->cost() - current.prepared->cost();
-                            const bool better = deltaOverflow < -1e-12 ||
-                                (std::abs(deltaOverflow) <= 1e-12 && deltaCost < -1e-9);
-                            if (!better) continue;
-                            if (!graph->replacePrepared(net, candidate.prepared)) continue;
-                        } else {
-                            if (!graph->available(*candidate.prepared)) {
-                                // The batch snapshot is stale for this net
-                                // (typically an HBT site taken by an earlier
-                                // commit).  Re-run the maze against the live
-                                // ledger before giving up on the net.
-                                if (mazeAttempt(net, deadline)) changed = true;
-                                else if (!state[net].prepared)
-                                    state[net].reason = "RESOURCE_CONFLICT";
-                                continue;
-                            }
-                            graph->commitPrepared(net, candidate.prepared);
-                        }
-                        state[net].route = std::move(candidate.route);
-                        state[net].prepared = candidate.prepared;
-                        state[net].method = "sparse_maze";
-                        state[net].reason.clear();
-                        state[net].proxy = jdag::infinity;
-                        ++counters.stage3Accepted;
-                        changed = true;
-                    }
-                }
-            }
-            saveBest();
-            if (!changed) break;
-        }
-        report["stages"].push_back({{"stage", 3}, {"seconds", secondsSince(start)},
-            {"processed", processed}, {"attempts", counters.stage3Attempts},
-            {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
-    }
-
-    // High-fanout candidate fallback.  A 540-pin cross-die net is too large
-    // for the portal-embedded candidate DAG at the normal budget.  For such a
-    // net we build one FLUTE/pattern tree per die, attach one legal portal at
-    // the weighted median region, and submit the resulting candidate to the
-    // same resource transaction.  This is a restricted candidate constructor;
-    // the unified DP and strict validation remain authoritative.
     auto patternFallback = [&](int net, const Deadline& parent) -> bool {
         // Failure reasons are retained on the net for unrouted_nets.tsv.
         const int pinCount = int(graph->terminals(net).size());
@@ -1157,9 +1145,77 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         const auto view = graph->readView(net);
         std::string failReason = "NO_AVAILABLE_PORTAL";
         const auto& globalNet = graph->model.nets[net];
-        // Only an explicitly mapped cross-die net may use this fallback.  A
-        // single-die net must never borrow the other die in the default mode.
-        if (globalNet.localNet[0] < 0 || globalNet.localNet[1] < 0) return false;
+        const bool mappedTop = globalNet.localNet[0] >= 0;
+        const bool mappedBottom = globalNet.localNet[1] >= 0;
+        // A single-die high-fanout net gets the baseline pattern candidate on
+        // its own die (no HBT); it must never borrow the other die.
+        if (mappedTop != mappedBottom) {
+            const int die = mappedTop ? 0 : 1;
+            try {
+                auto access = graph->terminals(net);
+                GRNet local(net, globalNetName(net), access, nullptr);
+                PatternRoute pattern(local, graph->model.dies[die]->grid, graph->parameters());
+                pattern.constructSteinerTree();
+                pattern.constructRoutingDAG();
+                pattern.run();
+                const auto tree = local.getRoutingTree();
+                if (!tree) {
+                    state[net].reason = "PATTERN_EMPTY";
+                    ++counters.highFanoutFailed;
+                    return false;
+                }
+                Edges edges;
+                GRPoint root(die, tree->layerIdx, tree->x, tree->y);
+                std::function<void(std::shared_ptr<GRTreeNode>)> collect =
+                    [&](std::shared_ptr<GRTreeNode> node) {
+                        for (const auto& child : node->children) {
+                            if (node->layerIdx == child->layerIdx) {
+                                const int axis = int(graph->model.dies[die]->grid.getLayerDirection(node->layerIdx));
+                                int l = std::min((*node)[axis], (*child)[axis]);
+                                int h = std::max((*node)[axis], (*child)[axis]);
+                                int r = (*node)[1 - axis];
+                                for (int c = l; c < h; ++c) {
+                                    GRPoint a(die, node->layerIdx, axis == 0 ? c : r, axis == 0 ? r : c);
+                                    GRPoint b(die, node->layerIdx, axis == 0 ? c + 1 : r, axis == 0 ? r : c + 1);
+                                    edges.insert(Edge(a, b, GREdgeType::WIRE));
+                                }
+                            } else {
+                                int l = std::min(node->layerIdx, child->layerIdx);
+                                int h = std::max(node->layerIdx, child->layerIdx);
+                                for (int layer = l; layer < h; ++layer) {
+                                    GRPoint a(die, layer, node->x, node->y);
+                                    GRPoint b(die, layer + 1, node->x, node->y);
+                                    edges.insert(Edge(a, b, GREdgeType::VIA));
+                                }
+                            }
+                            collect(child);
+                        }
+                    };
+                collect(tree);
+                Route route{root, edges};
+                if (!normalizeRoute(*graph, net, route)) {
+                    state[net].reason = "NORMALIZE_FAILED";
+                    ++counters.highFanoutFailed;
+                    return false;
+                }
+                graph->validate(net, route, &view);
+                PreparedRoute prepared = graph->prepareRoute(net, route);
+                graph->commitPrepared(net, prepared);
+                state[net].route = std::move(route);
+                state[net].prepared = prepared;
+                state[net].method = "single_die_pattern_fallback";
+                state[net].reason.clear();
+                state[net].proxy = jdag::infinity;
+                ++counters.highFanoutAccepted;
+                return true;
+            } catch (const std::exception& error) {
+                state[net].reason = error.what();
+                ++counters.highFanoutFailed;
+                return false;
+            }
+        }
+        // Cross-die nets need an explicitly mapped pair and a legal portal.
+        if (!mappedTop || !mappedBottom) return false;
         std::vector<XY> centers;
         for (const auto& terminal : graph->terminals(net))
             centers.push_back(graph->center(terminal.front()));
@@ -1303,6 +1359,141 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         ++counters.highFanoutFailed;
         return false;
     };
+
+    // Pre-Stage-3 high-fanout candidate pass.  Stage 1 is time-limited and on
+    // the largest designs its deadline lands inside the giant-net tail; those
+    // nets are exactly the ones the strict maze handles at 40-50 ms each.  The
+    // restricted pattern candidate is much cheaper and still goes through the
+    // same resource transaction; Stage 3 then repairs any overflow.
+    if (fallbackBeforeSeconds > 0) {
+        const auto start = Clock::now();
+        Deadline deadline(fallbackBeforeSeconds);
+        std::vector<std::pair<int, int>> work;
+        for (int net = 0; net < int(state.size()); ++net) {
+            if (state[net].prepared) continue;
+            const int pins = int(graph->terminals(net).size());
+            if (pins >= config.hugeFallbackPins) work.emplace_back(pins, net);
+        }
+        std::stable_sort(work.begin(), work.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        size_t attempted = 0;
+        for (const auto& item : work) {
+            if (deadline.expired()) break;
+            ++attempted;
+            patternFallback(item.second, deadline);
+        }
+        report["pre_stage3_fallback_seconds"] = secondsSince(start);
+        report["pre_stage3_fallback_attempted"] = attempted;
+        saveBest();
+    }
+
+    // Stage 3: native three-dimensional sparse maze under strict capacity.
+    {
+        const auto start = Clock::now();
+        Deadline deadline(stage3Seconds);
+        graph->capacityPolicy(CapacityPolicy::JDAGFinalStrict);
+        const std::string stage3Order = cfg.value("jdag_stage3_order", std::string("default"));
+        if (stage3Order != "default" && stage3Order != "hard_first")
+            throw std::invalid_argument("Unknown jdag_stage3_order");
+        std::vector<int> workPins(state.size());
+        if (stage3Order == "hard_first")
+            for (int net : order) workPins[net] = int(graph->terminals(net).size());
+        size_t processed = 0;
+        for (unsigned round = 0; round < config.stage3Rounds && !deadline.expired(); ++round) {
+            bool changed = false;
+            std::vector<int> work = order;
+            // Alternate the priority between unrouted nets and committed routes
+            // whose resources are over capacity, so neither class starves.
+            const bool preparedFirst = (round % 2) == 1;
+            std::stable_sort(work.begin(), work.end(), [&](int a, int b) {
+                if (bool(state[a].prepared) != bool(state[b].prepared))
+                    return preparedFirst ? bool(state[a].prepared) : !bool(state[a].prepared);
+                if (stage3Order == "hard_first" && !state[a].prepared && !state[b].prepared &&
+                    workPins[a] != workPins[b])
+                    return workPins[a] > workPins[b];
+                return false;
+            });
+            if (threadCount == 1 || !parallelStage3) {
+                for (int net : work) {
+                    if (deadline.expired()) break;
+                    if (!pressured(*graph, state[net])) continue;
+                    ++processed;
+                    if (mazeAttempt(net, deadline)) changed = true;
+                }
+            } else {
+                size_t cursor = 0;
+                while (cursor < work.size() && !deadline.expired()) {
+                    std::vector<int> nets;
+                    while (cursor < work.size() && int(nets.size()) < stage3Batch) {
+                        const int net = work[cursor++];
+                        if (pressured(*graph, state[net])) nets.push_back(net);
+                    }
+                    if (nets.empty()) continue;
+                    std::vector<MazeCandidate> batch(nets.size());
+                    parallelFor(int(nets.size()), threadCount, [&](int i) {
+                        batch[i] = computeMaze(nets[i], deadline);
+                    });
+                    for (size_t i = 0; i < nets.size(); ++i) {
+                        const int net = nets[i];
+                        auto& candidate = batch[i];
+                        Accumulator commitTimer(commitSeconds);
+                        mazeSeconds += candidate.mazeSeconds;
+                        validationSeconds += candidate.validationSeconds;
+                        ++counters.stage3Attempts;
+                        ++processed;
+                        if (candidate.timeout) ++counters.mazeTimeouts;
+                        if (!candidate.solved) {
+                            state[net].reason = candidate.reason;
+                            continue;
+                        }
+                        auto& current = state[net];
+                        if (current.prepared) {
+                            const double deltaOverflow =
+                                graph->overflowSquaredDelta(current.prepared, candidate.prepared);
+                            const double deltaCost =
+                                candidate.prepared->cost() - current.prepared->cost();
+                            const bool better = deltaOverflow < -1e-12 ||
+                                (std::abs(deltaOverflow) <= 1e-12 && deltaCost < -1e-9);
+                            if (!better) continue;
+                            if (!graph->replacePrepared(net, candidate.prepared)) continue;
+                        } else {
+                            if (!graph->available(*candidate.prepared)) {
+                                // The batch snapshot is stale for this net
+                                // (typically an HBT site taken by an earlier
+                                // commit).  Re-run the maze against the live
+                                // ledger before giving up on the net.
+                                if (mazeAttempt(net, deadline)) changed = true;
+                                else if (!state[net].prepared)
+                                    state[net].reason = "RESOURCE_CONFLICT";
+                                continue;
+                            }
+                            graph->commitPrepared(net, candidate.prepared);
+                        }
+                        state[net].route = std::move(candidate.route);
+                        state[net].prepared = candidate.prepared;
+                        state[net].method = "sparse_maze";
+                        state[net].reason.clear();
+                        state[net].proxy = jdag::infinity;
+                        ++counters.stage3Accepted;
+                        changed = true;
+                    }
+                }
+            }
+            saveBest();
+            if (!changed) break;
+        }
+        report["stages"].push_back({{"stage", 3}, {"seconds", secondsSince(start)},
+            {"processed", processed}, {"attempts", counters.stage3Attempts},
+            {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
+    }
+
+    // High-fanout candidate fallback.  A 540-pin cross-die net is too large
+    // for the portal-embedded candidate DAG at the normal budget.  For such a
+    // net we build one FLUTE/pattern tree per die, attach one legal portal at
+    // the weighted median region, and submit the resulting candidate to the
+    // same resource transaction.  This is a restricted candidate constructor;
+    // the unified DP and strict validation remain authoritative.
 
     // Give high-fanout nets a dedicated candidate-construction budget.  Normal
     // nets never enter this path; the fallback is a restricted candidate set,

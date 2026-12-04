@@ -108,6 +108,50 @@ Strict-capacity batches are much more sensitive to stale HBT choices.  On bp
 the serial retry of conflicting candidates consumed the budget and left both
 unrouted nets and overflow.  `jdag_parallel_stage3` defaults to false.
 
+## Single-thread tail analysis (bp)
+
+The published bp run is 717 s: Stage 1 joint DP 400 s for 261k nets
+(1.53 ms/net), Stage 2 80 s for 557 attempts, Stage 3 maze 250 s for 5,043
+nets (49.5 ms/net).  The last ~5k nets are the largest fanout nets; the
+wall-clock Stage 1 limit lands inside that tail, so those nets never receive
+a DAG route and the strict maze must handle them at 40-50 ms each.  The same
+physical tail is paid twice: once by the DP budget it exhausts, once by the
+maze.
+
+Module counters confirm the DP is allocation-heavy: 64.1M DP calls for 261k
+nets (246 calls/net), with 146 s in DAG construction and 319 s in the local
+DP.  The maze is cheap on easy nets (~0.2 ms on aes) and expensive only on
+the tail.
+
+Experiments (all single-thread, 200-250 s Stage 1 + tail handling):
+
+| Experiment | Result | Time | WL vs final |
+| --- | --- | ---: | ---: |
+| pre-Stage-3 cross-die fallback, Stage 3 120 s | SUCCESS, 0 unrouted | 281.5 s GR / 343 s wall | +5.70% |
+| same with single-die fallback enabled | SUCCESS, 0 unrouted | 272.0 s GR / 327 s wall | +5.69% |
+| Stage 3 routes everything, 250 s | PARTIAL, 55 unrouted | 246.8 s | n/a |
+| local PatternRoute pass, then 20 s Stage 1 + 120 s Stage 3 | PARTIAL, 119 unrouted | 139.1 s | n/a |
+| serial pin_hpwl 200 s + Stage 3 250 s (old) | PARTIAL, 12 unrouted | 444 s | n/a |
+
+The pre-Stage-3 fallback makes the run complete under 400 s, but the 325
+giant cross-die nets routed by the single-portal PatternRoute contribute
+2.0M um (44% of total WL), which is the entire +5.7%.  The fallback is a
+completeness guarantee, not a quality substitute for the joint DP on giant
+nets.  The Stage 3-only run shows the maze can process 265k nets in 250 s
+(0.94 ms/net) with only 55 failures, so a split that gives the joint DP only
+the hardest few thousand nets and the maze the easy majority is the
+promising direction.
+
+The single-die PatternRoute fast path is much faster than either: 261,867
+single-die nets in 8.47 s (0.032 ms/net, 47 failures).  The 3,615 cross-die
+nets still need the joint DP, and the PatternRoute routes leave wire overflow
+that Stage 3 must repair; the first 20 s/120 s split left 119 unrouted nets,
+so the cross-die and repair budgets are being increased.  This path changes
+the candidate constructor for single-die nets (the joint DP remains
+authoritative for cross-die nets and the unified transaction is unchanged),
+so it must be treated as a runtime-first variant until its detailed WL/DRC
+is measured.
+
 ## Remaining opportunities
 
 ### A. Throughput-matched budget rule
