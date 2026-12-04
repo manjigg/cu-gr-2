@@ -131,6 +131,44 @@ python3 scripts/paper4/verify_final_provenance.py \
 unrouted nets and zero wire overflow.  Detail reports record the exact guide
 and component SHA-256 values in `guide_provenance.json`.
 
+## Fast candidate (post-final optimization)
+
+The fast candidate keeps the final weights, portal widths, DP solver and
+transaction rules.  It sets `jdag_stage2_rounds=0`, keeps the Stage 1 budgets
+used by the fast probe, and uses an 8-thread parallel Stage 1 for bp.  Every
+per-case manifest is preserved in `result-3/paper4/fast2_*` and
+`result-3/paper4/parallel8/bp_t8_s3serial`; the assembled root is
+`result-3/paper4/fastfinal`.
+
+Re-run one preserved manifest (this example reproduces the bp parallel run):
+
+```bash
+python3 scripts/paper4/run_from_manifest.py build-paper4/route \
+    result-3/paper4/final/bp/manifest.json result-3/paper4/fast_bp \
+    --workdir run-paper4 --threads 8 --seed 120 --stage2 0.1 --stage3 250 \
+    --stage2-rounds 0 --fallback 0 --repair 0 --batch 32
+```
+
+Re-run a serial fast case by replaying its own manifest unchanged:
+
+```bash
+python3 scripts/paper4/run_from_manifest.py build-paper4/route \
+    result-3/paper4/fast2_small/aes/manifest.json result-3/paper4/fast_aes \
+    --workdir run-paper4 --threads 1
+```
+
+Assemble and summarize the seven selected fast runs:
+
+```bash
+python3 scripts/paper4/assemble_fast.py
+python3 scripts/paper4/summarize_global.py result-3/paper4/fastfinal
+```
+
+Detailed validation and provenance use the same flow as the published final;
+`scripts/paper4/assemble_fast_detail.py` collects the seven reports into
+`result-3/paper4detail/fastfinal`, after which `summarize_detail.py` and
+`verify_final_provenance.py` can be run with that root.
+
 ## Input verification
 
 ```bash
