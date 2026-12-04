@@ -60,6 +60,10 @@ def main():
                 return f"{value:.{digits}f}"
             return str(value)
         for row in rows:
+            if row.get("status") == "MISSING":
+                stream.write(f"| {row['benchmark']} | MISSING | NA | NA | NA | NA | NA |"
+                             " NA | NA | NA | NA | NA | NA | NA |\n")
+                continue
             stream.write("| {benchmark} | {status} | {gr_wl_um} | {gr_vias} | {ref_hbts} | {new_hbts} |"
                          " {hbt_change_pct} | {wire_overflow} | {unrouted} | {hbt_conflict} |"
                          " {ref_gr_rt_s} | {new_gr_rt_s} | {rt_ratio} | {peak_rss_kb} |\n".format(

@@ -96,7 +96,7 @@ def main():
             if row.get("status") == "MISSING":
                 stream.write(f"| {row['benchmark']} | NA | NA | NA | NA | NA | NA | NA | NA | NA | NA | NA | NA | NA |\n")
                 continue
-            stream.write("| {benchmark} | {ref_wl_um} | {total_wl_um} | {wl_change_pct} | {ref_vias} | {total_vias} | {via_change_pct} | {ref_hbts} | {hbt} | {hbt_change_pct} | {ref_gr_rt_s} | {new_gr_rt_s} | {rt_ratio} |\n".format(
+            stream.write("| {benchmark} | {ref_wl_um} | {total_wl_um} | {wl_change_pct} | {ref_vias} | {total_vias} | {via_change_pct} | {ref_hbts} | {hbt} | {hbt_change_pct} | {ref_gr_rt_s} | {new_gr_rt_s} | {rt_ratio} | {q_norm} |\n".format(
                 **{k: fmt(v) if k not in ("benchmark",) else v for k, v in row.items()}))
     stream = (args.detail_root / "summary.md").open("a")
     stream.write("\n`Q_norm` is the version-selection metric defined as the mean over benchmarks of "

@@ -200,11 +200,14 @@ The final candidate retains the CUGR base weights
 wire_um = 1.0, via = 1.0, hbt = 4.0, congestion = 1.0, overflow = 1.0
 ```
 
-A lower via/HBT weight sweep reduced GR wirelength further, but the aggressive
-guides produced persistent detailed-routing violations on aes/tinyRocket.  The
-final version therefore keeps the routable CUGR weights and applies the
+A lower via/HBT weight sweep reduced GR wirelength slightly, but it was not
+carried to a complete legal seven-case detailed set: the first aggressive
+campaign left persistent violations on aes/tinyRocket, and although aes and
+ethmac could later be detailed to DRC 0, the aggressive candidate still had
+higher detailed via/HBT counts and no complete legality evidence.  The final
+version therefore keeps the routable CUGR weights and applies the
 portal-candidate width as the selected search-budget optimization.  Detailed
-DRC, not GR wirelength alone, decided the final version.
+DRC and completeness, not GR wirelength alone, decided the final version.
 
 Portal width is a finite candidate-search budget:
 

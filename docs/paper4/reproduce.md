@@ -95,6 +95,34 @@ The global summary and the detailed summary are generated only from the
 structured statistics and reports.  Missing values stay `NA`; failed or
 unverified cases are never recorded as zero.
 
+## Final selected version
+
+The final version uses the routable CUGR weights `1 / 1 / 4 / 1 / 1`.
+Portal width is 32 for designs with at most 100,000 global nets and 16 for
+larger designs; the stage budgets scale with design size and are search limits,
+not per-benchmark weight choices.  The selected global runs are
+`result-3/paper4/roundD32` (small designs) and `result-3/paper4/roundD16`
+(large designs):
+
+```bash
+python3 scripts/paper4/publish_final.py \
+    result-3/paper4/roundD32 result-3/paper4/roundD16 \
+    result-3/paper4/final --binary build-paper4/route
+
+python3 scripts/paper4/run_detail_batch.py \
+    /home/wanghh/h3d/OpenROAD/detailroute-3dchange/bin/openroad \
+    result-3/paper4/final result-3/paper4detail/final \
+    --jobs 1 --threads 16 --geometry-tool \
+    /home/wanghh/h3d/OpenROAD/detailroute-3dchange
+
+python3 scripts/paper4/summarize_detail.py \
+    result-3/paper4detail/final result-3/paper4/final
+```
+
+`publish_final.py` rejects a selected source unless it is `SUCCESS` with zero
+unrouted nets and zero wire overflow.  Detail reports record the exact guide
+and component SHA-256 values in `guide_provenance.json`.
+
 ## Input verification
 
 ```bash
