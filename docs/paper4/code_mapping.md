@@ -24,6 +24,8 @@
 | Backtracking and physical edge construction | `native/JdagRouter.cpp`, `JdagSolver::trace`, `lineEdges` |
 | Cycle/dangling-leaf normalization | `native/JdagRouter.cpp`, `normalizeRoute` |
 | Stage 1/2/3 and lexicographic acceptance | `native/JdagRouter.cpp`, `routeF2fJdag`, `attempt`, `mazeAttempt` |
+| Stage 3 overflow repair | `native/JdagRouter.cpp`, repair loop after Stage 3 |
+| High-fanout restricted candidate fallback | `native/JdagRouter.cpp`, `patternFallback` |
 | Native 3D sparse maze | `native/SparseMaze.{h,cpp}` |
 | Guide/HBT/component output | `native/GuideOutput.cpp`, `writeSolution` |
 | Detail-routing DEF derivation | `scripts/paper4/detail.py`, `derive` |

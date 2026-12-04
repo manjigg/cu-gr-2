@@ -156,6 +156,13 @@ HBT exclusivity, and the current capacity policy before a transaction commits.
   via, and HBT edges; unsuccessful nets are retried in later rounds.  If a net
   still has no candidate, it is reported as unrouted, never fabricated.
 
+For a net that remains unrouted and has very high fanout, Stage 3 may use a
+restricted candidate constructor: one FLUTE/pattern tree per die, one legal
+portal at the weighted-median region, and the resulting tree submitted through
+the same resource transaction.  This is a fallback candidate, not a separate
+router; it is used only after the joint DP and maze stages fail, and every
+result still passes the same terminal, HBT, and capacity validation.
+
 The best complete zero-overflow snapshot is retained and republished at the
 end.  Only then are the top guide, bottom guide, HBT assignment, derived DEFs,
 and component/net mapping written.
