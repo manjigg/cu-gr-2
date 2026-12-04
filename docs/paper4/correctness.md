@@ -87,7 +87,22 @@ The completed Round 1 results are recorded in
 `result-3/paper4detail/round1/summary.md`.  Values are reported as measured;
 missing or failed cases remain `MISSING`/`FAILED`, never zero.
 
-## 6. Input integrity
+## 6. Legacy 2D regression
+
+The original single-die flow was smoke-tested on
+`benchmarks_old/ispd18_sample` with the same binary:
+
+```
+./route -lef .../ispd18_sample.input.lef -def .../ispd18_sample.input.def \
+        -output /tmp/ispd18.guide -threads 1
+```
+
+Exit code 0 and a nonempty guide were produced; the log and guide SHA-256 are in
+`result-3/paper4/correctness_tests/legacy_2d_regression.log` and
+`legacy_2d_guide.sha256`.  The F2F-JDAG path does not call the legacy
+single-die topology optimizers.
+
+## 7. Input integrity
 
 `result-3/paper4/input_manifest.sha256` covers all 16 original LEF/DEF files.
 `sha256sum -c` passes after every experiment.  The original benchmark files are
