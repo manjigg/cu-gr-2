@@ -67,7 +67,11 @@ def main():
             "detail_wall_s": report.get("detail_wall_seconds"),
             "geometry_top": top.get("geometry"), "geometry_bottom": bottom.get("geometry"),
         })
-    fields = list(rows[0].keys()) if rows else []
+    fields = []
+    for row in rows:
+        for key in row:
+            if key not in fields:
+                fields.append(key)
     with (args.detail_root / "summary.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
