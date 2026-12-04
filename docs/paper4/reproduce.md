@@ -122,6 +122,9 @@ python3 scripts/paper4/run_detail_batch.py \
 
 python3 scripts/paper4/summarize_detail.py \
     result-3/paper4detail/final result-3/paper4/final
+
+python3 scripts/paper4/verify_final_provenance.py \
+    result-3/paper4/final result-3/paper4detail/final
 ```
 
 `publish_final.py` rejects a selected source unless it is `SUCCESS` with zero
