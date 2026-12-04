@@ -44,7 +44,11 @@ def main():
             "stage3_s": stats.get("stage3_seconds"), "wall_s": wall,
             "total_objective": stats.get("total_objective"),
         })
-    fields = list(rows[0].keys()) if rows else []
+    fields = []
+    for row in rows:
+        for key in row:
+            if key not in fields:
+                fields.append(key)
     with (args.root / "summary.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
