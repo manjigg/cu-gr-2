@@ -131,7 +131,7 @@ TCL = '''if {[catch {
     set_thread_count $::env(CUGR_THREADS)
     set_routing_layers -signal $::env(CUGR_LAYERS)
     read_guides $::env(CUGR_GUIDE)
-    detailed_route -output_drc drc.rpt -output_guide_coverage coverage.csv -or_seed 0 -verbose 1
+    detailed_route -output_drc drc.rpt -output_guide_coverage coverage.csv -or_seed __OR_SEED__ -verbose 1
     puts "NATIVE_DESIGN_ROUTED=[design_is_routed -verbose]"
     write_def routed.def
 } problem options]} {puts stderr [dict get $options -errorinfo]; exit 1}
@@ -146,6 +146,7 @@ def main():
         parser.add_argument(arg, type=Path)
     parser.add_argument('--threads',type=int,default=4)
     parser.add_argument('--parallel-dies',action='store_true')
+    parser.add_argument('--or-seed',type=int,default=0)
     parser.add_argument('--geometry-tool',type=Path,help='Existing OpenDB validation directory with audit.py, support/ and export_geometry.tcl')
     args = parser.parse_args()
     exe = args.openroad.resolve()
@@ -214,7 +215,7 @@ def main():
         (job/'placed.def').write_text(text)
         (job/'physical_ports.json').write_text(json.dumps([dict(net=n,site=s,component=v[0],port=v[1],
             layer=v[2],x=v[3],y=v[4]) for (n,s),v in pins.items()], indent=2))
-        (job/'route.tcl').write_text(TCL)
+        (job/'route.tcl').write_text(TCL.replace('__OR_SEED__',str(args.or_seed)))
         layers = re.findall(r'^LAYER (\S+)\s+TYPE ROUTING', lef.read_text(), re.M)
         env = dict(os.environ, CUGR_THREADS=str(args.threads), CUGR_LEF=str(lef), CUGR_DEF=str(job/'placed.def'),
                    CUGR_GUIDE=str(gr/(side+'.guide')), CUGR_LAYERS=layers[0]+'-'+layers[-1])

@@ -20,6 +20,7 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--or-seed", type=int, default=0)
     parser.add_argument("--geometry-tool", type=Path)
     args = parser.parse_args()
     detail_root = args.detail_root.resolve()
@@ -34,7 +35,8 @@ def main():
             raise SystemExit(f"Refusing to overwrite {target}")
         command = [sys.executable, str(script), str(args.openroad.resolve()),
                    str(manifest), str(global_dir), str(target),
-                   "--threads", str(args.threads), "--parallel-dies"]
+                   "--threads", str(args.threads), "--parallel-dies",
+                   "--or-seed", str(args.or_seed)]
         if args.geometry_tool:
             command += ["--geometry-tool", str(args.geometry_tool.resolve())]
         started = time.monotonic()

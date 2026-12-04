@@ -194,16 +194,17 @@ not claimed to equal the physical cost when resources are shared.
 
 ## 9. Selected experiment configuration
 
-The final candidate uses one global configuration:
+The final candidate retains the CUGR base weights
 
 ```
-wire_um = 1.0, via = 0.25, hbt = 1.0, congestion = 1.0, overflow = 1.0
+wire_um = 1.0, via = 1.0, hbt = 4.0, congestion = 1.0, overflow = 1.0
 ```
 
-The HBT base weight is lower than the initial 1/1/4 setting because the
-detailed HBT target still has headroom on every benchmark, while the lower
-weight shortens local wire detours.  The via weight is reduced similarly; the
-final detailed via counts are reported explicitly rather than assumed better.
+A lower via/HBT weight sweep reduced GR wirelength further, but the aggressive
+guides produced persistent detailed-routing violations on aes/tinyRocket.  The
+final version therefore keeps the routable CUGR weights and applies the
+portal-candidate width as the selected search-budget optimization.  Detailed
+DRC, not GR wirelength alone, decided the final version.
 
 Portal width is a finite candidate-search budget:
 

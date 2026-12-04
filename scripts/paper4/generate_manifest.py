@@ -134,6 +134,7 @@ def manifest(case, stage_seconds, seed_seconds, options):
         "jdag_repair_seconds": options.get("jdag_repair_seconds", 30.0),
         "jdag_huge_fallback_pins": options.get("jdag_huge_fallback_pins", 200),
         "jdag_huge_fallback_sites": options.get("jdag_huge_fallback_sites", 8),
+        "jdag_huge_fallback_trials": options.get("jdag_huge_fallback_trials", 8),
         "jdag_huge_fallback_net_seconds": options.get("jdag_huge_fallback_net_seconds", 60.0),
         "jdag_huge_fallback_seconds": options.get("jdag_huge_fallback_seconds", 0.0),
         "jdag_net_seconds": options.get("jdag_net_seconds", 1.0),

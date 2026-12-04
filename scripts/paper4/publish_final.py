@@ -62,8 +62,8 @@ def main():
     args.final.mkdir(parents=True, exist_ok=True)
     selection = {
         "algorithm": "F2F-JDAG",
-        "policy": "portal width 32 for <=100000 global nets, otherwise 16; identical weights/DP/stages/fallback/validation",
-        "weights": {"wire_um": 1.0, "via": 0.25, "hbt": 1.0, "congestion": 1.0, "overflow": 1.0},
+        "policy": "routable CUGR weights; portal width 32 for <=100000 global nets, otherwise 16; identical DP/stages/fallback/validation",
+        "weights": {"wire_um": 1.0, "via": 1.0, "hbt": 4.0, "congestion": 1.0, "overflow": 1.0},
         "git_commit": os.popen("git rev-parse HEAD").read().strip(),
         "binary": str(args.binary),
         "binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),

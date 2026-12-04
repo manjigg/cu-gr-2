@@ -501,6 +501,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     const double repairSeconds = cfg.value("jdag_repair_seconds", 30.0);
     config.hugeFallbackPins = cfg.value("jdag_huge_fallback_pins", Json(200)).get<int>();
     config.hugeFallbackSites = cfg.value("jdag_huge_fallback_sites", Json(8)).get<int>();
+    config.hugeFallbackTrials = cfg.value("jdag_huge_fallback_trials", Json(8)).get<int>();
     config.hugeFallbackNetSeconds = positive(cfg, "jdag_huge_fallback_net_seconds", 60.0);
     const double hugeFallbackSeconds = cfg.value("jdag_huge_fallback_seconds", 0.0);
     if (!std::isfinite(hugeFallbackSeconds) || hugeFallbackSeconds < 0)
@@ -814,9 +815,9 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         const MedianRegion region = weightedMedianRegion(centers, weights);
         const int width = std::max(8, config.hugeFallbackSites);
         auto sites = graph->sitesNearRegion(region.low, region.high, size_t(width));
-        int tried = 0;
+        int inspected = 0, patternTrials = 0;
         for (const Site* site : sites) {
-            if (++tried > config.hugeFallbackSites || limit.expired()) break;
+            if (++inspected > config.hugeFallbackSites || limit.expired()) break;
             if (site->transitions.size() != 1) continue;
             const Edge hbt = site->transitions.front();
             if (!graph->available(net, {hbt}, &view)) {
@@ -845,6 +846,10 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 failReason = "LANDING_BLOCKED";
                 continue;
             }
+            // Bound the expensive per-die PatternRoute work separately from the
+            // cheap availability/accessibility scan.
+            if (patternTrials >= config.hugeFallbackTrials) break;
+            ++patternTrials;
             Edges edges;
             bool ok = true;
             GRPoint root(0, 0, 0, 0);
