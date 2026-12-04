@@ -59,6 +59,8 @@ def main():
             "wl_change_pct": change(total_wl, ref_wl),
             "via_change_pct": change(total_via, ref_via),
             "hbt_change_pct": change(hbt, ref_hbt),
+            "q_norm": (0.5 * total_wl / ref_wl + 0.5 * hbt / ref_hbt)
+                      if total_wl is not None and hbt is not None and ref_wl and ref_hbt else None,
             "ref_gr_rt_s": ref_rt, "new_gr_rt_s": new_rt,
             "rt_ratio": (new_rt / ref_rt) if new_rt is not None and ref_rt else None,
             "top_detail_s": top.get("wall_seconds"), "bottom_detail_s": bottom.get("wall_seconds"),
@@ -88,14 +90,19 @@ def main():
                 **{k: fmt(v) if k not in ("benchmark", "status", "joint_connectivity") else (v if v is not None else "NA")
                    for k, v in row.items()}))
         stream.write("\n## H3D comparison\n\n")
-        stream.write("| Benchmark | Ref WL | New WL | WL change % | Ref Vias | New Vias | Via change % | Ref HBTs | New HBTs | HBT change % | Ref GR RT | New GR RT | RT ratio |\n")
-        stream.write("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+        stream.write("| Benchmark | Ref WL | New WL | WL change % | Ref Vias | New Vias | Via change % | Ref HBTs | New HBTs | HBT change % | Ref GR RT | New GR RT | RT ratio | Q_norm |\n")
+        stream.write("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
         for row in rows:
             if row.get("status") == "MISSING":
-                stream.write(f"| {row['benchmark']} | NA | NA | NA | NA | NA | NA | NA | NA | NA | NA | NA | NA |\n")
+                stream.write(f"| {row['benchmark']} | NA | NA | NA | NA | NA | NA | NA | NA | NA | NA | NA | NA | NA |\n")
                 continue
             stream.write("| {benchmark} | {ref_wl_um} | {total_wl_um} | {wl_change_pct} | {ref_vias} | {total_vias} | {via_change_pct} | {ref_hbts} | {hbt} | {hbt_change_pct} | {ref_gr_rt_s} | {new_gr_rt_s} | {rt_ratio} |\n".format(
                 **{k: fmt(v) if k not in ("benchmark",) else v for k, v in row.items()}))
+    stream = (args.detail_root / "summary.md").open("a")
+    stream.write("\n`Q_norm` is the version-selection metric defined as the mean over benchmarks of "
+                 "`0.5 * DetailedWL_new / DetailedWL_ref + 0.5 * HBT_new / HBT_ref`; lower is better. "
+                 "It is not the router's internal objective.\n")
+    stream.close()
     with (args.detail_root / "runtime_summary.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["benchmark", "top_detail_s", "bottom_detail_s", "detail_sum_s", "detail_wall_s", "global_routing_s", "end_to_end_wall_s"])
@@ -122,6 +129,7 @@ def main():
             "hbt_better_count": sum(1 for r in complete if (r["hbt_change_pct"] or 0) < 0),
             "both_better_count": sum(1 for r in complete
                                      if (r["wl_change_pct"] or 0) < 0 and (r["hbt_change_pct"] or 0) < 0),
+            "q_norm": mean([r["q_norm"] for r in complete]),
             "rt_4x_count": sum(1 for r in complete if (r["rt_ratio"] or 0) <= 4),
             "rt_5x_count": sum(1 for r in complete if (r["rt_ratio"] or 0) <= 5),
         }

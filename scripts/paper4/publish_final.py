@@ -10,6 +10,8 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 CASES = ["aes", "tinyRocket", "ethmac", "mor1kx", "jpegencode", "ariane", "bp"]
@@ -18,6 +20,8 @@ THRESHOLD = 100000
 
 def load(root, case):
     path = root / case / "output" / "routing_statistics.json"
+    if not path.exists():
+        return None
     stats = json.loads(path.read_text())
     metrics = stats.get("metrics") or {}
     return {
@@ -50,7 +54,15 @@ def main():
     for case in CASES:
         a = load(args.round32, case)
         b = load(args.round16, case)
-        chosen = a if a["portal_width"] == 32 else b
+        candidates = [candidate for candidate in (a, b) if candidate is not None]
+        if not candidates:
+            raise SystemExit(f"No completed source for {case}")
+        expected = 32 if int(candidates[0]["total_nets"]) <= THRESHOLD else 16
+        matching = [candidate for candidate in candidates
+                    if candidate["portal_width"] == expected]
+        if not matching:
+            raise SystemExit(f"No source with policy width {expected} for {case}")
+        chosen = matching[0]
         if chosen["status"] != "SUCCESS" or chosen["unrouted_nets"] or chosen["wire_overflow"]:
             raise SystemExit(f"Selected source is not complete for {case}: {chosen}")
         selected[case] = chosen
@@ -70,11 +82,10 @@ def main():
         "cases": selected,
     }
     (args.final / "final_selection.json").write_text(json.dumps(selection, indent=2) + "\n")
-    for name in ("summary.md", "summary.csv", "stage_runtime.csv"):
-        for root in (args.round32, args.round16):
-            if (root / name).exists():
-                shutil.copyfile(root / name, args.final / name)
-                break
+    # Summaries must cover all seven selected cases, not one partial round.
+    here = Path(__file__).resolve().parent
+    for script in ("summarize_global.py", "summarize_modules.py"):
+        subprocess.run([sys.executable, str(here / script), str(args.final)], check=True)
     print(json.dumps(selection, indent=2))
     return 0
 
