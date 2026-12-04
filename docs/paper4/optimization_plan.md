@@ -78,6 +78,30 @@ Measured effects:
 * bp, 8 threads, 120 s Stage 1: 261k nets processed, Stage 3 serial 228 s,
   SUCCESS with WL -0.010% and HBT +0.06%; GR 356 s versus 717 s.
 
+The same quarter-budget scaling was tested on the other serial-fast cases
+(Stage 3 unchanged, `jdag_order=pin_hpwl`):
+
+| Benchmark | Serial fast GR (s) | 8-thread GR (s) | WL vs final | HBT vs final |
+| --- | ---: | ---: | ---: | --- |
+| aes | 4.34 | 3.12 | +0.003% | 408 = 408 |
+| tinyRocket | 8.76 | 7.23 | -0.001% | 1971 = 1971 |
+| ethmac | 8.59 | 7.57 | +0.005% | 3834 vs 3835 |
+| mor1kx | 29.87 | 28.20 | +0.0003% | 4714 = 4714 |
+| jpegencode | 71.83 | 51.83 | -0.002% | 17476 = 17476 |
+| ariane | 95.94 | 79.47 | +0.0004% | 15857 vs 15850 |
+| bp | n/a (serial fast failed) | 355.97 | -0.010% | 17720 vs 17709 |
+
+The uniform 8-thread total is 533.4 s versus 1,096.4 s (-51.3%), with every
+case SUCCESS and zero unrouted/overflow.  The six newly routed cases are now
+being validation-run through TritonRoute from
+`result-3/paper4/uniform8`; the bp detailed run (same output) is already in
+progress.
+
+These are global-quality probes, not detailed-validated results.  They show
+that the 8-thread policy can be made quality-neutral, but every new guide set
+still needs its own TritonRoute validation.  The validated fast candidate
+therefore keeps the six serial runs and uses parallel Stage 1 only for bp.
+
 ### Parallel Stage 3: implemented but off by default
 
 Strict-capacity batches are much more sensitive to stale HBT choices.  On bp
