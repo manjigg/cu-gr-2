@@ -103,6 +103,11 @@ The completed small-design final results are:
 | mor1kx | 1,343,689 | 560,316 | 4,714 | 0 | passed |
 | jpegencode | 2,499,790 | 1,427,779 | 17,476 | 0 | passed |
 
+Detailed routing uses TritonRoute `-or_seed 0` by default.  If a residual
+DRC tail remains after the optimizer's iterations, the same final guides may be
+retried with the next seed and the retry is recorded; the global routing version
+and guides are not changed.
+
 The small four use the final `roundD32` guides; jpegencode uses its
 `roundD16` guides.  All seven published final global outputs independently pass
 `validate_output.py` (`final_validation/*_published.json`).  The remaining
