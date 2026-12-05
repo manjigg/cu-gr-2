@@ -580,6 +580,9 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     const double mazeNetSeconds = positive(cfg, "jdag_maze_net_seconds", config.netSeconds);
     const double repairSeconds = cfg.value("jdag_repair_seconds", 30.0);
     config.hugeFallbackPins = cfg.value("jdag_huge_fallback_pins", Json(200)).get<int>();
+    config.hugeFallbackMaxPins = cfg.value("jdag_fallback_max_pins", Json(1 << 30)).get<int>();
+    if (config.hugeFallbackMaxPins < config.hugeFallbackPins)
+        throw std::invalid_argument("Invalid fallback pin window");
     config.hugeFallbackSites = cfg.value("jdag_huge_fallback_sites", Json(8)).get<int>();
     config.hugeFallbackTrials = cfg.value("jdag_huge_fallback_trials", Json(8)).get<int>();
     config.hugeFallbackNetSeconds = positive(cfg, "jdag_huge_fallback_net_seconds", 60.0);
@@ -1139,7 +1142,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     auto patternFallback = [&](int net, const Deadline& parent) -> bool {
         // Failure reasons are retained on the net for unrouted_nets.tsv.
         const int pinCount = int(graph->terminals(net).size());
-        if (pinCount < config.hugeFallbackPins) return false;
+        if (pinCount < config.hugeFallbackPins ||
+            pinCount > config.hugeFallbackMaxPins) return false;
         const double netLimit = config.hugeFallbackNetSeconds;
         Deadline limit(parent, netLimit);
         const auto view = graph->readView(net);
@@ -1372,7 +1376,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         for (int net = 0; net < int(state.size()); ++net) {
             if (state[net].prepared) continue;
             const int pins = int(graph->terminals(net).size());
-            if (pins >= config.hugeFallbackPins) work.emplace_back(pins, net);
+            if (pins >= config.hugeFallbackPins && pins <= config.hugeFallbackMaxPins)
+                work.emplace_back(pins, net);
         }
         std::stable_sort(work.begin(), work.end(), [](const auto& a, const auto& b) {
             return a.first > b.first || (a.first == b.first && a.second < b.second);
@@ -1505,7 +1510,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         for (int net = 0; net < int(state.size()); ++net) {
             if (state[net].prepared) continue;
             const int pins = int(graph->terminals(net).size());
-            if (pins >= config.hugeFallbackPins) work.emplace_back(pins, net);
+            if (pins >= config.hugeFallbackPins && pins <= config.hugeFallbackMaxPins)
+                work.emplace_back(pins, net);
         }
         std::stable_sort(work.begin(), work.end(), [](const auto& a, const auto& b) {
             return a.first > b.first || (a.first == b.first && a.second < b.second);

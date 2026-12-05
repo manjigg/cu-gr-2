@@ -18,6 +18,7 @@ struct JdagConfig {
     double largeNetSeconds = 10.0;
     double mazeLargeNetSeconds = 60.0;
     int hugeFallbackPins = 200;
+    int hugeFallbackMaxPins = 1 << 30;
     int hugeFallbackSites = 8;
     int hugeFallbackTrials = 8;
     double hugeFallbackNetSeconds = 60.0;

@@ -136,6 +136,7 @@ Experiments (all single-thread, 200-250 s Stage 1 + tail handling):
 | local pass + 60 s Stage 1 + 250 s Stage 3 + 30 s fallback + 60 s repair | PARTIAL, 3 unrouted / 2 overflow | 365.1 s | -1.13% (partial) |
 | same, 16-pin fallback threshold and 90 s repair | PARTIAL, 2 unrouted | 372.3 s | -0.92% (partial) |
 | same, 2048-site fallback search | **SUCCESS, 0 unrouted / 0 overflow** | **307.2 s GR / 346.5 s wall** | **-0.449%** |
+| same + pre-Stage-3 fallback for cross-die nets up to 40 pins | **SUCCESS, 0 unrouted / 0 overflow** | **296.4 s GR** | **-0.29%** |
 | serial pin_hpwl 200 s + Stage 3 250 s (old) | PARTIAL, 12 unrouted | 444 s | n/a |
 
 The pre-Stage-3 fallback makes the run complete under 400 s, but the 325
@@ -157,10 +158,13 @@ zero overflow; WL is 4.2406M versus the final 4.2597M (-0.449%) and HBT is
 17,665 versus 17,709.  The two remaining nets in the previous run were
 rejected only by the restricted fallback, not by the unified graph.
 
-Single-thread bp is therefore under 400 s with final-grade WL/HBT.  The
-seven-case single-thread total becomes 526.5 s when the six serial-fast cases
+Single-thread bp is therefore under 400 s with final-grade WL/HBT.  A
+pre-Stage-3 fallback that also covers cross-die nets up to 40 pins commits
+1,199 such nets in 60 s, leaving 1,773 nets for Stage 3 and finishing in
+296.4 s GR with WL -0.29% and HBT 17,639 (lower than the final).  The
+seven-case single-thread total becomes 515.7 s when the six serial-fast cases
 (219.3 s) are combined with this bp run, versus 1,096.4 s for the final
-(-52.0%).  This path changes the candidate constructor for single-die nets
+(-52.9%).  This path changes the candidate constructor for single-die nets
 (the joint DP remains authoritative for cross-die nets and the unified
 transaction is unchanged), so it must be treated as a runtime-first variant
 until its detailed WL/DRC is measured.
@@ -182,7 +186,11 @@ disabled in the fast table.
 
 ### C. Optional knobs
 
-* `sparse_stride` 4 -> 8: faster maze; ariane probe at 55 s still had 21
-  unrouted, so it is not sufficient alone.
+* `sparse_stride` 4 -> 8 is not a win: on the fast schedule aes is unchanged
+  (4.35 s), tinyRocket 9.49 vs 8.76 s, ethmac 9.08 vs 8.59 s, mor1kx 33.83 vs
+  29.87 s, jpegencode 69.41 vs 71.83 s, ariane 93.31 vs 95.94 s, with WL/HBT
+  unchanged.  On the single-thread bp local path stride 8 leaves 4 unrouted
+  at 344.1 s versus 0 unrouted at 307.2 s with stride 4.  The maze cost is
+  dominated by terminal/HBT handling rather than raw grid expansion.
 * Portal width reduction: candidate-DAG cost scales with width; test only after
   A/B because it directly trades WL.
