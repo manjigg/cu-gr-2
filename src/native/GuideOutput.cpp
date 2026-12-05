@@ -1,5 +1,6 @@
 #include "GuideOutput.h"
 #include "gr/GlobalRouter.h"
+#include <algorithm>
 
 namespace native3d {
 static std::ofstream outputFile(const std::string& dir,const std::string& name) {
@@ -9,6 +10,7 @@ static std::ofstream outputFile(const std::string& dir,const std::string& name) 
     return os;
 }
 Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const std::string& dir,const std::vector<bool>* selected) {
+    const int guideExpand=g.model.config.value("guide_expand_gcells", 0);
     auto top=outputFile(dir,"top.guide"),bottom=outputFile(dir,"bottom.guide");
     auto hbt=outputFile(dir,"hbt_assignment.tsv"),components=outputFile(dir,"components.jsonl");
     auto treeLog=outputFile(dir,"route_edges.tsv");
@@ -105,6 +107,19 @@ Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const 
             std::vector<std::pair<int,utils::BoxT<int>>> guides;
             GlobalRouter::componentGuides(grid,g.parameters(),local,guides,pinArea,wireArea);
             for(const auto& pin:pins[i]) for(auto p:pin) guides.emplace_back(p.layerIdx,utils::BoxT<int>(p.x,p.y));
+            if(guideExpand>0) {
+                // Give the detailed router lateral freedom around the global
+                // route.  The search result is unchanged; only the guide boxes
+                // grow, so the global-routing cost is identical.
+                const int sx=int(grid.getSize(0)),sy=int(grid.getSize(1));
+                for(auto& guide:guides) {
+                    auto& box=guide.second;
+                    box.x.low=std::max(0,box.x.low-guideExpand);
+                    box.y.low=std::max(0,box.y.low-guideExpand);
+                    box.x.high=std::min(sx-1,box.x.high+guideExpand);
+                    box.y.high=std::min(sy-1,box.y.high+guideExpand);
+                }
+            }
             std::set<std::array<DBU,5>> unique;
             for(const auto& box:guides) unique.insert({{grid.getGridline(0,box.second.x.low),
                 grid.getGridline(1,box.second.y.low),grid.getGridline(0,box.second.x.high+1),
