@@ -204,6 +204,60 @@ run (bp_lp9) is SUCCESS but at 397.3 s wall and WL -0.206%, both worse than
 the no-pre-pass run bp_lp6, so the pre-pass is not used in the selected
 single-thread candidate.
 
+## Maze constant-factor optimization (v2 single-thread candidate)
+
+The Stage 3 maze, not the search volume, was the remaining bottleneck: bp
+expanded 21.5M nodes in 161.8 s (7.5 us per expansion), and jpeg / ariane /
+mor1kx showed 4-6 us per expansion.  callgrind on aes attributed about 17%
+of all instructions to `malloc`/`free`, plus red-black-tree inserts for the
+per-net line sets and Boost R-tree node selection; the dense-label workspace
+was already active only up to 400k nodes per design, so mor1kx (734k),
+jpegencode (1.45M), ariane (2.25M) and bp (3.28M) fell back to an
+`unordered_map` for every label access.
+
+Four changes remove those constants without changing the search:
+
+1. `jdag_maze_dense_nodes` (default 400000, candidate runs 4000000) lets the
+   generation-stamped dense label array cover the large grids (about 150 MB
+   per thread at bp).
+2. `RoutingGraph` keeps a dense mirror of the `used` resource ledger,
+   updated at every commit / replace / release, so `externalDemand` becomes
+   an array read instead of a hash lookup.  `used_mirror_mismatches` reports
+   0 on every measured run.
+3. The maze's `connected` set uses generation flags, `targets` a small
+   vector, `lines` sorted vectors, and `neighbors` a reused buffer, removing
+   per-point/per-expansion allocations.  Membership semantics are unchanged.
+4. The DP segment cache is an `unordered_map` instead of a red-black tree.
+
+Sequential single-thread runs of the seven cases (`result-3/paper4/
+singlefast_v2`, all `-threads 1`, Stage 1 budgets 2.0/3.5/3.0/9.0/30/22/45 s
+and Stage 3 sized to finish):
+
+| Benchmark | Router wall (s) | Process (s) | GR WL (um) | HBT | Stage 3 (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| aes | 3.87 | 4.41 | 132,892.2 | 406 | 1.6 |
+| tinyRocket | 7.61 | 8.68 | 306,139.7 | 1,968 | 3.6 |
+| ethmac | 7.86 | 9.11 | 373,127.0 | 3,824 | 4.1 |
+| mor1kx | 26.37 | 30.01 | 1,269,260.3 | 4,707 | 15.4 |
+| jpegencode | 58.61 | 66.92 | 2,372,724.8 | 17,446 | 24.4 |
+| ariane | 67.50 | 76.34 | 2,912,603.4 | 15,842 | 40.5 |
+| bp | 201.83 | 214.73 | 4,239,425.1 | 17,717 | 141.0 |
+| **Total** | **373.7** | **410.2** | | | |
+
+All runs are SUCCESS with zero unrouted nets, zero wire/via overflow and
+zero ledger mismatches.  Versus the published final on the same metrics
+(1,153.4 s router wall / 1,195.9 s process) the total is -67.6% / -65.7%.
+bp alone drops from 330.6 s to 201.8 s, with Stage 3 250.2 -> 141.0 s and
+maze 161.8 -> 129.6 s at 21.6M expansions (6.0 us per expansion).  Quality
+is preserved: aes / tinyRocket / ethmac / mor1kx have the same GR WL and HBT
+as the earlier fast runs; jpeg adds 23 um and ariane 36 um; bp has
+4,239,425 um (-0.475% versus the final) and 17,717 HBT (+8 versus the final,
+-27.1% versus H3D).
+
+Detailed validation: aes guide/component hashes are identical to the
+validated fast run, so its report is reused; the other six cases are being
+revalidated from the v2 guides in `result-3/paper4detail/singlefast_v2`.
+
 ## Remaining opportunities
 
 ### A. Throughput-matched budget rule
