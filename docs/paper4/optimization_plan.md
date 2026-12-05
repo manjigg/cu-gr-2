@@ -254,8 +254,12 @@ as the earlier fast runs; jpeg adds 23 um and ariane 36 um; bp has
 4,239,425 um (-0.475% versus the final) and 17,717 HBT (+8 versus the final,
 -27.1% versus H3D).
 
-Detailed validation: aes guide/component hashes are identical to the
-validated fast run, so its report is reused; the other six cases are being
+Detailed validation: all seven cases PASSED with DRC 0, joint connectivity
+passed and geometry passed; the provenance check passes with 0 errors.
+Detailed WL differs from the published final by -0.247% to +0.283% (bp
+-0.247%, ariane +0.118%, jpegencode +0.125%, tinyRocket +0.283%).  The
+seven-case Q_norm is **0.8796** versus 0.8800 for the final.  aes reuses the
+validated fast report (identical guide/component hashes); the other six were
 revalidated from the v2 guides in `result-3/paper4detail/singlefast_v2`.
 
 ## Remaining opportunities
