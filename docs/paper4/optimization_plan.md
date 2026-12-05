@@ -92,11 +92,9 @@ The same quarter-budget scaling was tested on the other serial-fast cases
 | bp | n/a (serial fast failed) | 355.97 | -0.010% | 17720 vs 17709 |
 
 The uniform 8-thread total is 533.4 s versus 1,096.4 s (-51.3%), with every
-case SUCCESS and zero unrouted/overflow.  The six newly routed cases have now
-passed TritonRoute detailed validation: aes, tinyRocket, ethmac, mor1kx,
-jpegencode and ariane are all DRC 0 with joint connectivity passed; detailed
-WL differs from the final by -0.015% to +0.035%, and HBT is equal or lower.
-The bp detailed run is in progress from the same output.
+case SUCCESS and zero unrouted/overflow.  All seven cases have now passed TritonRoute detailed validation, including
+bp (DRC 0, joint connectivity passed, WL -0.023%).  The seven-case Q_norm is
+0.8801 versus 0.8800 for the final, and the provenance check passes.
 
 Six of the seven uniform guide sets are now detailed-validated; the earlier
 serial-fast hybrid is no longer the leading candidate: its ariane detail run
@@ -137,6 +135,8 @@ Experiments (all single-thread, 200-250 s Stage 1 + tail handling):
 | same, 16-pin fallback threshold and 90 s repair | PARTIAL, 2 unrouted | 372.3 s | -0.92% (partial) |
 | same, 2048-site fallback search | **SUCCESS, 0 unrouted / 0 overflow** | **307.2 s GR / 346.5 s wall** | **-0.449%** |
 | same + pre-Stage-3 fallback for cross-die nets up to 40 pins | **SUCCESS, 0 unrouted / 0 overflow** | **296.4 s GR** | **-0.29%** |
+| same with the fallback window up to 100 pins | **SUCCESS, 0 unrouted / 0 overflow** | **282.8 s GR** | **-0.206%** |
+| same with the window up to 200 pins, Stage 3 200 s | PARTIAL, 10 unrouted | 264.2 s | n/a |
 | serial pin_hpwl 200 s + Stage 3 250 s (old) | PARTIAL, 12 unrouted | 444 s | n/a |
 
 The pre-Stage-3 fallback makes the run complete under 400 s, but the 325
@@ -162,9 +162,10 @@ Single-thread bp is therefore under 400 s with final-grade WL/HBT.  A
 pre-Stage-3 fallback that also covers cross-die nets up to 40 pins commits
 1,199 such nets in 60 s, leaving 1,773 nets for Stage 3 and finishing in
 296.4 s GR with WL -0.29% and HBT 17,639 (lower than the final).  The
-seven-case single-thread total becomes 515.7 s when the six serial-fast cases
+seven-case single-thread total becomes 502.1 s when the six serial-fast cases
 (219.3 s) are combined with this bp run, versus 1,096.4 s for the final
-(-52.9%).  This path changes the candidate constructor for single-die nets
+(-54.2%).  Widening the window to 100 pins commits 2,015 nets in 90 s and
+leaves 1,051 nets for Stage 3; WL stays below the final at -0.206%.  This path changes the candidate constructor for single-die nets
 (the joint DP remains authoritative for cross-die nets and the unified
 transaction is unchanged), so it must be treated as a runtime-first variant
 until its detailed WL/DRC is measured.
