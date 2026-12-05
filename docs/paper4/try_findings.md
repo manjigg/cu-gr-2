@@ -76,3 +76,18 @@ Fairness note for the paper: the H3D reference detailed values were produced
 with stock (unexpanded) guides, so a guide-policy gain is a flow-level
 contribution and must be described as such (and ideally applied to the
 baseline guides too) before it can be compared as a router-only result.
+
+## Guide-policy variants on mor1kx (negative)
+
+| Variant | Detailed WL | vs 1-gcell | Detailed vias | DRT time |
+| --- | ---: | ---: | ---: | ---: |
+| no expansion | 1,343,647 | - | 559,982 | 18 min |
+| spare 1 gcell (perpendicular) | 1,331,476 | - | 521,481 | 49 min |
+| + along-wire expansion | 1,332,893 | +0.106% | 519,965 | 39 min |
+| adaptive 2 gcell (spare >= 50%) | 1,350,356 | +1.42% | 539,656 | 36 min |
+
+The perpendicular 1-gcell policy remains the WL winner.  Along-wire
+expansion trades about 0.1% WL for slightly fewer vias and faster detailed
+routing; the adaptive 2-gcell policy is worse than the baseline on mor1kx.
+Both variants stay available behind `guide_expand_along` and
+`guide_expand_spare_fraction`, default off.
