@@ -134,6 +134,8 @@ Experiments (all single-thread, 200-250 s Stage 1 + tail handling):
 | local PatternRoute pass, then 20 s Stage 1 + 120 s Stage 3 | PARTIAL, 119 unrouted | 139.1 s | n/a |
 | local PatternRoute pass, then 60 s Stage 1 + 150 s Stage 3 | PARTIAL, 90 unrouted | 207.5 s | n/a |
 | local pass + 60 s Stage 1 + 250 s Stage 3 + 30 s fallback + 60 s repair | PARTIAL, 3 unrouted / 2 overflow | 365.1 s | -1.13% (partial) |
+| same, 16-pin fallback threshold and 90 s repair | PARTIAL, 2 unrouted | 372.3 s | -0.92% (partial) |
+| same, 2048-site fallback search | **SUCCESS, 0 unrouted / 0 overflow** | **307.2 s GR / 346.5 s wall** | **-0.449%** |
 | serial pin_hpwl 200 s + Stage 3 250 s (old) | PARTIAL, 12 unrouted | 444 s | n/a |
 
 The pre-Stage-3 fallback makes the run complete under 400 s, but the 325
@@ -148,15 +150,20 @@ promising direction.
 The single-die PatternRoute fast path is much faster than either: 261,867
 single-die nets in 8.47 s (0.032 ms/net, 47 failures).  The 3,615 cross-die
 nets are now the bottleneck: a 60 s Stage 1 reaches only 746 of them, and the
-remaining cross-die nets cost ~53-85 ms each in Stage 3.  A 250 s Stage 3 plus
-30 s post-fallback and 60 s strict repair run finished in 365.1 s GR with only
-3 unrouted and 2 wire-overflow resources; its partial WL is 4.212M versus the
-final 4.260M, and HBT is 17,199 versus 17,709.  The last run lowers the
-fallback threshold to 16 pins and raises repair to 90 s.  This path changes
-the candidate constructor for single-die nets (the joint DP remains
-authoritative for cross-die nets and the unified transaction is unchanged),
-so it must be treated as a runtime-first variant until its detailed WL/DRC
-is measured.
+remaining cross-die nets cost ~53-85 ms each in Stage 3.  The 250 s Stage 3,
+60 s cross-die Stage 1, 16-pin post-fallback with a 2048-site search and
+strict repair complete in **307.2 s GR / 346.5 s wall** with zero unrouted and
+zero overflow; WL is 4.2406M versus the final 4.2597M (-0.449%) and HBT is
+17,665 versus 17,709.  The two remaining nets in the previous run were
+rejected only by the restricted fallback, not by the unified graph.
+
+Single-thread bp is therefore under 400 s with final-grade WL/HBT.  The
+seven-case single-thread total becomes 526.5 s when the six serial-fast cases
+(219.3 s) are combined with this bp run, versus 1,096.4 s for the final
+(-52.0%).  This path changes the candidate constructor for single-die nets
+(the joint DP remains authoritative for cross-die nets and the unified
+transaction is unchanged), so it must be treated as a runtime-first variant
+until its detailed WL/DRC is measured.
 
 ## Remaining opportunities
 
