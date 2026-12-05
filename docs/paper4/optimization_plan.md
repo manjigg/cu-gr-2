@@ -91,15 +91,21 @@ The same quarter-budget scaling was tested on the other serial-fast cases
 | ariane | 95.94 | 79.47 | +0.0004% | 15857 vs 15850 |
 | bp | n/a (serial fast failed) | 355.97 | -0.010% | 17720 vs 17709 |
 
-The uniform 8-thread total is 533.4 s versus 1,096.4 s (-51.3%), with every
-case SUCCESS and zero unrouted/overflow.  All seven cases have now passed TritonRoute detailed validation, including
-bp (DRC 0, joint connectivity passed, WL -0.023%).  The seven-case Q_norm is
-0.8801 versus 0.8800 for the final, and the provenance check passes.
+Metric note: the serial-fast column is the serial module sum (it omits the
+ordering and any separately timed phase walls); the 8-thread column is wall
+time.  On the router-wall metric the uniform total is 533.4 s versus 1,153.4 s
+for the published final (-53.8%; the 1,096.4 s final figure in the profiling
+table above is the serial module sum), with every case SUCCESS and zero
+unrouted/overflow.  All seven cases have passed TritonRoute detailed
+validation, including bp (DRC 0, joint connectivity passed, WL -0.023%).
+The seven-case Q_norm is 0.8801 versus 0.8800 for the final, and the
+provenance check passes.
 
-Six of the seven uniform guide sets are now detailed-validated; the earlier
-serial-fast hybrid is no longer the leading candidate: its ariane detail run
-stalled at 206 violations after 18 optimization iterations, while the uniform
-ariane guide set passes DRC 0.  Only the bp uniform detail remains.
+The earlier serial-fast hybrid is no longer the leading candidate: its ariane
+detail run (seed 0) stalled at 206 violations after 18 optimization
+iterations, while the uniform ariane guide set passes DRC 0.  The sequential
+single-thread candidate reuses the same serial-fast ariane guide; a seed-1
+detail retry and the bp_lp6 detail run are in progress.
 
 ### Parallel Stage 3: implemented but off by default
 
@@ -164,9 +170,9 @@ restricted fallback, not by the unified graph.
 
 Single-thread bp is therefore under 400 s of router time with final-grade
 WL/HBT.  The seven-case single-thread total is **575.9 s** (six serial-fast
-routing walls, 245.3 s, plus bp 330.6 s), or **619.1 s** end-to-end process
+routing walls, 245.3 s, plus bp 330.6 s), or **618.7 s** end-to-end process
 wall, versus 1,153.4 s / 1,195.9 s for the published final (-50.1% /
--48.2% on the same metrics).
+-48.3% on the same metrics).
 
 ### Timing-metric correction
 
