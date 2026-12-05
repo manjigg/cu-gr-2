@@ -48,7 +48,8 @@ rounds 0, `jdag_order=pin_hpwl`, Stage 1 budgets about half, Stage 3 tuned.
 Detailed validation of the fast probes: aes, tinyRocket, ethmac, mor1kx and
 jpegencode PASSED with DRC 0 and joint connectivity; detailed WL changed by
 +0.072% / +0.284% / +0.096% / -0.006% / +0.137%, and HBT is below the final in
-all five.  ariane and bp detailed runs are still in progress.
+all five.  ariane also passes (detailed WL 3,101,586, +0.101%), and the bp
+guide set from this parallel probe passes with detailed WL 4,446,095.
 
 The bp result uses the implemented 8-thread parallel Stage 1 described below.
 Serial Stage 1 at 200 s left ~5k expensive nets and Stage 3 could not finish
@@ -107,7 +108,8 @@ joint connectivity passed and detailed WL 3,101,586 (+0.101% versus the final)
 after 7,041 s of TritonRoute (286 top iterations).  An earlier status note
 that called this run stalled referred to an intermediate 206-violation state
 while the process was still optimizing.  The sequential single-thread
-candidate reuses that report; only the bp_lp6 detail run remains.
+candidate reuses that report, and its bp_lp6 detail also passes (see the
+single-thread section below).
 
 ### Parallel Stage 3: implemented but off by default
 
@@ -175,6 +177,12 @@ WL/HBT.  The seven-case single-thread total is **575.9 s** (six serial-fast
 routing walls, 245.3 s, plus bp 330.6 s), or **618.7 s** end-to-end process
 wall, versus 1,153.4 s / 1,195.9 s for the published final (-50.1% /
 -48.3% on the same metrics).
+
+All seven single-thread cases have passed TritonRoute detailed validation
+with DRC 0, joint connectivity passed and geometry passed; the provenance
+check passes with 0 errors.  Detailed WL differs from the published final by
+-0.238% to +0.284%, and HBT is below the final on every case (17,665 on bp).
+The seven-case Q_norm is **0.8795** versus 0.8800 for the final.
 
 ### Timing-metric correction
 
