@@ -48,21 +48,30 @@ one gcell only into an adjacent gcell whose track edges still have spare
 capacity, and only perpendicular to the layer's preferred direction.  The
 global route and its cost are untouched; only the guide region changes.
 
-| Case | Baseline detailed WL | Spare-aware 1 gcell | Change | DRC |
-| --- | ---: | ---: | ---: | ---: |
-| mor1kx | 1,343,647 | 1,331,476 | -0.906% | 0 |
-| jpegencode | 2,502,927 | 2,486,146 | -0.670% | 0 |
-| aes | 151,915 | 151,829 | -0.057% | 0 |
+| Case | Baseline detailed WL | Spare-aware 1 gcell | Change | HBT | DRC |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| tinyRocket | 329,814 | 327,956 | -0.563% | 1,968 | 0 |
+| aes | 151,915 | 151,829 | -0.057% | 406 | 0 |
+| ethmac | 396,022 | 393,201 | -0.712% | 3,824 | 0 |
+| jpegencode | 2,502,927 | 2,486,146 | -0.670% | 17,446 | 0 |
+| mor1kx | 1,343,647 | 1,331,476 | -0.906% | 4,707 | 0 |
+| ariane | 3,102,131 | 3,079,725 | -0.722% | 15,842 | 0 |
+| bp | 4,436,137 | 4,399,754 | -0.820% | 17,709 | 0 |
+| **Mean** | | | **-0.638%** | | |
+
+All seven cases pass with DRC 0 and joint connectivity.  Against H3D the
+mean normalized WL is 0.9679 (the validated tight-guide v2 candidate is
+0.9740, i.e. -2.60%); the mean HBT ratio is unchanged at 0.7851 and the
+combined Q_norm improves from 0.8796 to 0.8765.  The global-routing time is
+unchanged (373.7 s); detailed routing time grows 3-6x (ariane 12,835 s,
+bp 9,476 s).
 
 The uniform expansion regressed aes (+0.11%); the spare-aware policy avoids
 that while keeping the mor/jpeg gains.  Two gcells are not better: the
-spare-aware 2-gcell mor run reproduced the baseline WL exactly.  Detailed
-routing time grows (mor 18 -> 49 min, jpeg 31 -> 77 min, aes 11 -> 63 min);
-the global-routing time is unchanged.
+spare-aware 2-gcell mor run reproduced the baseline WL exactly, and the
+uniform 2-gcell run took 10,195 s for -0.404%.
 
-Remaining tinyRocket / ethmac / ariane / bp spare-aware runs were still in
-progress when this note was written.  Fairness note for the paper: the H3D
-reference detailed values were produced with stock (unexpanded) guides, so a
-guide-policy gain is a flow-level contribution and must be described as such
-(and ideally applied to the baseline guides too) before it can be compared
-as a router-only result.
+Fairness note for the paper: the H3D reference detailed values were produced
+with stock (unexpanded) guides, so a guide-policy gain is a flow-level
+contribution and must be described as such (and ideally applied to the
+baseline guides too) before it can be compared as a router-only result.
