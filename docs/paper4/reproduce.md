@@ -215,6 +215,29 @@ result-3/paper4/singlebest --wall-metric`, then verify with
 `verify_final_provenance.py`.  Use the wall metric: bp_lp6's router wall is
 330.6 s while its serial module sum is 307.2 s.
 
+### v2 single-thread candidate (dense maze, demand mirror)
+
+The selected manifests are preserved in
+`result-3/paper4/singlefast_v2/<case>/manifest.json`; they set
+`jdag_maze_dense_nodes=4000000` and the reduced Stage 1 budgets
+(2 / 3.5 / 3 / 9 / 30 / 22 / 45 s).  Replay one unchanged:
+
+```bash
+python3 scripts/paper4/run_from_manifest.py build-paper4/route \
+    result-3/paper4/singlefast_v2/bp/manifest.json \
+    result-3/paper4/repro_single_v2/bp --workdir run-paper4 --threads 1
+```
+
+`scripts/paper4/assemble_single_v2.py` writes
+`result-3/paper4/singlefast_v2/selection.json`, `summary.csv`,
+`summary.md` and `stage_runtime.csv` from the run statistics.
+`scripts/paper4/assemble_single_v2_detail.py` collects the detailed reports
+(aes is reused from the validated fast report because all four guide and
+component hashes are identical); then run
+`summarize_detail.py result-3/paper4detail/singlefast_v2
+result-3/paper4/singlefast_v2 --wall-metric` and
+`verify_final_provenance.py`.
+
 ## Input verification
 
 ```bash
