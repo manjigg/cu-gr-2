@@ -92,15 +92,16 @@ The same quarter-budget scaling was tested on the other serial-fast cases
 | bp | n/a (serial fast failed) | 355.97 | -0.010% | 17720 vs 17709 |
 
 The uniform 8-thread total is 533.4 s versus 1,096.4 s (-51.3%), with every
-case SUCCESS and zero unrouted/overflow.  The six newly routed cases are now
-being validation-run through TritonRoute from
-`result-3/paper4/uniform8`; the bp detailed run (same output) is already in
-progress.
+case SUCCESS and zero unrouted/overflow.  The six newly routed cases have now
+passed TritonRoute detailed validation: aes, tinyRocket, ethmac, mor1kx,
+jpegencode and ariane are all DRC 0 with joint connectivity passed; detailed
+WL differs from the final by -0.015% to +0.035%, and HBT is equal or lower.
+The bp detailed run is in progress from the same output.
 
-These are global-quality probes, not detailed-validated results.  They show
-that the 8-thread policy can be made quality-neutral, but every new guide set
-still needs its own TritonRoute validation.  The validated fast candidate
-therefore keeps the six serial runs and uses parallel Stage 1 only for bp.
+Six of the seven uniform guide sets are now detailed-validated; the earlier
+serial-fast hybrid is no longer the leading candidate: its ariane detail run
+stalled at 206 violations after 18 optimization iterations, while the uniform
+ariane guide set passes DRC 0.  Only the bp uniform detail remains.
 
 ### Parallel Stage 3: implemented but off by default
 
@@ -131,6 +132,8 @@ Experiments (all single-thread, 200-250 s Stage 1 + tail handling):
 | same with single-die fallback enabled | SUCCESS, 0 unrouted | 272.0 s GR / 327 s wall | +5.69% |
 | Stage 3 routes everything, 250 s | PARTIAL, 55 unrouted | 246.8 s | n/a |
 | local PatternRoute pass, then 20 s Stage 1 + 120 s Stage 3 | PARTIAL, 119 unrouted | 139.1 s | n/a |
+| local PatternRoute pass, then 60 s Stage 1 + 150 s Stage 3 | PARTIAL, 90 unrouted | 207.5 s | n/a |
+| local pass + 60 s Stage 1 + 250 s Stage 3 + 30 s fallback + 60 s repair | PARTIAL, 3 unrouted / 2 overflow | 365.1 s | -1.13% (partial) |
 | serial pin_hpwl 200 s + Stage 3 250 s (old) | PARTIAL, 12 unrouted | 444 s | n/a |
 
 The pre-Stage-3 fallback makes the run complete under 400 s, but the 325
@@ -144,9 +147,12 @@ promising direction.
 
 The single-die PatternRoute fast path is much faster than either: 261,867
 single-die nets in 8.47 s (0.032 ms/net, 47 failures).  The 3,615 cross-die
-nets still need the joint DP, and the PatternRoute routes leave wire overflow
-that Stage 3 must repair; the first 20 s/120 s split left 119 unrouted nets,
-so the cross-die and repair budgets are being increased.  This path changes
+nets are now the bottleneck: a 60 s Stage 1 reaches only 746 of them, and the
+remaining cross-die nets cost ~53-85 ms each in Stage 3.  A 250 s Stage 3 plus
+30 s post-fallback and 60 s strict repair run finished in 365.1 s GR with only
+3 unrouted and 2 wire-overflow resources; its partial WL is 4.212M versus the
+final 4.260M, and HBT is 17,199 versus 17,709.  The last run lowers the
+fallback threshold to 16 pins and raises repair to 90 s.  This path changes
 the candidate constructor for single-die nets (the joint DP remains
 authoritative for cross-die nets and the unified transaction is unchanged),
 so it must be treated as a runtime-first variant until its detailed WL/DRC
