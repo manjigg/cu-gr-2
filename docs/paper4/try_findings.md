@@ -91,3 +91,10 @@ expansion trades about 0.1% WL for slightly fewer vias and faster detailed
 routing; the adaptive 2-gcell policy is worse than the baseline on mor1kx.
 Both variants stay available behind `guide_expand_along` and
 `guide_expand_spare_fraction`, default off.
+
+Stricter variants were also measured on mor1kx: checking the whole boundary
+instead of 8 samples reproduces the exact 1-gcell result (WL 1,331,476,
+vias 521,481), and requiring 50% spare capacity gives WL 1,331,403
+(-0.005%) with 1,200 more vias.  The guide policy is therefore saturated at
+the simple perpendicular 1-gcell rule; all knobs remain config-gated and
+default off.

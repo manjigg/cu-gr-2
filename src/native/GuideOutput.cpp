@@ -12,6 +12,7 @@ static std::ofstream outputFile(const std::string& dir,const std::string& name) 
 Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const std::string& dir,const std::vector<bool>* selected) {
     const int guideExpand=g.model.config.value("guide_expand_gcells", 0);
     const bool guideExpandAlong=g.model.config.value("guide_expand_along", false);
+    const bool guideExpandStrict=g.model.config.value("guide_expand_strict", false);
     const double guideSpareFraction=g.model.config.value("guide_expand_spare_fraction", 0.0);
     auto top=outputFile(dir,"top.guide"),bottom=outputFile(dir,"bottom.guide");
     auto hbt=outputFile(dir,"hbt_assignment.tsv"),components=outputFile(dir,"components.jsonl");
@@ -130,10 +131,13 @@ Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const 
                                 const int boundary=(side<0?interval.low-1:interval.high+1);
                                 if(boundary<0 || boundary>=limit) break;
                                 const int lo=box[other].low,hi=box[other].high;
-                                const int samples=std::min(8,hi-lo+1);
+                                const int samples=guideExpandStrict
+                                    ? hi-lo+1 : std::min(8,hi-lo+1);
                                 bool spare=true;
                                 for(int s=0;s<samples && spare;++s) {
-                                    const int pos=lo+(int)((int64_t)(hi-lo)*s/std::max(1,samples-1));
+                                    const int pos=guideExpandStrict
+                                        ? lo+s
+                                        : lo+(int)((int64_t)(hi-lo)*s/std::max(1,samples-1));
                                     const int x=(axis==0?boundary:pos);
                                     const int y=(axis==1?boundary:pos);
                                     if(x>=sx-1 || y>=sy-1) { spare=false; break; }
