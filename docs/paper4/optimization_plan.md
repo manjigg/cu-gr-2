@@ -101,11 +101,13 @@ validation, including bp (DRC 0, joint connectivity passed, WL -0.023%).
 The seven-case Q_norm is 0.8801 versus 0.8800 for the final, and the
 provenance check passes.
 
-The earlier serial-fast hybrid is no longer the leading candidate: its ariane
-detail run (seed 0) stalled at 206 violations after 18 optimization
-iterations, while the uniform ariane guide set passes DRC 0.  The sequential
-single-thread candidate reuses the same serial-fast ariane guide; a seed-1
-detail retry and the bp_lp6 detail run are in progress.
+The earlier serial-fast hybrid is superseded by the uniform candidate, but
+its ariane guide set is legal: the seed-0 detail run completed with DRC 0,
+joint connectivity passed and detailed WL 3,101,586 (+0.101% versus the final)
+after 7,041 s of TritonRoute (286 top iterations).  An earlier status note
+that called this run stalled referred to an intermediate 206-violation state
+while the process was still optimizing.  The sequential single-thread
+candidate reuses that report; only the bp_lp6 detail run remains.
 
 ### Parallel Stage 3: implemented but off by default
 

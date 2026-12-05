@@ -16,7 +16,7 @@ SOURCES = {
     "ethmac": "result-3/paper4detail/fastfinal/ethmac",
     "mor1kx": "result-3/paper4detail/fastfinal/mor1kx",
     "jpegencode": "result-3/paper4detail/fastfinal/jpegencode",
-    "ariane": "result-3/paper4detail/fast2b_large/ariane_seed1",
+    "ariane": "result-3/paper4detail/fast2b_large/ariane",
     "bp": "result-3/paper4detail/bp_lp6/bp",
 }
 FILES = ("report.json", "guide_provenance.json", "plan.json", "joint_geometry.json")
