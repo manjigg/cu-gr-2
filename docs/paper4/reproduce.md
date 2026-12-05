@@ -169,6 +169,52 @@ Detailed validation and provenance use the same flow as the published final;
 `result-3/paper4detail/fastfinal`, after which `summarize_detail.py` and
 `verify_final_provenance.py` can be run with that root.
 
+## Candidate reproductions
+
+### Uniform 8-thread candidate
+
+The selected manifests are preserved in
+`result-3/paper4/uniform8/<case>/manifest.json`.  Replay one with 8 threads:
+
+```bash
+python3 scripts/paper4/run_from_manifest.py build-paper4/route \
+    result-3/paper4/uniform8/aes/manifest.json \
+    result-3/paper4/repro_uniform/aes --workdir run-paper4 --threads 8
+```
+
+`scripts/paper4/assemble_uniform.py` rebuilds the assembled root from the
+preserved runs and `scripts/paper4/summarize_global.py
+result-3/paper4/uniform8` writes the summary.  With `-threads 8`,
+`global_routing_seconds` is already wall time (router entry through the final
+commit).
+
+### Single-thread candidate
+
+The seven `-threads 1` manifests are preserved at:
+
+* aes, tinyRocket, ethmac, mor1kx: `result-3/paper4/fast2_small/<case>/`
+* jpegencode: `result-3/paper4/fast2_large/jpegencode/`
+* ariane: `result-3/paper4/fast2b_large/ariane/`
+* bp: `result-3/paper4/prefb/bp_lp6/` (local PatternRoute pass, no
+  pre-Stage-3 fallback)
+
+Replay unchanged with one thread:
+
+```bash
+python3 scripts/paper4/run_from_manifest.py build-paper4/route \
+    result-3/paper4/prefb/bp_lp6/manifest.json \
+    result-3/paper4/repro_single/bp --workdir run-paper4 --threads 1
+```
+
+`scripts/paper4/assemble_single.py` rebuilds
+`result-3/paper4/singlebest` and reports router wall, process wall and the
+legacy module sum side by side.  `scripts/paper4/assemble_single_detail.py`
+collects the detailed reports; summarize with
+`summarize_detail.py result-3/paper4detail/singlebest
+result-3/paper4/singlebest --wall-metric`, then verify with
+`verify_final_provenance.py`.  Use the wall metric: bp_lp6's router wall is
+330.6 s while its serial module sum is 307.2 s.
+
 ## Input verification
 
 ```bash
