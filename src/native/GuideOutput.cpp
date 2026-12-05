@@ -109,15 +109,41 @@ Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const 
             for(const auto& pin:pins[i]) for(auto p:pin) guides.emplace_back(p.layerIdx,utils::BoxT<int>(p.x,p.y));
             if(guideExpand>0) {
                 // Give the detailed router lateral freedom around the global
-                // route.  The search result is unchanged; only the guide boxes
-                // grow, so the global-routing cost is identical.
+                // route, but only into adjacent gcells whose track edges still
+                // have spare capacity.  The global route and its cost are
+                // unchanged; this only shapes the guide region.  Expansion is
+                // perpendicular to the layer's preferred direction, where the
+                // detailed router gains alternative tracks without extending
+                // the wire ends.
                 const int sx=int(grid.getSize(0)),sy=int(grid.getSize(1));
                 for(auto& guide:guides) {
+                    const int layer=guide.first;
                     auto& box=guide.second;
-                    box.x.low=std::max(0,box.x.low-guideExpand);
-                    box.y.low=std::max(0,box.y.low-guideExpand);
-                    box.x.high=std::min(sx-1,box.x.high+guideExpand);
-                    box.y.high=std::min(sy-1,box.y.high+guideExpand);
+                    const unsigned dir=grid.getLayerDirection(layer);
+                    const int across=1-int(dir);
+                    auto& interval=box[across];
+                    const int limit=(across==0?sx:sy);
+                    for(int side=-1;side<=1;side+=2) {
+                        for(int step=0;step<guideExpand;++step) {
+                            const int boundary=(side<0?interval.low-1:interval.high+1);
+                            if(boundary<0 || boundary>=limit) break;
+                            const int lo=(across==0?box.y.low:box.x.low);
+                            const int hi=(across==0?box.y.high:box.x.high);
+                            const int samples=std::min(8,hi-lo+1);
+                            bool spare=true;
+                            for(int s=0;s<samples && spare;++s) {
+                                const int pos=lo+(int)((int64_t)(hi-lo)*s/std::max(1,samples-1));
+                                const int x=(across==0?boundary:pos);
+                                const int y=(across==0?pos:boundary);
+                                if(x>=sx-1 || y>=sy-1 ||
+                                   grid.getEdge(layer,x,y).getResource()<=1e-9)
+                                    spare=false;
+                            }
+                            if(!spare) break;
+                            interval.low=std::min(interval.low,boundary);
+                            interval.high=std::max(interval.high,boundary);
+                        }
+                    }
                 }
             }
             std::set<std::array<DBU,5>> unique;

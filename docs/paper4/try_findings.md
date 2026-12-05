@@ -40,3 +40,29 @@ therefore needs a different formulation, for example:
 The configurable guide expansion (`guide_expand_gcells`) and the DRT
 pass-through (`detail.py --drt-extra`) remain on the branch as flow knobs;
 both default to off.
+
+## Capacity-aware guide expansion (the one positive lever)
+
+Instead of expanding every guide box, the spare-aware policy grows a box by
+one gcell only into an adjacent gcell whose track edges still have spare
+capacity, and only perpendicular to the layer's preferred direction.  The
+global route and its cost are untouched; only the guide region changes.
+
+| Case | Baseline detailed WL | Spare-aware 1 gcell | Change | DRC |
+| --- | ---: | ---: | ---: | ---: |
+| mor1kx | 1,343,647 | 1,331,476 | -0.906% | 0 |
+| jpegencode | 2,502,927 | 2,486,146 | -0.670% | 0 |
+| aes | 151,915 | 151,829 | -0.057% | 0 |
+
+The uniform expansion regressed aes (+0.11%); the spare-aware policy avoids
+that while keeping the mor/jpeg gains.  Two gcells are not better: the
+spare-aware 2-gcell mor run reproduced the baseline WL exactly.  Detailed
+routing time grows (mor 18 -> 49 min, jpeg 31 -> 77 min, aes 11 -> 63 min);
+the global-routing time is unchanged.
+
+Remaining tinyRocket / ethmac / ariane / bp spare-aware runs were still in
+progress when this note was written.  Fairness note for the paper: the H3D
+reference detailed values were produced with stock (unexpanded) guides, so a
+guide-policy gain is a flow-level contribution and must be described as such
+(and ideally applied to the baseline guides too) before it can be compared
+as a router-only result.
