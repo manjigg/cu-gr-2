@@ -59,12 +59,13 @@ global route and its cost are untouched; only the guide region changes.
 | bp | 4,436,137 | 4,399,754 | -0.820% | 17,709 | 0 |
 | **Mean** | | | **-0.638%** | | |
 
-All seven cases pass with DRC 0 and joint connectivity.  Against H3D the
-mean normalized WL is 0.9679 (the validated tight-guide v2 candidate is
-0.9740, i.e. -2.60%); the mean HBT ratio is unchanged at 0.7851 and the
-combined Q_norm improves from 0.8796 to 0.8765.  The global-routing time is
-unchanged (373.7 s); detailed routing time grows 3-6x (ariane 12,835 s,
-bp 9,476 s).
+All seven cases pass with DRC 0 and joint connectivity.  Detailed vias also
+drop by 2.3-6.9% (mean -4.17%), so the mean via ratio against H3D improves
+from 1.001 to 0.960.  Against H3D the mean normalized WL is 0.9679 (the
+validated tight-guide v2 candidate is 0.9740, i.e. -2.60%); the mean HBT
+ratio is unchanged at 0.7851 and the combined Q_norm improves from 0.8796
+to 0.8765.  The global-routing time is unchanged (373.7 s); detailed routing
+time grows 3-6x (ariane 12,835 s, bp 9,476 s).
 
 The uniform expansion regressed aes (+0.11%); the spare-aware policy avoids
 that while keeping the mor/jpeg gains.  Two gcells are not better: the
