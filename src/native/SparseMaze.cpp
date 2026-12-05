@@ -1,6 +1,7 @@
 #include "SparseMaze.h"
 #include "Profile.h"
 #include "JdagTypes.h"
+#include <algorithm>
 #include <queue>
 
 namespace native3d {
@@ -28,7 +29,7 @@ class MazeWorkspace {
     bool direct=false;
 public:
     void next(Resource gridSize,bool useDense) {
-        direct=useDense && gridSize<=400000;
+        direct=useDense;
         ++generation;
         if(!generation) {dense.clear();++generation;}
         if(direct && dense.size()<gridSize) dense.resize(gridSize);
@@ -55,10 +56,13 @@ public:
 };
 }
 bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) const {
-    std::set<int> lines[2][2];
+    // Line membership and the connected set are sorted vectors / generation
+    // flags rather than node-allocating std::sets.  Only membership is used,
+    // so the search result is unchanged.
+    std::vector<int> lines[2][2];
     auto mark=[&](GRPoint p) {
-        lines[p.dieIdx][0].insert(p.x);
-        lines[p.dieIdx][1].insert(p.y);
+        lines[p.dieIdx][0].push_back(p.x);
+        lines[p.dieIdx][1].push_back(p.y);
     };
     const auto& pins=graph.terminals(net);
     bool cross=false;
@@ -66,16 +70,40 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         mark(p);
         cross|=p.dieIdx!=tree.root.dieIdx;
     }
-    auto onLine=[&](int die,int axis,int position) {
-        return lines[die][axis].count(position) || ((cross||allowDieDetour) &&
-            graph.landingLines(die,axis).count(position));
-    };
     for(int d=0;d<2;++d) for(int a=0;a<2;++a) {
         int size=graph.model.dies[d]->grid.getSize(a);
-        for(int i=0;i<size;i+=stride) lines[d][a].insert(i);
-        lines[d][a].insert(size-1);
+        for(int i=0;i<size;i+=stride) lines[d][a].push_back(i);
+        lines[d][a].push_back(size-1);
+        std::sort(lines[d][a].begin(),lines[d][a].end());
+        lines[d][a].erase(std::unique(lines[d][a].begin(),lines[d][a].end()),
+                          lines[d][a].end());
     }
-    std::set<GRPoint> connected{tree.root};
+    auto onLine=[&](int die,int axis,int position) {
+        return std::binary_search(lines[die][axis].begin(),lines[die][axis].end(),position) ||
+            ((cross||allowDieDetour) && graph.landingLines(die,axis).count(position));
+    };
+    thread_local std::vector<uint32_t> connectedFlags;
+    thread_local uint32_t connectedGeneration=0;
+    const Resource nodeCount=graph.nodeCount();
+    if(connectedFlags.size()<nodeCount) connectedFlags.resize(nodeCount,0);
+    if(++connectedGeneration==0) {
+        std::fill(connectedFlags.begin(),connectedFlags.end(),0);
+        ++connectedGeneration;
+    }
+    std::vector<GRPoint> connected;
+    auto isConnected=[&](GRPoint p) {
+        const Resource id=graph.nodeId(p);
+        return id<connectedFlags.size() && connectedFlags[id]==connectedGeneration;
+    };
+    auto addConnected=[&](GRPoint p) {
+        const Resource id=graph.nodeId(p);
+        if(id>=connectedFlags.size()) return false;
+        if(connectedFlags[id]==connectedGeneration) return false;
+        connectedFlags[id]=connectedGeneration;
+        connected.push_back(p);
+        return true;
+    };
+    addConnected(tree.root);
     // 同一轮接树遭遇组合占用冲突时，重新搜索另一条回溯分支。
     Edges excluded;
     RTree vertexIndex;
@@ -87,18 +115,29 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     indexVertex(tree.root);
     const bool cached=(graph.jdagMode() || graph.model.config.value("routing_mode",std::string("exact"))=="fast") &&
                       graph.model.config.value("enable_maze_workspace",true);
+    // Dense generation-stamped labels avoid a hash lookup per relaxation.  The
+    // label array costs sizeof(Label) bytes per unified node, so the limit is
+    // configurable; the historical default keeps the sparse map for very large
+    // grids unless a run opts in.
+    const Resource denseLimit = graph.model.config.value(
+        "jdag_maze_dense_nodes", Json(400000)).get<uint64_t>();
+    const bool denseWorkspace = cached && graph.nodeCount() <= denseLimit;
     thread_local MazeWorkspace workspace;
+    thread_local std::vector<Edge> neighborBuffer;
     Demand treeDemand;
     std::vector<int> chosenSites;
     XY treeLow=graph.center(tree.root),treeHigh=treeLow;
     while(true) {
         time.check();
-        std::set<GRPoint> targets;
+        std::vector<GRPoint> targets;
+        auto isTarget=[&](GRPoint p) {
+            return std::find(targets.begin(),targets.end(),p)!=targets.end();
+        };
         const std::vector<GRPoint>* nextPin=nullptr;
         double nearest=std::numeric_limits<double>::infinity();
         for(const auto& pin:pins) {
-            if(std::any_of(pin.begin(),pin.end(),[&](GRPoint p){return connected.count(p);})) continue;
-            if(pins.size()<=2) {targets.insert(pin.begin(),pin.end());continue;}
+            if(std::any_of(pin.begin(),pin.end(),isConnected)) continue;
+            if(pins.size()<=2) {targets.insert(targets.end(),pin.begin(),pin.end());continue;}
             // 按到现有树的距离挑选下一个真实终端，再从树的所有节点共同出发。
             // 避免高扇出网的巨大目标包围盒将 A* 退化为全芯片洪泛。
             for(auto p:pin) {
@@ -110,11 +149,12 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 if(!nextPin||score<nearest) {nearest=score;nextPin=&pin;}
             }
         }
-        if(nextPin) targets.insert(nextPin->begin(),nextPin->end());
+        if(nextPin) targets.insert(targets.end(),nextPin->begin(),nextPin->end());
         if(targets.empty()) break;
         bool accessible=false;
         for(const auto& p:targets) {
-            for(const auto& e:graph.neighbors(p,net)) {
+            graph.neighbors(p,net,neighborBuffer);
+            for(const auto& e:neighborBuffer) {
                 if(!cross && !allowDieDetour && e.type==GREdgeType::HBT) continue;
                 if(graph.available(net,{e},view)) {accessible=true;break;}
                 if(effort && effort->recordBlockers) effort->observe(graph.blockingResources(net,e,view));
@@ -125,9 +165,9 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         XY lo=graph.center(*targets.begin()),hi=lo;
         const int nLayers=graph.model.dies[0]->grid.getNumLayers()+graph.model.dies[1]->grid.getNumLayers();
         std::vector<double> layerBound(nLayers,std::numeric_limits<double>::infinity());
-        std::set<int> targetLayers;
+        std::vector<int> targetLayers;
         for(auto target:targets) {
-            targetLayers.insert(graph.stateIndex(target));
+            targetLayers.push_back(graph.stateIndex(target));
             auto xy=graph.center(target);
             for(int axis:{0,1}) {lo[axis]=std::min(lo[axis],xy[axis]);hi[axis]=std::max(hi[axis],xy[axis]);}
         }
@@ -151,7 +191,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         };
         using Item=std::tuple<double,double,GRPoint>;
         std::priority_queue<Item,std::vector<Item>,std::greater<Item>> queue;
-        workspace.next(graph.nodeCount(),cached);
+        workspace.next(graph.nodeCount(),denseWorkspace);
         for(auto p:connected) {workspace.write(graph.nodeId(p),0,p);queue.emplace(remaining(p),0,p);}
         bool reached=false,restart=false;
         while(!queue.empty()) {
@@ -161,10 +201,10 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
             const auto u=std::get<2>(current);
             const auto from=-std::get<1>(current);
             if(from!=workspace.distance(graph.nodeId(u))) continue;
-            if(targets.count(u)) {
+            if(isTarget(u)) {
                 Edges path;
                 GRPoint v=u;
-                while(!connected.count(v)) {
+                while(!isConnected(v)) {
                     const auto e=workspace.back(graph.nodeId(v),v);
                     path.insert(e);
                     v=(v==e.a?e.b:e.a);
@@ -192,7 +232,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                     break;
                 }
                 for(const auto& e:path) for(auto p:{e.a,e.b})
-                    if(connected.insert(p).second) {
+                    if(addConnected(p)) {
                         indexVertex(p);
                         const auto xy=graph.center(p);
                         for(unsigned axis:{0,1}) {
@@ -206,7 +246,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
             }
             if(effort) ++effort->expanded;
             Profile::count(Event::MazeExpansions);
-            for(const auto& e:graph.neighbors(u,net)) {
+            graph.neighbors(u,net,neighborBuffer);
+            for(const auto& e:neighborBuffer) {
                 if(e.type==GREdgeType::HBT && !cross && !allowDieDetour) continue;
                 if(e.type==GREdgeType::WIRE) {
                     const int dir=graph.model.dies[u.dieIdx]->grid.getLayerDirection(u.layerIdx);
@@ -214,7 +255,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 } else if(e.type==GREdgeType::VIA &&
                     (!onLine(u.dieIdx,0,u.x)||!onLine(u.dieIdx,1,u.y))) continue;
                 auto v=(u==e.a?e.b:e.a);
-                if(connected.count(v) || excluded.count(e) || !inside(v)) continue;
+                if(isConnected(v) || excluded.count(e) || !inside(v)) continue;
                 double step=graph.stepCost(net,e,view);
                 if(!std::isfinite(step)) {
                     if(effort && effort->recordBlockers) effort->observe(graph.blockingResources(net,e,view));

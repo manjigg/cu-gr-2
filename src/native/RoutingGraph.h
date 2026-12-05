@@ -89,6 +89,7 @@ public:
     double singleHbtLowerBound(GRPoint a,GRPoint b,const Edge& landing) const;
     double landingRisk(const Edge&,const ResourceReadView* view=nullptr) const;
     std::vector<Edge> neighbors(GRPoint p,int net) const;
+    void neighbors(GRPoint p,int net,std::vector<Edge>& out) const;
     void validate(int net,const Route& route,const ResourceReadView* view=nullptr) const;
     bool available(int net,const Edges& edges,const ResourceReadView* view=nullptr) const;
     bool evaluateCompact(int net,const std::vector<Edge>& edges,PathQuality& quality,const ResourceReadView* view=nullptr) const;
@@ -116,6 +117,7 @@ public:
     void commit(int net,const Route& route);
     void release(int net);
     const Occupancy& demand() const {return used;}
+    size_t usedMirrorMismatches() const;
     ResourceReadView readView(int net) const {return ResourceReadView(this,net,ledgerVersion,owned.at(net));}
     Resource hbtResource(int site) const {return siteId(site);}
     std::vector<int> spacingNeighbors(int site) const;
@@ -157,8 +159,15 @@ private:
     uint64_t ledgerVersion=0;
     void checkView(int net,const ResourceReadView* view) const;
     double externalDemand(Resource id,const ResourceReadView* view) const;
+    double usedValue(Resource id) const {
+        return id<usedDense.size()?usedDense[id]:(used.count(id)?used.at(id):0.);
+    }
     static const std::vector<int>* releasedSites(const ResourceReadView* view);
     Occupancy used;
+    // Dense mirror of `used` (wire/via ids in [0,2*volume), site ids above),
+    // updated with the map at every mutation.  It removes a hash lookup and a
+    // pointer chase from the per-edge demand queries in the DP and the maze.
+    std::vector<double> usedDense;
     using OwnerMap=std::unordered_map<Resource,std::vector<int>>;
     OwnerMap reverseOwners;
     bool indexOwners;

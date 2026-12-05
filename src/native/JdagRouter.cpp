@@ -18,6 +18,16 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using Key = std::array<int, 6>;
+struct KeyHash {
+    size_t operator()(const Key& key) const {
+        size_t hash = 1469598103934665603ull;
+        for(int value : key) {
+            hash ^= static_cast<uint32_t>(value);
+            hash *= 1099511628211ull;
+        }
+        return hash;
+    }
+};
 
 double secondsSince(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
@@ -211,7 +221,7 @@ private:
     std::vector<std::vector<std::vector<int>>> predecessor;
     std::vector<std::vector<int>> attachments;
     std::unordered_map<Resource, double> edgeCache;
-    std::map<Key, double> segmentCache;
+    std::unordered_map<Key, double, KeyHash> segmentCache;
 
     static double safeAdd(double a, double b) {
         if (!std::isfinite(a) || !std::isfinite(b)) return jdag::infinity;
@@ -532,6 +542,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
            fluteSeconds = 0, traceSeconds = 0, validationSeconds = 0,
            commitSeconds = 0, mazeSeconds = 0, outputSeconds = 0;
     Counters counters;
+    size_t mazeExpansions = 0;
 
     std::unique_ptr<RoutingGraph> graph;
     {
@@ -867,8 +878,10 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             {
                 Accumulator timer(mazeSeconds);
                 ++counters.stage3Attempts;
-                SparseMaze maze(*graph, net, limit, &view);
+                MazeEffort effort;
+                SparseMaze maze(*graph, net, limit, &view, &effort);
                 routes = maze.seed(config.sparseStride, false);
+                mazeExpansions += effort.expanded;
             }
             if (routes.empty()) {
                 current.reason = "MAZE_FAILED";
@@ -1405,6 +1418,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         if (stage3Order == "hard_first")
             for (int net : order) workPins[net] = int(graph->terminals(net).size());
         size_t processed = 0;
+        struct SlowAttempt { double seconds; int net; int pins; };
+        std::vector<SlowAttempt> slowest;
         for (unsigned round = 0; round < config.stage3Rounds && !deadline.expired(); ++round) {
             bool changed = false;
             std::vector<int> work = order;
@@ -1424,7 +1439,10 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                     if (deadline.expired()) break;
                     if (!pressured(*graph, state[net])) continue;
                     ++processed;
+                    const auto attemptStart = Clock::now();
                     if (mazeAttempt(net, deadline)) changed = true;
+                    slowest.push_back({secondsSince(attemptStart), net,
+                                       int(graph->terminals(net).size())});
                 }
             } else {
                 size_t cursor = 0;
@@ -1445,6 +1463,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                         Accumulator commitTimer(commitSeconds);
                         mazeSeconds += candidate.mazeSeconds;
                         validationSeconds += candidate.validationSeconds;
+                        slowest.push_back({candidate.mazeSeconds, net,
+                                           int(graph->terminals(net).size())});
                         ++counters.stage3Attempts;
                         ++processed;
                         if (candidate.timeout) ++counters.mazeTimeouts;
@@ -1488,6 +1508,17 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             saveBest();
             if (!changed) break;
         }
+        std::sort(slowest.begin(), slowest.end(),
+                  [](const SlowAttempt& a, const SlowAttempt& b) {
+                      return a.seconds > b.seconds;
+                  });
+        Json slowestJson = Json::array();
+        for (size_t i = 0; i < slowest.size() && i < 12; ++i) {
+            slowestJson.push_back({{"net", globalNetName(slowest[i].net)},
+                                   {"pins", slowest[i].pins},
+                                   {"seconds", slowest[i].seconds}});
+        }
+        report["stage3_slowest_nets"] = slowestJson;
         report["stages"].push_back({{"stage", 3}, {"seconds", secondsSince(start)},
             {"processed", processed}, {"attempts", counters.stage3Attempts},
             {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
@@ -1686,6 +1717,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     report["validation_seconds"] = validationSeconds;
     report["commit_seconds"] = commitSeconds;
     report["maze_seconds"] = mazeSeconds;
+    report["maze_expansions"] = mazeExpansions;
+    report["used_mirror_mismatches"] = graph->usedMirrorMismatches();
     report["dp_attach_seconds"] = counters.attachSeconds;
     report["dp_core_seconds"] = counters.dpCoreSeconds;
     report["guide_output_seconds"] = outputSeconds;

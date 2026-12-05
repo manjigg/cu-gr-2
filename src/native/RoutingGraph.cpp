@@ -219,6 +219,7 @@ RoutingGraph::RoutingGraph(const MultiDieDesign& m):model(m) {
             }
         }
     }
+    usedDense.assign(2*volume+sites.size(),0.);
 }
 bool RoutingGraph::validPoint(GRPoint p) const {
     if(p.dieIdx<0 || p.dieIdx>1) return false;
@@ -377,8 +378,13 @@ double RoutingGraph::landingRisk(const Edge& edge,const ResourceReadView* view) 
     return accessWeight*(1.-both);
 }
 std::vector<Edge> RoutingGraph::neighbors(GRPoint p,int net) const {
-    if(!validPoint(p)) throw std::out_of_range("Invalid search state");
     std::vector<Edge> out;
+    neighbors(p,net,out);
+    return out;
+}
+void RoutingGraph::neighbors(GRPoint p,int net,std::vector<Edge>& out) const {
+    if(!validPoint(p)) throw std::out_of_range("Invalid search state");
+    out.clear();
     auto insert=[&](const Edge& e){if(allowed(net,e)) out.push_back(e);};
     int dir=model.dies[p.dieIdx]->grid.getLayerDirection(p.layerIdx);
     for(int k:{-1,1}) {
@@ -387,7 +393,6 @@ std::vector<Edge> RoutingGraph::neighbors(GRPoint p,int net) const {
     }
     auto it=landings.find(p);
     if(it!=landings.end()) for(const auto& e:it->second) insert(e);
-    return out;
 }
 double RoutingGraph::wireUm(const Edge& e) const {
     const auto& g=model.dies[e.a.dieIdx]->grid;
@@ -518,9 +523,26 @@ void RoutingGraph::checkView(int net,const ResourceReadView* view) const {
 const std::vector<int>* RoutingGraph::releasedSites(const ResourceReadView* view) {
     return view && view->old?&view->old->hbtSites():nullptr;
 }
+size_t RoutingGraph::usedMirrorMismatches() const {
+    size_t mismatches=0;
+    auto differs=[](double a,double b) {
+        return std::abs(a-b)>1e-12*std::max(1.,std::max(std::abs(a),std::abs(b)));
+    };
+    for(const auto& item:used) {
+        const Resource id=item.first;
+        const double dense=id<usedDense.size()?usedDense[id]:0.;
+        if(differs(dense,item.second)) ++mismatches;
+    }
+    for(Resource id=0;id<usedDense.size();++id) {
+        const double dense=usedDense[id];
+        if(dense<1e-12) continue;
+        const auto at=used.find(id);
+        if(at==used.end() || differs(at->second,dense)) ++mismatches;
+    }
+    return mismatches;
+}
 double RoutingGraph::externalDemand(Resource id,const ResourceReadView* view) const {
-    const auto it=used.find(id);
-    double total=it==used.end()?0.:it->second;
+    double total=usedValue(id);
     if(view && view->provisional) {
         const auto& added=view->provisional->demand;
         const auto row=std::lower_bound(added.begin(),added.end(),id,
@@ -888,10 +910,14 @@ bool RoutingGraph::replaceGroup(const std::vector<int>& ids,const std::vector<Pr
     std::vector<Resource> inserted;
     inserted.reserve(additions.size());
     try {
-        for(const auto& r:additions) if(r.second>0 && used.emplace(r.first,0.).second) inserted.push_back(r.first);
-    } catch(...) {for(auto id:inserted) used.erase(id);throw;}
+        for(const auto& r:additions) if(r.second>0 && used.emplace(r.first,0.).second) {
+            if(r.first<usedDense.size()) usedDense[r.first]=0.;
+            inserted.push_back(r.first);
+        }
+    } catch(...) {for(auto id:inserted) {used.erase(id);if(id<usedDense.size()) usedDense[id]=0.;}throw;}
     for(const auto& r:additions) {
         if(r.second>0) used.at(r.first)=r.second;else used.erase(r.first);
+        if(r.first<usedDense.size()) usedDense[r.first]=r.second>0?r.second:0.;
         if(r.first<volume) {
             const auto loc=location(r.first);
             model.dies[loc.die]->grid.setWireDemand(loc.layer,loc.x,loc.y,r.second);
@@ -914,13 +940,17 @@ void RoutingGraph::commitPrepared(int net,const PreparedRoute& prepared) {
     try {
         for(const auto& r:prepared->demand) if(!used.count(r.first)) {
             used.emplace(r.first,0.);
+            if(r.first<usedDense.size()) usedDense[r.first]=0.;
             inserted.push_back(r.first);
         }
     } catch(...) {
-        for(auto id:inserted) used.erase(id);
+        for(auto id:inserted) {used.erase(id);if(id<usedDense.size()) usedDense[id]=0.;}
         throw;
     }
-    for(const auto& r:prepared->demand) used.at(r.first)+=r.second;
+    for(const auto& r:prepared->demand) {
+        used.at(r.first)+=r.second;
+        if(r.first<usedDense.size()) usedDense[r.first]+=r.second;
+    }
     publishDemand(*prepared);
     index.publish();
     owner=prepared;
@@ -959,15 +989,17 @@ bool RoutingGraph::replacePrepared(int net,const PreparedRoute& prepared) {
     try {
         for(const auto& item:updates) if(item.second>0 && !used.count(item.first)) {
             used.emplace(item.first,0.);
+            if(item.first<usedDense.size()) usedDense[item.first]=0.;
             inserted.push_back(item.first);
         }
     } catch(...) {
-        for(auto id:inserted) used.erase(id);
+        for(auto id:inserted) {used.erase(id);if(id<usedDense.size()) usedDense[id]=0.;}
         throw;
     }
     for(const auto& item:updates) {
         if(item.second==0) used.erase(item.first);
         else used.at(item.first)=item.second;
+        if(item.first<usedDense.size()) usedDense[item.first]=item.second;
         if(item.first<volume) {
             const auto loc=location(item.first);
             model.dies[loc.die]->grid.setWireDemand(loc.layer,loc.x,loc.y,item.second);
@@ -990,7 +1022,9 @@ void RoutingGraph::release(int net) {
     for(const auto& r:owner->demand) {
         auto it=used.find(r.first);
         it->second-=r.second;
-        if(std::abs(it->second)<1e-12) used.erase(it);
+        const double remaining=std::abs(it->second)<1e-12?0.:it->second;
+        if(r.first<usedDense.size()) usedDense[r.first]=remaining;
+        if(remaining==0.) used.erase(it);
     }
     publishDemand(*owner);
     index.publish();
@@ -1016,6 +1050,7 @@ void RoutingGraph::restoreCheckpointDemand(const Occupancy& recorded) {
     // 逐树回放通过后恢复冻结值的原始浮点位模式，消除提交顺序不同的加法舍入差异。
     for(const auto& r:recorded) {
         used.at(r.first)=r.second;
+        if(r.first<usedDense.size()) usedDense[r.first]=r.second;
         if(r.first<volume) {
             auto loc=location(r.first);
             model.dies[loc.die]->grid.setWireDemand(loc.layer,loc.x,loc.y,r.second);
