@@ -14,6 +14,10 @@ def main():
     parser.add_argument("global_root", type=Path)
     parser.add_argument("--reference", type=Path,
                         default=Path("result-3/paper4/reference_h3d.csv"))
+    parser.add_argument("--wall-metric", action="store_true",
+                        help="use router wall for new_gr_rt_s (routing_total_seconds, "
+                             "then routing_wall_seconds, then process wall minus guide "
+                             "output) instead of the serial module sum")
     args = parser.parse_args()
     reference = {row["benchmark"]: row for row in csv.DictReader(args.reference.open())}
     rows = []
@@ -41,7 +45,15 @@ def main():
         ref_via = float(ref.get("detailed_vias", 0) or 0)
         ref_hbt = float(ref.get("hbts", 0) or 0)
         ref_rt = float(ref.get("gr_rt_s", 0) or 0)
-        new_rt = global_stats.get("global_routing_seconds")
+        if args.wall_metric and global_stats:
+            new_rt = global_stats.get("routing_total_seconds")
+            if new_rt is None:
+                new_rt = global_stats.get("routing_wall_seconds")
+            if new_rt is None and global_stats.get("process_wall_seconds") is not None:
+                new_rt = (global_stats["process_wall_seconds"]
+                          - (global_stats.get("guide_output_seconds") or 0.0))
+        else:
+            new_rt = global_stats.get("global_routing_seconds")
         def change(new, old):
             return (100.0 * (new - old) / old) if new is not None and old else None
         rows.append({
