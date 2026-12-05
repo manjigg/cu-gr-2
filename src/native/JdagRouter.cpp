@@ -1693,12 +1693,16 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         dpSeconds + traceSeconds + validationSeconds + commitSeconds + mazeSeconds;
     report["module_worker_seconds"] = moduleSeconds;
     report["global_routing_seconds"] = threadCount > 1 ? routingWallSeconds : moduleSeconds;
+    report["routing_total_seconds"] = routingWallSeconds;
     report["routing_wall_seconds"] = routingWallSeconds;
     report["process_wall_seconds"] = processWall;
     report["timing_scope"] = threadCount > 1
         ? "global_routing_seconds is wall time from router entry through the final commit; "
           "module_worker_seconds sums per-worker candidate time and may exceed wall time"
-        : "initialization through guide output; input import excluded; module times may nest";
+        : "global_routing_seconds sums flat module timers; walls of phases measured "
+          "separately (local pattern pass, pre-Stage-3 fallback) and ordering overhead "
+          "are not included; routing_total_seconds is wall time from router entry "
+          "through the final commit, excluding guide output and input import";
     for (const auto& stage : report["stages"])
         report["stage" + std::to_string(stage["stage"].get<int>()) + "_seconds"] = stage["seconds"];
     rusage usage{};

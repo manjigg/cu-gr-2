@@ -122,24 +122,26 @@ nets (246 calls/net), with 146 s in DAG construction and 319 s in the local
 DP.  The maze is cheap on easy nets (~0.2 ms on aes) and expensive only on
 the tail.
 
-Experiments (all single-thread, 200-250 s Stage 1 + tail handling):
+Experiments (all single-thread).  The time column is `routing_wall_seconds`
+(router entry through the final commit, excluding guide output and input
+import), followed by `process_wall_seconds`:
 
-| Experiment | Result | Time | WL vs final |
+| Experiment | Result | Routing wall / process (s) | WL vs final |
 | --- | --- | ---: | ---: |
-| pre-Stage-3 cross-die fallback, Stage 3 120 s | SUCCESS, 0 unrouted | 281.5 s GR / 343 s wall | +5.70% |
-| same with single-die fallback enabled | SUCCESS, 0 unrouted | 272.0 s GR / 327 s wall | +5.69% |
-| Stage 3 routes everything, 250 s | PARTIAL, 55 unrouted | 246.8 s | n/a |
-| local PatternRoute pass, then 20 s Stage 1 + 120 s Stage 3 | PARTIAL, 119 unrouted | 139.1 s | n/a |
-| local PatternRoute pass, then 60 s Stage 1 + 150 s Stage 3 | PARTIAL, 90 unrouted | 207.5 s | n/a |
-| local pass + 60 s Stage 1 + 250 s Stage 3 + 30 s fallback + 60 s repair | PARTIAL, 3 unrouted / 2 overflow | 365.1 s | -1.13% (partial) |
-| same, 16-pin fallback threshold and 90 s repair | PARTIAL, 2 unrouted | 372.3 s | -0.92% (partial) |
-| same, 2048-site fallback search | **SUCCESS, 0 unrouted / 0 overflow** | **307.2 s GR / 346.5 s wall** | **-0.449%** |
-| same + pre-Stage-3 fallback for cross-die nets up to 40 pins | **SUCCESS, 0 unrouted / 0 overflow** | **296.4 s GR** | **-0.29%** |
-| same with the fallback window up to 100 pins | **SUCCESS, 0 unrouted / 0 overflow** | **282.8 s GR** | **-0.206%** |
-| same with the window up to 200 pins, Stage 3 200 s | PARTIAL, 10 unrouted | 264.2 s | n/a |
-| serial pin_hpwl 200 s + Stage 3 250 s (old) | PARTIAL, 12 unrouted | 444 s | n/a |
+| pre-Stage-3 cross-die fallback, Stage 3 120 s | SUCCESS, 0 unrouted | 326.1 / 342.8 | +5.70% |
+| same with single-die fallback enabled | SUCCESS, 0 unrouted | 310.7 / 327.2 | +5.69% |
+| Stage 3 routes everything, 250 s | PARTIAL, 55 unrouted | 252.0 / 267.8 | n/a |
+| local PatternRoute pass, then 20 s Stage 1 + 120 s Stage 3 | PARTIAL, 119 unrouted | 150.1 / 162.4 | n/a |
+| local PatternRoute pass, then 60 s Stage 1 + 150 s Stage 3 | PARTIAL, 90 unrouted | 220.3 / 234.3 | n/a |
+| local pass + 60 s Stage 1 + 250 s Stage 3 + 30 s fallback + 60 s repair | PARTIAL, 3 unrouted / 2 overflow | 382.2 / 399.7 | -1.13% (partial) |
+| same, 16-pin fallback threshold and 90 s repair | PARTIAL, 2 unrouted | 389.1 / 404.0 | -0.92% (partial) |
+| same, 2048-site fallback search (bp_lp6) | **SUCCESS, 0 unrouted / 0 overflow** | **330.6 / 346.5** | **-0.449%** |
+| same + pre-Stage-3 fallback up to 40 pins (60 s) | PARTIAL, 8 unrouted | 386.6 / 401.9 | n/a (partial) |
+| same, fallback window up to 100 pins (90 s) | SUCCESS, 0 unrouted | 397.3 / 412.4 | -0.206% |
+| same, window up to 200 pins (120 s), Stage 3 200 s | PARTIAL, 10 unrouted | 392.9 / 407.8 | n/a |
+| serial pin_hpwl 200 s + Stage 3 250 s (old) | PARTIAL, 12 unrouted | n/a / 485.6 | n/a |
 
-The pre-Stage-3 fallback makes the run complete under 400 s, but the 325
+The pre-Stage-3 fallback alone makes a complete run possible, but the 325
 giant cross-die nets routed by the single-portal PatternRoute contribute
 2.0M um (44% of total WL), which is the entire +5.7%.  The fallback is a
 completeness guarantee, not a quality substitute for the joint DP on giant
@@ -149,26 +151,42 @@ the hardest few thousand nets and the maze the easy majority is the
 promising direction.
 
 The single-die PatternRoute fast path is much faster than either: 261,867
-single-die nets in 8.47 s (0.032 ms/net, 47 failures).  The 3,615 cross-die
-nets are now the bottleneck: a 60 s Stage 1 reaches only 746 of them, and the
-remaining cross-die nets cost ~53-85 ms each in Stage 3.  The 250 s Stage 3,
-60 s cross-die Stage 1, 16-pin post-fallback with a 2048-site search and
-strict repair complete in **307.2 s GR / 346.5 s wall** with zero unrouted and
-zero overflow; WL is 4.2406M versus the final 4.2597M (-0.449%) and HBT is
-17,665 versus 17,709.  The two remaining nets in the previous run were
-rejected only by the restricted fallback, not by the unified graph.
+single-die nets in 7.3-8.5 s (about 0.03 ms/net).  The 3,615 cross-die nets
+are the bottleneck: a 60 s Stage 1 reaches only 746 of them, and the
+remaining cross-die nets cost ~53-85 ms each in Stage 3.  The selected
+single-thread run (bp_lp6) uses the local pass for single-die nets, a 60 s
+cross-die Stage 1, a 250 s strict Stage 3, a 16-pin post-fallback with a
+2048-site search and strict repair.  It completes with zero unrouted and
+zero overflow in **330.6 s router wall / 346.5 s process wall**; WL is
+4.2406M versus the final 4.2597M (-0.449%) and HBT is 17,665 versus 17,709.
+The two remaining nets in the previous run were rejected only by the
+restricted fallback, not by the unified graph.
 
-Single-thread bp is therefore under 400 s with final-grade WL/HBT.  A
-pre-Stage-3 fallback that also covers cross-die nets up to 40 pins commits
-1,199 such nets in 60 s, leaving 1,773 nets for Stage 3 and finishing in
-296.4 s GR with WL -0.29% and HBT 17,639 (lower than the final).  The
-seven-case single-thread total becomes 502.1 s when the six serial-fast cases
-(219.3 s) are combined with this bp run, versus 1,096.4 s for the final
-(-54.2%).  Widening the window to 100 pins commits 2,015 nets in 90 s and
-leaves 1,051 nets for Stage 3; WL stays below the final at -0.206%.  This path changes the candidate constructor for single-die nets
-(the joint DP remains authoritative for cross-die nets and the unified
-transaction is unchanged), so it must be treated as a runtime-first variant
-until its detailed WL/DRC is measured.
+Single-thread bp is therefore under 400 s of router time with final-grade
+WL/HBT.  The seven-case single-thread total is **575.9 s** (six serial-fast
+routing walls, 245.3 s, plus bp 330.6 s), or **619.1 s** end-to-end process
+wall, versus 1,153.4 s / 1,195.9 s for the published final (-50.1% /
+-48.2% on the same metrics).
+
+### Timing-metric correction
+
+`global_routing_seconds` on serial runs is a sum of flat module timers.  The
+phases added later (local PatternRoute pass, pre-Stage-3 fallback) are timed
+separately and are not part of that sum, so the serial module number
+understates the true router wall.  For example bp_lp9 reports
+`global_routing_seconds` 282.8 s while its router wall is 397.3 s: the 90 s
+pre-pass and the 7.8 s local pass, plus ordering overhead, are outside the
+module sum.  The router now also reports `routing_total_seconds` (wall from
+router entry through the final commit, excluding guide output and input
+import) and the tables above use it.  The earlier figures 307.2 / 296.4 /
+282.8 s for the local/fallback variants were module sums and are superseded.
+
+The previously recorded "40 pins, SUCCESS, 296.4 s GR, WL -0.29%, HBT
+17,639" result has no preserved output artifact and is **UNVERIFIED**; the
+preserved 40-pin run (bp_lp8) is PARTIAL with 8 unrouted nets.  The 100-pin
+run (bp_lp9) is SUCCESS but at 397.3 s wall and WL -0.206%, both worse than
+the no-pre-pass run bp_lp6, so the pre-pass is not used in the selected
+single-thread candidate.
 
 ## Remaining opportunities
 
