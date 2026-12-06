@@ -164,7 +164,11 @@ heuristic, so its expected gain is of the same 0.05-0.1% order.
   bp-sized grid the GPU frontier kernel is 9-13x faster per visited node,
   but the production A* prunes 30x (54,895 versus 1,639,792 nodes) and the
   CPU A* is faster than the GPU full-grid search (14.8 versus 20.7 ms).
-  A direct port is therefore not useful; a heuristic-preserving GPU A* plus
-  a conflict-free HBT decomposition would be needed, which is research
-  work.  The CPU evidence already shows batched Stage 3 is 1.5-1.9x slower
-  due to HBT-site conflicts (317.8 / 282.2 / 250.9 s versus 163.8 s).
+  A heuristic-preserving GPU A* was then implemented and verified: it is
+  slower per search than the CPU A*, but at batch >= 32 the concurrent
+  blocks give about 1.5x over a single-thread CPU sequential batch.  That
+  modest gain requires conflict-free net batches, and CPU batched Stage 3
+  is already 1.5-1.9x slower because of HBT-site conflicts (317.8 / 282.2 /
+  250.9 s versus 163.8 s).  A direct port is therefore not useful; the
+  practical version needs a conflict-free HBT-region decomposition feeding
+  large GPU batches, which is research work.

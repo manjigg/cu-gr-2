@@ -55,13 +55,42 @@ GPU full search is 0.023 s single / 0.977 s batch 16.
   conflicts force serial recomputation (317.8 / 282.2 / 250.9 s versus
   163.8 s for the serial maze).
 
+## Heuristic-preserving GPU A* (the "right way" attempt)
+
+`experiments/gpu_maze_probe/gpu_astar.cu` implements the second approach:
+one CUDA block per search, an f-bucket queue in shared memory, lock-free
+node lists (with a block fence; without it the list had a visibility race
+and produced occasional +2 suboptimal distances), and threads cooperating on
+the current f bucket.  This preserves the CPU maze's A* order and pruning.
+
+| Grid | Batch K | CPU A* batch (1 thread, sequential) | GPU A* batch | Speedup | Mismatches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 256x256x7 | 16 | 0.188 s | 0.325 s | 0.58x | 0 |
+| 484x484x7 | 16 | 0.572 s | 1.088 s | 0.53x | 0 |
+| 484x484x7 | 32 | 1.631 s | 1.098 s | 1.49x | 0 |
+| 256x256x7 | 64 | 0.488 s | 0.329 s | 1.48x | 0 |
+
+The GPU wall saturates at about 1.1 s between K=16 and K=32: one block per
+search means the A800 is underutilised at small batches, and per-search the
+block's f-bucket rounds and `__syncthreads()` are slower than the CPU heap.
+At batch >= 32 the concurrent blocks give about 1.5x over the single-thread
+CPU sequential batch.  A multi-threaded CPU batch or the router's existing
+8-thread mode would close most of that gap, and the real Stage 3 adds
+per-edge resource checks, HBT transitions and conflict-driven serial
+commits on top of the search.
+
 ## Conclusion
 
-A direct GPU port of the maze is **not useful** for this router: it would
-lose the A* pruning that makes the CPU search competitive, and the batched
-path is blocked by HBT conflicts before GPU throughput matters.  A GPU
-approach would need to preserve the heuristic (bucketed/frontier A*) and a
-conflict-free decomposition of the HBT assignment; that is a research
-project, not an implementation step.  For the paper this is future work.
+* A naive GPU port (full-grid relaxation) is **not useful**: it loses the
+  A* pruning (30x on the probe grid, ~265x on bp) and is slower than the
+  CPU A* even though the kernel is 9-13x faster per visited node.
+* A heuristic-preserving GPU A* is correct and, at batch >= 32, about 1.5x
+  faster than a single-thread CPU sequential batch on synthetic searches.
+  That is a modest gain, available only for conflict-free net batches; the
+  router's batched Stage 3 is already 1.5-1.9x slower because of HBT-site
+  conflicts, and the search is only part of the Stage 3 time.
+* For the current paper the GPU is therefore a future-work direction, not
+  a practical accelerator; the useful version would need a conflict-free
+  HBT-region decomposition feeding large batched GPU A* searches.
 
-The probe source is preserved under `experiments/gpu_maze_probe/`.
+The probe sources are preserved under `experiments/gpu_maze_probe/`.
