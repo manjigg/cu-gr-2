@@ -38,12 +38,18 @@ unchanged.  Rows are relative to the candidate's weight 4.0.
 | ethmac | 2 | 373,051.4 | -0.020% | 3,870 | +1.20% | 153,707 |
 | ethmac | 4 (candidate) | 373,127.0 | 0 | 3,824 | 0 | 153,221 |
 | ethmac | 8 | 373,322.3 | +0.052% | 3,744 | -2.09% | 152,467 |
+| bp | 2 | 4,240,613.7 | +0.036% | 18,785 | +6.03% | 1,224,243 |
+| bp | 4 (candidate) | 4,239,108.0 | 0 | 17,717 | 0 | 1,215,920 |
+| bp | 8 | 4,255,903.8 | +0.396% | 15,605 | -11.92% | 1,198,220 |
 
 All runs are SUCCESS with zero unrouted nets and zero wire overflow.  The
-exchange rate is unfavourable: on mor1kx, 8.5% more terminals buy 0.27% WL,
-and 17% fewer terminals cost 1.02% WL; ethmac is almost insensitive.
-Doubling the HBT weight in the objective (stronger HBT penalty) is therefore
-not a useful WL lever, and the candidate weight 4.0 sits near the knee.
+exchange rate is unfavourable in both directions: on mor1kx, 8.5% more
+terminals buy 0.27% WL, while on ethmac and bp more terminals slightly
+*worsen* WL (+0.017% / +0.036%); 17% fewer terminals cost 1.02% WL on mor1kx
+and 11.9% fewer cost 0.40% on bp.  The implied rate is roughly 0.03-0.06% WL
+per 1% of HBT count.  The HBT weight is therefore useful as a bond-budget
+knob (fewer terminals at a measured, modest WL cost) but not as a WL
+optimization lever; the candidate weight 4.0 sits near the knee.
 
 ## 3. Local HBT reassignment (direction 2 prototype)
 
@@ -128,4 +134,11 @@ best simple order found (hpwl) is 0.111% below the candidate on ethmac and
 * GPU maze: hardware available (4x A800 80GB, CUDA 11.5); not started.  The
   maze is an irregular A*/priority-queue search with per-expansion resource
   and HBT checks, so a useful GPU port needs a batched/multi-query design
-  rather than a straight port.
+  rather than a straight port.  The measured CPU evidence argues against a
+  direct port first: batch-parallel Stage 3 (frozen views, serial commits)
+  was 1.5-1.9x slower than the serial maze (317.8 / 282.2 / 250.9 s versus
+  163.8 s) because HBT-site conflicts force serial recomputation.  A GPU
+  kernel would accelerate the per-search arithmetic but not remove that
+  conflict serialization, so a conflict-free decomposition (e.g. spatial
+  HBT-region partitioning) must be designed and validated on CPU threads
+  before a GPU port can pay off.
