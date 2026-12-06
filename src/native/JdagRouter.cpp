@@ -1434,25 +1434,60 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         std::vector<Cluster> mixedCells, singleCells;
         mixedCells.reserve(size_t(cols * rows));
         singleCells.reserve(size_t(cols * rows));
-        for (int cy = 0; cy < rows; ++cy) for (int cx = 0; cx < cols; ++cx) {
-            XY clo, chi;
-            clo[0] = low[0] + width * cx / cols;
-            chi[0] = low[0] + width * (cx + 1) / cols;
-            clo[1] = low[1] + height * cy / rows;
-            chi[1] = low[1] + height * (cy + 1) / rows;
-            size_t c0 = 0, c1 = 0;
-            int64_t sx = 0, sy = 0;
-            for (const auto& c : centers)
-                if (c.xy[0] >= clo[0] && c.xy[0] <= chi[0] &&
-                    c.xy[1] >= clo[1] && c.xy[1] <= chi[1]) {
-                    (c.die == 0 ? c0 : c1)++;
-                    sx += c.xy[0]; sy += c.xy[1];
+        bool useTopology = cfg.value("jdag_multiportal_topology", false);
+        if (useTopology) {
+            // Portals at the die-crossing edges of the projected 2D Steiner
+            // skeleton: the 3D tree must change dies exactly there.
+            try {
+            const auto topo = projectTopology(*graph, net);
+            std::map<XY, std::set<int>> nodeDies;
+            for (const auto& item : topo->projection)
+                for (int pin : item.second)
+                    if (pin >= 0 && pin < int(terminals.size()))
+                        nodeDies[item.first].insert(terminals[pin].front().dieIdx);
+            for (const auto& item : topo->adjacent) {
+                const XY& u = item.first;
+                for (const XY& v : item.second) {
+                    if (!(u < v)) continue;
+                    const auto iu = nodeDies.find(u), iv = nodeDies.find(v);
+                    if (iu == nodeDies.end() || iv == nodeDies.end()) continue;
+                    if (iu->second.size() != 1 || iv->second.size() != 1) continue;
+                    if (*iu->second.begin() == *iv->second.begin()) continue;
+                    const int64_t half = 2 * 6000;
+                    const XY mid{(u[0] + v[0]) / 2, (u[1] + v[1]) / 2};
+                    mixedCells.push_back({XY{mid[0] - half, mid[1] - half},
+                                          XY{mid[0] + half, mid[1] + half},
+                                          1, true, mid});
                 }
-            const size_t count = c0 + c1;
-            if (!count) continue;
-            Cluster cluster{clo, chi, count, c0 > 0 && c1 > 0,
-                            XY{sx / int64_t(count), sy / int64_t(count)}};
-            (cluster.mixed ? mixedCells : singleCells).push_back(cluster);
+            }
+            } catch (const std::exception&) {
+                // FLUTE rejects very large nets (length-bound guard); fall
+                // back to the grid-cell portal selection.
+                useTopology = false;
+                mixedCells.clear();
+            }
+        }
+        if (!useTopology) {
+            for (int cy = 0; cy < rows; ++cy) for (int cx = 0; cx < cols; ++cx) {
+                XY clo, chi;
+                clo[0] = low[0] + width * cx / cols;
+                chi[0] = low[0] + width * (cx + 1) / cols;
+                clo[1] = low[1] + height * cy / rows;
+                chi[1] = low[1] + height * (cy + 1) / rows;
+                size_t c0 = 0, c1 = 0;
+                int64_t sx = 0, sy = 0;
+                for (const auto& c : centers)
+                    if (c.xy[0] >= clo[0] && c.xy[0] <= chi[0] &&
+                        c.xy[1] >= clo[1] && c.xy[1] <= chi[1]) {
+                        (c.die == 0 ? c0 : c1)++;
+                        sx += c.xy[0]; sy += c.xy[1];
+                    }
+                const size_t count = c0 + c1;
+                if (!count) continue;
+                Cluster cluster{clo, chi, count, c0 > 0 && c1 > 0,
+                                XY{sx / int64_t(count), sy / int64_t(count)}};
+                (cluster.mixed ? mixedCells : singleCells).push_back(cluster);
+            }
         }
         // Portals are only useful where both dies' pins meet: a one-die cell
         // forces the other die's tree to reach across the bond for nothing.
