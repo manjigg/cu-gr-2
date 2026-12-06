@@ -6,6 +6,7 @@
 #include "gr/PatternRoute.h"
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <numeric>
 #include <random>
@@ -1385,6 +1386,263 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         return false;
     };
 
+    // Multi-portal pattern candidate for high-fanout cross-die nets.  The
+    // strict maze grows a 500-900-pin tree one pin at a time; this candidate
+    // instead clusters the terminal centers, attaches one legal portal per
+    // occupied cluster, and builds one pattern tree per die over the pins
+    // plus all portal landings.  It is a restricted candidate constructor:
+    // every committed route still goes through the normal resource
+    // transaction, and Stage 3 repairs any overflow.
+    auto multiportalFallback = [&](int net, const Deadline& parent) -> bool {
+        const int pinCount = int(graph->terminals(net).size());
+        const int minPins = std::max(1, cfg.value(
+            "jdag_multiportal_pins", Json(128)).get<int>());
+        const int maxPortals = std::max(1, cfg.value(
+            "jdag_multiportal_max", Json(16)).get<int>());
+        if (pinCount < minPins) return false;
+        const auto& globalNet = graph->model.nets[net];
+        const bool mappedTop = globalNet.localNet[0] >= 0;
+        const bool mappedBottom = globalNet.localNet[1] >= 0;
+        if (!mappedTop || !mappedBottom) {
+            state[net].reason = "MULTIPORTAL_SINGLE_DIE";
+            return false;
+        }
+        Deadline limit(parent, std::max(0.1, cfg.value(
+            "jdag_multiportal_net_seconds", Json(5.0)).get<double>()));
+        const auto view = graph->readView(net);
+        const auto& terminals = graph->terminals(net);
+        struct Center { XY xy; int die; };
+        std::vector<Center> centers;
+        centers.reserve(terminals.size());
+        for (const auto& terminal : terminals) {
+            const XY xy = graph->center(terminal.front());
+            centers.push_back({xy, terminal.front().dieIdx});
+        }
+        XY low = centers.front().xy, high = centers.front().xy;
+        for (const auto& c : centers) for (int axis : {0, 1}) {
+            low[axis] = std::min(low[axis], c.xy[axis]);
+            high[axis] = std::max(high[axis], c.xy[axis]);
+        }
+        const int pinsPerPortal = std::max(1, cfg.value(
+            "jdag_multiportal_pins_per_portal", Json(64)).get<int>());
+        const int k = std::min(maxPortals, std::max(1, pinCount / pinsPerPortal));
+        const int cols = std::max(1, int(std::ceil(std::sqrt(double(k)))));
+        const int rows = std::max(1, (k + cols - 1) / cols);
+        const int64_t width = std::max<int64_t>(1, high[0] - low[0]);
+        const int64_t height = std::max<int64_t>(1, high[1] - low[1]);
+        struct Cluster { XY low, high; size_t pins; bool mixed; XY centroid; };
+        std::vector<Cluster> mixedCells, singleCells;
+        mixedCells.reserve(size_t(cols * rows));
+        singleCells.reserve(size_t(cols * rows));
+        for (int cy = 0; cy < rows; ++cy) for (int cx = 0; cx < cols; ++cx) {
+            XY clo, chi;
+            clo[0] = low[0] + width * cx / cols;
+            chi[0] = low[0] + width * (cx + 1) / cols;
+            clo[1] = low[1] + height * cy / rows;
+            chi[1] = low[1] + height * (cy + 1) / rows;
+            size_t c0 = 0, c1 = 0;
+            int64_t sx = 0, sy = 0;
+            for (const auto& c : centers)
+                if (c.xy[0] >= clo[0] && c.xy[0] <= chi[0] &&
+                    c.xy[1] >= clo[1] && c.xy[1] <= chi[1]) {
+                    (c.die == 0 ? c0 : c1)++;
+                    sx += c.xy[0]; sy += c.xy[1];
+                }
+            const size_t count = c0 + c1;
+            if (!count) continue;
+            Cluster cluster{clo, chi, count, c0 > 0 && c1 > 0,
+                            XY{sx / int64_t(count), sy / int64_t(count)}};
+            (cluster.mixed ? mixedCells : singleCells).push_back(cluster);
+        }
+        // Portals are only useful where both dies' pins meet: a one-die cell
+        // forces the other die's tree to reach across the bond for nothing.
+        std::vector<Cluster>& clusters = mixedCells.empty() ? singleCells : mixedCells;
+        if (clusters.empty()) {
+            state[net].reason = "MULTIPORTAL_NO_CLUSTERS";
+            return false;
+        }
+        std::stable_sort(clusters.begin(), clusters.end(),
+            [](const Cluster& a, const Cluster& b) { return a.pins > b.pins; });
+        std::vector<const Site*> chosen;
+        std::set<int> used;
+        for (const auto& cluster : clusters) {
+            if (int(chosen.size()) >= k || limit.expired()) break;
+            const int64_t half = 2 * 6000;
+            XY qlo{cluster.centroid[0] - half, cluster.centroid[1] - half};
+            XY qhi{cluster.centroid[0] + half, cluster.centroid[1] + half};
+            const auto sites = graph->sitesNearRegion(qlo, qhi, 8);
+            for (const Site* site : sites) {
+                if (used.count(site->id)) continue;
+                if (site->transitions.size() != 1) continue;
+                bool farEnough = true;
+                for (const Site* other : chosen) {
+                    const int64_t dx = std::abs(site->bonded[0] - other->bonded[0]);
+                    const int64_t dy = std::abs(site->bonded[1] - other->bonded[1]);
+                    if (dx + dy <= 6000) { farEnough = false; break; }
+                }
+                if (!farEnough) continue;
+                if (!graph->available(net, {site->transitions.front()}, &view)) continue;
+                chosen.push_back(site);
+                used.insert(site->id);
+                break;
+            }
+        }
+        if (chosen.empty()) {
+            state[net].reason = "MULTIPORTAL_NO_SITES";
+            return false;
+        }
+        // Optional: let the joint Die-Layer-HBT DP choose the die-side
+        // routing over exactly these portals.  The DP is the strongest 3D
+        // optimizer in this router but needs a small portal set on giant
+        // nets; the per-net budget bounds it, and the pattern construction
+        // below remains the fallback.
+        if (cfg.value("jdag_multiportal_dp", false)) {
+            const double dpSeconds = std::max(0.05, cfg.value(
+                "jdag_multiportal_dp_seconds", Json(0.5)).get<double>());
+            Deadline dpLimit(parent, dpSeconds);
+            std::set<int> forcedSites;
+            for (const Site* site : chosen) forcedSites.insert(site->id);
+            JointCandidate candidate = computeJoint(
+                net, 0, config.portalWidth, dpLimit, &forcedSites, true);
+            if (candidate.solved && candidate.prepared) {
+                try {
+                    graph->validate(net, candidate.route, &view);
+                    graph->commitPrepared(net, candidate.prepared);
+                    state[net].route = std::move(candidate.route);
+                    state[net].prepared = candidate.prepared;
+                    state[net].method = "multiportal_dp";
+                    state[net].reason.clear();
+                    state[net].proxy = candidate.proxy;
+                    return true;
+                } catch (const std::exception& error) {
+                    state[net].reason = std::string("MULTIPORTAL_DP_COMMIT: ") + error.what();
+                }
+            }
+        }
+        Edges edges;
+        bool ok = true;
+        GRPoint root(0, 0, 0, 0);
+        bool haveRoot = false;
+        for (int die = 0; die < 2 && ok; ++die) {
+            std::vector<std::vector<GRPoint>> access;
+            size_t ordinal = 0;
+            for (int d = 0; d < 2; ++d)
+                for (const auto& pin : globalNet.pins) {
+                    if (pin.die != d || pin.mappingPort) continue;
+                    if (d == die) access.push_back(terminals[ordinal]);
+                    ++ordinal;
+                }
+            for (const Site* site : chosen) {
+                const Edge& hbt = site->transitions.front();
+                access.push_back({die == 0 ? hbt.a : hbt.b});
+            }
+            GRNet local(net, globalNet.localNet[die] >= 0 ?
+                graph->model.dies[die]->design->getAllNets().at(globalNet.localNet[die]).getName() :
+                globalNetName(net), access, nullptr);
+            try {
+                PatternRoute pattern(local, graph->model.dies[die]->grid, graph->parameters());
+                pattern.constructSteinerTree();
+                pattern.constructRoutingDAG();
+                pattern.run();
+                const auto tree = local.getRoutingTree();
+                if (!tree) { ok = false; break; }
+                if (!haveRoot) {
+                    root = GRPoint(die, tree->layerIdx, tree->x, tree->y);
+                    haveRoot = true;
+                }
+                std::function<void(std::shared_ptr<GRTreeNode>)> collect =
+                    [&](std::shared_ptr<GRTreeNode> node) {
+                        for (const auto& child : node->children) {
+                            if (node->layerIdx == child->layerIdx) {
+                                const int axis = int(graph->model.dies[die]->grid.getLayerDirection(node->layerIdx));
+                                int l = std::min((*node)[axis], (*child)[axis]);
+                                int h = std::max((*node)[axis], (*child)[axis]);
+                                int r = (*node)[1 - axis];
+                                for (int c = l; c < h; ++c) {
+                                    GRPoint a(die, node->layerIdx, axis == 0 ? c : r, axis == 0 ? r : c);
+                                    GRPoint b(die, node->layerIdx, axis == 0 ? c + 1 : r, axis == 0 ? r : c + 1);
+                                    edges.insert(Edge(a, b, GREdgeType::WIRE));
+                                }
+                            } else {
+                                int l = std::min(node->layerIdx, child->layerIdx);
+                                int h = std::max(node->layerIdx, child->layerIdx);
+                                for (int layer = l; layer < h; ++layer) {
+                                    GRPoint a(die, layer, node->x, node->y);
+                                    GRPoint b(die, layer + 1, node->x, node->y);
+                                    edges.insert(Edge(a, b, GREdgeType::VIA));
+                                }
+                            }
+                            collect(child);
+                        }
+                    };
+                collect(tree);
+            } catch (const std::exception& error) {
+                state[net].reason = std::string("MULTIPORTAL_PATTERN: ") + error.what();
+                ok = false;
+            }
+        }
+        if (!ok || !haveRoot) return false;
+        for (const Site* site : chosen) edges.insert(site->transitions.front());
+        // The two per-die trees plus the k HBT links form a connected graph
+        // with cycles when k > 1; keep a spanning tree so the candidate is a
+        // legal tree (cycle edges are redundant connections).
+        {
+            std::map<GRPoint, int> ids;
+            std::vector<GRPoint> nodes;
+            auto idOf = [&](GRPoint p) {
+                auto it = ids.find(p);
+                if (it != ids.end()) return it->second;
+                const int id = int(nodes.size());
+                ids.emplace(p, id);
+                nodes.push_back(p);
+                return id;
+            };
+            for (const auto& e : edges) { idOf(e.a); idOf(e.b); }
+            std::vector<int> parent(nodes.size());
+            for (size_t i = 0; i < parent.size(); ++i) parent[i] = int(i);
+            std::function<int(int)> findRoot = [&](int x) {
+                while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+                return x;
+            };
+            // Kruskal by wire cost: keep the minimum spanning tree of the
+            // union graph so the removed cycle edges are the longest ones.
+            std::vector<Edge> sorted(edges.begin(), edges.end());
+            std::stable_sort(sorted.begin(), sorted.end(),
+                [&](const Edge& a, const Edge& b) {
+                    const double wa = graph->wireUm(a), wb = graph->wireUm(b);
+                    if (wa != wb) return wa < wb;
+                    return a < b;
+                });
+            Edges spanning;
+            for (const auto& e : sorted) {
+                const int ra = findRoot(ids[e.a]), rb = findRoot(ids[e.b]);
+                if (ra == rb) continue;
+                parent[ra] = rb;
+                spanning.insert(e);
+            }
+            edges.swap(spanning);
+        }
+        Route route{root, edges};
+        if (!normalizeRoute(*graph, net, route)) {
+            state[net].reason = "MULTIPORTAL_NORMALIZE_FAILED";
+            return false;
+        }
+        try {
+            graph->validate(net, route, &view);
+            PreparedRoute prepared = graph->prepareRoute(net, route);
+            graph->commitPrepared(net, prepared);
+            state[net].route = std::move(route);
+            state[net].prepared = prepared;
+            state[net].method = "multiportal_pattern";
+            state[net].reason.clear();
+            state[net].proxy = jdag::infinity;
+            return true;
+        } catch (const std::exception& error) {
+            state[net].reason = std::string("MULTIPORTAL_COMMIT: ") + error.what();
+            return false;
+        }
+    };
+
     // Pre-Stage-3 high-fanout candidate pass.  Stage 1 is time-limited and on
     // the largest designs its deadline lands inside the giant-net tail; those
     // nets are exactly the ones the strict maze handles at 40-50 ms each.  The
@@ -1412,6 +1670,43 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         report["pre_stage3_fallback_seconds"] = secondsSince(start);
         report["pre_stage3_fallback_attempted"] = attempted;
         saveBest();
+    }
+
+    // Multi-portal pattern pass for high-fanout cross-die nets, before the
+    // strict maze.  Budgeted separately; Stage 3 still routes everything the
+    // pass leaves unprepared and repairs any overflow.
+    const double multiportalSeconds = cfg.value("jdag_multiportal_seconds", 0.0);
+    if (multiportalSeconds > 0) {
+        const auto start = Clock::now();
+        Deadline deadline(multiportalSeconds);
+        const int threshold = std::max(1, cfg.value(
+            "jdag_multiportal_pins", Json(128)).get<int>());
+        std::vector<std::pair<int, int>> work;
+        for (int net : order) {
+            if (state[net].prepared) continue;
+            const int pins = int(graph->terminals(net).size());
+            if (pins >= threshold) work.emplace_back(pins, net);
+        }
+        std::stable_sort(work.begin(), work.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        size_t attempted = 0, accepted = 0;
+        std::map<std::string, size_t> failReasons;
+        for (const auto& item : work) {
+            if (deadline.expired()) break;
+            ++attempted;
+            if (multiportalFallback(item.second, deadline)) ++accepted;
+            else ++failReasons[state[item.second].reason.empty()
+                ? "MULTIPORTAL_UNKNOWN" : state[item.second].reason];
+        }
+        saveBest();
+        report["multiportal_seconds"] = secondsSince(start);
+        report["multiportal_attempted"] = attempted;
+        report["multiportal_accepted"] = accepted;
+        Json reasonJson = Json::object();
+        for (const auto& entry : failReasons)
+            reasonJson[entry.first] = entry.second;
+        report["multiportal_fail_reasons"] = reasonJson;
     }
 
     // Stage 3: native three-dimensional sparse maze under strict capacity.
@@ -1527,6 +1822,26 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                                    {"seconds", slowest[i].seconds}});
         }
         report["stage3_slowest_nets"] = slowestJson;
+        // Pin-count breakdown of every Stage 3 attempt (the slowest list is
+        // capped at 12).  This attributes the maze time to net classes so the
+        // algorithmic work can target the dominant bucket.
+        const int bucketBounds[] = {0, 16, 32, 64, 128, 256, 512, 1000000};
+        constexpr size_t bucketCount = 7;
+        size_t bucketAttempts[bucketCount] = {0};
+        double bucketSeconds[bucketCount] = {0};
+        for (const auto& item : slowest) {
+            size_t b = 0;
+            while (b + 1 < bucketCount && item.pins >= bucketBounds[b + 1]) ++b;
+            ++bucketAttempts[b];
+            bucketSeconds[b] += item.seconds;
+        }
+        Json pinBuckets = Json::array();
+        for (size_t b = 0; b < bucketCount; ++b)
+            pinBuckets.push_back({{"pins_low", bucketBounds[b]},
+                                  {"pins_high", bucketBounds[b + 1] - 1},
+                                  {"attempts", bucketAttempts[b]},
+                                  {"seconds", bucketSeconds[b]}});
+        report["stage3_pin_buckets"] = pinBuckets;
         report["stages"].push_back({{"stage", 3}, {"seconds", secondsSince(start)},
             {"processed", processed}, {"attempts", counters.stage3Attempts},
             {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
