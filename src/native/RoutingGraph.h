@@ -135,6 +135,11 @@ public:
     double layerDistance(int from,int to) const { return layerLower[from][to]; }
     double minimumCostPerBondDbu() const {return distancePrice;}
     const std::set<int>& landingLines(int die,int axis) const {return siteLines[die][axis];}
+    bool landingLine(int die,int axis,int position) const {
+        if(die<0 || die>1 || axis<0 || axis>1 || position<0 ||
+           position>=int(siteLineFlags[die][axis].size())) return false;
+        return siteLineFlags[die][axis][position]!=0;
+    }
 private:
     bool jdag=false;
     CapacityPolicy policyMode=CapacityPolicy::LegacyStrict;
@@ -149,6 +154,8 @@ private:
     double accessWeight=0;
     RTree siteIndex;
     std::set<int> siteLines[2][2];
+    // Dense membership of siteLines for the maze's per-expansion onLine test.
+    std::array<std::array<std::vector<char>,2>,2> siteLineFlags;
     std::map<int,std::vector<int>> fixedByNet;
     std::array<unsigned,2> l1Weights{{1,1}};
     double distancePrice;

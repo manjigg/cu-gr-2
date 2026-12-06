@@ -80,7 +80,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     }
     auto onLine=[&](int die,int axis,int position) {
         return std::binary_search(lines[die][axis].begin(),lines[die][axis].end(),position) ||
-            ((cross||allowDieDetour) && graph.landingLines(die,axis).count(position));
+            ((cross||allowDieDetour) && graph.landingLine(die,axis,position));
     };
     thread_local std::vector<uint32_t> connectedFlags;
     thread_local uint32_t connectedGeneration=0;

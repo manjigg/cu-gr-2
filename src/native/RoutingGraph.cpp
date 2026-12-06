@@ -220,6 +220,12 @@ RoutingGraph::RoutingGraph(const MultiDieDesign& m):model(m) {
         }
     }
     usedDense.assign(2*volume+sites.size(),0.);
+    for(int d=0;d<2;++d) for(int a=0;a<2;++a) {
+        const int size=int(m.dies[d]->grid.getSize(a));
+        siteLineFlags[d][a].assign(size,0);
+        for(int position : siteLines[d][a])
+            if(position>=0 && position<size) siteLineFlags[d][a][position]=1;
+    }
 }
 bool RoutingGraph::validPoint(GRPoint p) const {
     if(p.dieIdx<0 || p.dieIdx>1) return false;
