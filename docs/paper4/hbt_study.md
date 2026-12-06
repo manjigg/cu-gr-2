@@ -160,14 +160,11 @@ heuristic, so its expected gain is of the same 0.05-0.1% order.
   recovers 0.051% of the total GR WL, which bounds the matching headroom.
 * Detailed-level Pareto: mor1kx w8/w16 and ethmac w8 PASSED (DRC 0, joint
   passed); bp w8 is in progress.
-* GPU maze: hardware available (4x A800 80GB, CUDA 11.5); not started.  The
-  maze is an irregular A*/priority-queue search with per-expansion resource
-  and HBT checks, so a useful GPU port needs a batched/multi-query design
-  rather than a straight port.  The measured CPU evidence argues against a
-  direct port first: batch-parallel Stage 3 (frozen views, serial commits)
-  was 1.5-1.9x slower than the serial maze (317.8 / 282.2 / 250.9 s versus
-  163.8 s) because HBT-site conflicts force serial recomputation.  A GPU
-  kernel would accelerate the per-search arithmetic but not remove that
-  conflict serialization, so a conflict-free decomposition (e.g. spatial
-  HBT-region partitioning) must be designed and validated on CPU threads
-  before a GPU port can pay off.
+* GPU maze: probe complete (`docs/paper4/gpu_maze_probe.md`).  On the
+  bp-sized grid the GPU frontier kernel is 9-13x faster per visited node,
+  but the production A* prunes 30x (54,895 versus 1,639,792 nodes) and the
+  CPU A* is faster than the GPU full-grid search (14.8 versus 20.7 ms).
+  A direct port is therefore not useful; a heuristic-preserving GPU A* plus
+  a conflict-free HBT decomposition would be needed, which is research
+  work.  The CPU evidence already shows batched Stage 3 is 1.5-1.9x slower
+  due to HBT-site conflicts (317.8 / 282.2 / 250.9 s versus 163.8 s).
