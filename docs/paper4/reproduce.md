@@ -259,13 +259,21 @@ runs for jpegencode, ariane and bp:
 * bp: `result-3/paper4/seedtune/bp_s10c/` (`--threads 1`, clean run;
   `bp_s10`/`bp_s15`/`bp_s25` are the sweep points)
 
-Detailed validation of the three 10 s guide sets is in progress in
+All three 10 s guide sets passed TritonRoute in
 `result-3/paper4detail/seedtune_jpegencode_s10`,
 `result-3/paper4detail/seedtune_ariane_s10` and
 `result-3/paper4detail/seedtune_bp_s10c`; the four unchanged cases reuse
-`result-3/paper4detail/singlefast_spare`.  The candidate is **UNVERIFIED**
-until all seven reports pass; assemble it with `compare_h3d_files.py` and
-`verify_final_provenance.py` once they do.
+`result-3/paper4detail/singlefast_spare`.  The unified detailed root
+`result-3/paper4detail/singlefast_cap10` passes
+`verify_final_provenance.py` with 0 errors (7/7 reports PASSED, DRC 0,
+joint connectivity passed).  Summarize with:
+
+```bash
+python3 scripts/paper4/compare_h3d_files.py \
+    result-3/paper4/singlefast_cap10 result-3/paper4detail/singlefast_cap10
+python3 scripts/paper4/verify_final_provenance.py \
+    result-3/paper4/singlefast_cap10 result-3/paper4detail/singlefast_cap10
+```
 
 ### Combined 8-thread candidate (mt8_best)
 

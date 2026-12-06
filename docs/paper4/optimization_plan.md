@@ -289,16 +289,17 @@ contention (175.6 s under load, 167.6 s clean), so the 25/15 s walls are
 conservative upper bounds.  The clean single-thread seed-10 run is **167.6 s
 router wall / 183.7 s process**, 17.6% below the validated 45 s run.
 
-Detailed validation status: the seed-10 guides from the 8-thread/batch-1 run
-have passed TritonRoute on both dies (DRC 0, geometry passed, joint
-connectivity passed): detailed WL 4,398,622 um, vias 1,873,669, HBT 17,717
-versus 4,399,754 / 1,872,735 / 17,709 for the validated 45 s candidate
-(-0.026% WL, +0.05% vias, +8 HBT).  The clean `--threads 1` run stops at a
-slightly different net inside the 10 s deadline (252-253 attempted nets
-versus 292 on the batch path, whose commits are outside the search timer),
-so its bottom guide differs by that one net; its detailed validation is in
-progress in `result-3/paper4detail/seedtune_bp_s10c` and is **UNVERIFIED**
-until that report lands.
+Detailed validation status: both the 8-thread/batch-1 seed-10 guides and the
+clean `--threads 1` seed-10 guides have passed TritonRoute on both dies (DRC
+0, geometry passed, joint connectivity passed).  The clean single-thread
+artifact (`result-3/paper4detail/seedtune_bp_s10c`) gives detailed WL
+4,398,455 um, vias 1,873,580, HBT 17,717 versus 4,399,754 / 1,872,735 /
+17,709 for the validated 45 s candidate (-0.030% WL, +0.045% vias, +8 HBT);
+the batch-path guides are a separate set at 4,398,622 / 1,873,669 / 17,717.
+The clean `--threads 1` run stops at a slightly different net inside the
+10 s deadline (252-253 attempted nets versus 292 on the batch path, whose
+commits are outside the search timer), so its bottom guide differs from the
+batch-path run by that one net; both guide sets are validated.
 
 Deadline-dependent net inclusion also means the seed-limited guides are not
 bit-reproducible across runs: the published artifact must record the exact
@@ -316,13 +317,19 @@ and keep their validated runs unchanged:
 | ariane | 22 s | 68.75 | 2,912,603.4 | 15,842 | 58.46 | 2,912,632.8 | 15,842 | SUCCESS, 0 unrouted |
 
 A uniform `min(validated budget, 10 s)` rule therefore lowers the seven-case
-single-thread router-wall total from 377.1 s to about 313 s (-17%), with the
-GR WL and HBT unchanged to within 0.003% and 0.05% across the three designs.
+single-thread router-wall total from 377.1 s to 313.4 s (-17%), with the GR
+WL and HBT unchanged to within 0.003% and 0.05% across the three designs.
 The jpegencode / ariane 10 s rows were measured with concurrent
-detailed-validation jobs active, so the walls are conservative upper bounds.  Detailed validation of
-these exact guides is in progress (`result-3/paper4detail/seedtune_*_s10`)
-and is **UNVERIFIED** until the reports land; the four unchanged cases reuse
-their validated reports from `result-3/paper4detail/singlefast_spare`.
+detailed-validation jobs active, so the walls are conservative upper bounds.
+
+The assembled candidate `result-3/paper4/singlefast_cap10` has now passed
+detailed validation on all seven cases: 7/7 PASSED with DRC 0, geometry
+passed and joint connectivity passed, and `verify_final_provenance.py`
+reports 0 errors.  Against the official H3D result files the mean ratios are
+WL 0.9715, vias 0.9589, HBT 0.7899 and router time 2.536, with Q_norm
+0.8807; excluding ariane, whose H3D detailed run is recorded as
+`failed_or_requires_review`, the six-case means are WL 0.969, vias 0.959,
+HBT 0.785, RT 2.561 and Q 0.877.
 
 ## 8-thread candidate (parallel Stage 1 + reduced budgets)
 
@@ -357,8 +364,9 @@ Q 0.877.
 The 8-thread candidate (297.1 s) and the 10 s cap single-thread candidate
 (313.4 s) agree at the global-routing level to within 0.01% WL and 6 HBT
 units; the remaining 16 s is the parallel Stage 1 on the six smaller
-designs.  The detailed validation of the single-thread cap candidate is
-still running, so its detailed numbers remain **UNVERIFIED** for now.
+designs.  Both candidates have passed detailed validation on all seven
+cases, and their detailed WL agrees within 0.13% (the largest difference is
+aes: 151,632 versus 151,829).
 
 ## Remaining opportunities
 
