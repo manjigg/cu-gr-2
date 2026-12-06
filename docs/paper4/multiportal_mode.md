@@ -88,6 +88,18 @@ giant nets live (bp -44.7%, ariane -23.7%); the small designs change by
   ~100 multiportal nets (top 50 = 46%, top 100 = 85%), each losing
   2.3-2.6k um.  Refining those nets with the maze would re-add most of the
   saved time, so a hybrid does not produce a free lunch.
+* **Portals at the projected Steiner crossings** (after adding opt-in
+  coordinate quantization to get past FLUTE's length bound): 4,480,344 um
+  (+5.69%) and 7,149 HBT but 138.6 s - the same wirelength as the mixed
+  cells at a much higher cost.  The decomposition's ~+5.7% floor on bp is
+  not a portal-placement artifact.
+* **FLUTE bound**: the 500-900-pin nets hit
+  `(x-range + y-range) * pins > INT_MAX` in projectTopology and were
+  rejected before the DP ever saw them.  `jdag_flute_scale` now quantizes
+  the coordinates (opt-in, default off) so these nets can enter the
+  projected skeleton; this is a prerequisite for any future DP or
+  skeleton-based giant-net work, but the joint DP is still too slow for
+  them.
 
 ## Interpretation
 
