@@ -324,6 +324,42 @@ these exact guides is in progress (`result-3/paper4detail/seedtune_*_s10`)
 and is **UNVERIFIED** until the reports land; the four unchanged cases reuse
 their validated reports from `result-3/paper4detail/singlefast_spare`.
 
+## 8-thread candidate (parallel Stage 1 + reduced budgets)
+
+The multi-thread candidate combines a quartered Stage 1 budget with the
+8-thread batch Stage 1 (`jdag_batch=32`, frozen read view per batch, serial
+commit in net order) on the six smaller designs, and the 10 s budget on bp.
+The bp manifest keeps `jdag_batch=1`, so its Stage 1 candidate evaluation is
+serial even though the binary is invoked with `-threads 8`; the wall time is
+therefore a serial time, not a parallel speedup.
+
+| Benchmark | Router wall (s) | Process (s) | Stage 1 (s) | Batch | Detailed WL (um) | Vias | HBT | DRC | Joint |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| aes | 2.89 | 3.57 | 0.74 | 32 | 151,632 | 122,074 | 406 | 0 | passed |
+| tinyRocket | 5.91 | 7.36 | 1.18 | 32 | 327,956 | 202,376 | 1,968 | 0 | passed |
+| ethmac | 6.31 | 7.81 | 1.02 | 32 | 393,182 | 209,933 | 3,825 | 0 | passed |
+| mor1kx | 21.67 | 25.89 | 3.25 | 32 | 1,331,331 | 521,618 | 4,707 | 0 | passed |
+| jpegencode | 40.17 | 49.64 | 10.03 | 32 | 2,486,042 | 1,386,615 | 17,448 | 0 | passed |
+| ariane | 56.41 | 66.40 | 7.55 | 32 | 3,080,480 | 1,330,871 | 15,836 | 0 | passed |
+| bp | 163.76 | 179.02 | 10.00 | 1 | 4,398,622 | 1,873,669 | 17,717 | 0 | passed |
+| **Total** | **297.1** | **339.7** | | | | | | | |
+
+All seven cases PASSED TritonRoute (DRC 0, geometry passed, joint connectivity
+passed) and `verify_final_provenance.py` passes with 0 errors: every
+`top.guide` / `bottom.guide` / `components.jsonl` / `hbt_assignment.tsv` hash
+matches the detailed-run provenance.  Against the official H3D result files
+the mean ratios are WL 0.9713, vias 0.9584, HBT 0.7899 and router time 2.177,
+with Q_norm 0.8806.  Excluding ariane, whose H3D detailed run is recorded as
+`failed_or_requires_review` (bottom geometry failed, joint connectivity not
+run), the six-case means are WL 0.969, vias 0.959, HBT 0.786, RT 2.157 and
+Q 0.877.
+
+The 8-thread candidate (297.1 s) and the 10 s cap single-thread candidate
+(313.4 s) agree at the global-routing level to within 0.01% WL and 6 HBT
+units; the remaining 16 s is the parallel Stage 1 on the six smaller
+designs.  The detailed validation of the single-thread cap candidate is
+still running, so its detailed numbers remain **UNVERIFIED** for now.
+
 ## Remaining opportunities
 
 ### A. Throughput-matched budget rule

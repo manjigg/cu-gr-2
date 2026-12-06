@@ -267,6 +267,38 @@ Detailed validation of the three 10 s guide sets is in progress in
 until all seven reports pass; assemble it with `compare_h3d_files.py` and
 `verify_final_provenance.py` once they do.
 
+### Combined 8-thread candidate (mt8_best)
+
+The selected global runs are preserved at:
+
+* aes, tinyRocket, ethmac, mor1kx, jpegencode, ariane:
+  `result-3/paper4/mt8_spare/<case>/` (`-threads 8`, `jdag_batch=32`,
+  quartered Stage 1 budgets)
+* bp: `result-3/paper4/mt8_bp10/` (`-threads 8` but `jdag_batch=1`, so the
+  Stage 1 candidate evaluation is serial; 10 s budget)
+
+They are assembled with hard links into `result-3/paper4/mt8_best`.  The
+detailed runs in `result-3/paper4detail/mt8_best` were produced with:
+
+```bash
+python3 scripts/paper4/detail.py \
+    /home/wanghh/h3d/OpenROAD/detailroute-3dchange/bin/openroad \
+    result-3/paper4/mt8_best/<case>/manifest.json \
+    result-3/paper4/mt8_best/<case>/output \
+    result-3/paper4detail/mt8_best/<case> \
+    --threads 8 --parallel-dies --or-seed 0 \
+    --geometry-tool /home/wanghh/h3d/OpenROAD/detailroute-3dchange
+```
+
+Summarize and verify with:
+
+```bash
+python3 scripts/paper4/compare_h3d_files.py \
+    result-3/paper4/mt8_best result-3/paper4detail/mt8_best
+python3 scripts/paper4/verify_final_provenance.py \
+    result-3/paper4/mt8_best result-3/paper4detail/mt8_best
+```
+
 ## Input verification
 
 ```bash
