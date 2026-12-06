@@ -74,7 +74,8 @@ void PortalDAG::validate(size_t count) const {
     for(int root:roots) if(*nodes.at(root).terminals!=all) throw std::logic_error("Missing root terminals");
 }
 PortalDAG buildPortalDAG(const RoutingGraph& g,int net,const ProjectedTopology& topo,size_t width,
-                            unsigned expansion,const ResourceReadView* view,const Deadline& time) {
+                            unsigned expansion,const ResourceReadView* view,const Deadline& time,
+                            const std::set<int>* forcedSites) {
     Measured profile(Timing::JdagDAG);
     PortalDAG dag;dag.expansion=expansion;
     const auto& pins=g.terminals(net);
@@ -162,7 +163,7 @@ PortalDAG buildPortalDAG(const RoutingGraph& g,int net,const ProjectedTopology& 
         std::vector<DAGNode> positions{position(g,xy,identity)};
         PortalCandidates portals;
         if(cross) {
-            portals=hbtCandidates(g,net,result.region,width,view,time);
+            portals=hbtCandidates(g,net,result.region,width,view,time,forcedSites);
             dag.portalVisited+=portals.visited;dag.portalIncluded+=portals.sites.size();
             dag.blocked.insert(portals.blocked.begin(),portals.blocked.end());
             dag.portalTruncations+=portals.truncated;

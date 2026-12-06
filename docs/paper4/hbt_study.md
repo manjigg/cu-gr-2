@@ -1,0 +1,131 @@
+# HBT study: usage, wirelength trade-off, and assignment experiments
+
+Branch: `paperV4Teatry`.  All numbers are measured on the validated
+single-thread candidate `result-3/paper4/singlefast_cap10` unless stated
+otherwise.  HBT = hybrid bonding terminal; the physical array (pitch, sites,
+capacity) is a fixed input and is never modified.
+
+## 1. HBT usage in the final single-thread candidate
+
+| Benchmark | used HBT | legal sites | utilization | nets with HBT | mean HBT/net | max HBT/net | conflicts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| aes | 406 | 2,601 | 15.6% | 381 | 1.07 | 8 | 0 |
+| tinyRocket | 1,968 | 7,056 | 27.9% | 1,940 | 1.01 | 6 | 0 |
+| ethmac | 3,824 | 10,201 | 37.5% | 3,487 | 1.10 | 9 | 0 |
+| mor1kx | 4,707 | 25,921 | 18.2% | 2,927 | 1.61 | 9 | 0 |
+| jpegencode | 17,444 | 50,625 | 34.5% | 16,001 | 1.09 | 28 | 0 |
+| ariane | 15,842 | 78,961 | 20.1% | 12,718 | 1.25 | 44 | 0 |
+| bp | 17,717 | 114,921 | 15.4% | 3,615 | 4.90 | 101 | 0 |
+
+HBT-using nets carry 16.7% (aes) to 74.2% (mor1kx) of the total global-route
+wirelength.  Most nets use exactly one terminal; the multi-terminal tail is
+dominated by the giant cross-die nets (bp: 168 nets with 33+ HBTs, mean
+detailed-class WL around 11,238 um).
+
+## 2. HBT count vs wirelength (weight sweep)
+
+Only `weights.hbt` was changed; every other parameter and the algorithm are
+unchanged.  Rows are relative to the candidate's weight 4.0.
+
+| Benchmark | HBT weight | GR WL (um) | WL change | HBT | HBT change | vias |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| mor1kx | 1 | 1,265,898.2 | -0.265% | 5,105 | +8.46% | 354,920 |
+| mor1kx | 2 | 1,266,717.2 | -0.200% | 4,986 | +5.93% | 354,072 |
+| mor1kx | 4 (candidate) | 1,269,260.3 | 0 | 4,707 | 0 | 351,931 |
+| mor1kx | 8 | 1,274,132.3 | +0.384% | 4,315 | -8.33% | 348,892 |
+| mor1kx | 16 | 1,282,181.6 | +1.018% | 3,901 | -17.12% | 345,673 |
+| ethmac | 1 | 373,190.0 | +0.017% | 3,893 | +1.80% | 153,893 |
+| ethmac | 2 | 373,051.4 | -0.020% | 3,870 | +1.20% | 153,707 |
+| ethmac | 4 (candidate) | 373,127.0 | 0 | 3,824 | 0 | 153,221 |
+| ethmac | 8 | 373,322.3 | +0.052% | 3,744 | -2.09% | 152,467 |
+
+All runs are SUCCESS with zero unrouted nets and zero wire overflow.  The
+exchange rate is unfavourable: on mor1kx, 8.5% more terminals buy 0.27% WL,
+and 17% fewer terminals cost 1.02% WL; ethmac is almost insensitive.
+Doubling the HBT weight in the objective (stronger HBT penalty) is therefore
+not a useful WL lever, and the candidate weight 4.0 sits near the knee.
+
+## 3. Local HBT reassignment (direction 2 prototype)
+
+A config-gated post-pass (`jdag_hbt_local_*`, default off) runs after Stage 3
+when the routing is strictly legal.  For every net that uses exactly one HBT,
+it enumerates the nearest free sites within a +-30 um window and re-runs the
+joint DP with the portal layer restricted to that physical site; a
+replacement is accepted only if the router's own weighted route cost strictly
+decreases and the site/resource transaction succeeds.
+
+| Benchmark | nets probed | DP attempts | accepted | GR WL change | time added |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ethmac | 200 | 1,796 | 0 | 0 | +8.4 s |
+| mor1kx | 200 | 1,797 | 6 | -52.5 um (-0.004%) | +27.7 s |
+
+The joint DP already co-optimizes the HBT site together with the die-layer
+route, so post-hoc local legalization has essentially no headroom in this
+flow.  This differs from flows where terminals are placed first and legalized
+afterwards (BTAssign reports 2.8-3.1% there).
+
+## 4. Net-order sensitivity (global-assignment headroom probe)
+
+The sequential greedy assignment depends on the net order.  The candidate
+manifests use `jdag_order=pin_hpwl` (except bp, `hpwl`).  Measured on two
+cases (same algorithm and budgets):
+
+| Benchmark | order | GR WL (um) | WL change | HBT | vias | status |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| ethmac | pin_hpwl (candidate) | 373,127.0 | 0 | 3,824 | 153,221 | SUCCESS |
+| ethmac | hpwl | 372,711.2 | -0.111% | 3,834 | 153,201 | SUCCESS |
+| ethmac | hard_first | 382,436.5 | +2.495% | 3,944 | 154,070 | SUCCESS |
+| mor1kx | pin_hpwl (candidate) | 1,269,260.3 | 0 | 4,707 | 351,931 | SUCCESS |
+| mor1kx | hpwl | 1,269,115.4 | -0.011% | 4,714 | 351,609 | SUCCESS |
+| mor1kx | hard_first | 1,269,176.3 | -0.007% | 4,735 | 355,197 | SUCCESS |
+
+The order effect is case dependent: ethmac is sensitive (2.5% between the
+extremes) while mor1kx is almost flat.  The default `hpwl` order is slightly
+better than the candidate's `pin_hpwl` on both measured cases.
+
+Random-order replay (same algorithm and budgets, `jdag_order=random` with
+different seeds) bounds how much a global assignment could recover:
+
+| Benchmark | random seeds (WL change vs pin_hpwl) | HBT range |
+| --- | --- | ---: |
+| ethmac | +1.246%, +1.383%, +1.433%, +1.303%, +1.302%, +1.352% | 3,894-3,910 |
+| mor1kx | -0.015%, +0.004%, -0.028% | 4,714-4,736 |
+
+Random orders are clearly worse than the two heuristics on ethmac and
+indistinguishable on mor1kx.  Together with the local-reassignment result,
+the measured headroom for an explicit global HBT assignment is small: the
+best simple order found (hpwl) is 0.111% below the candidate on ethmac and
+0.011% on mor1kx, and no free-site local move improved the ethmac solution.
+
+## 5. Literature context
+
+* Hybrid bonding extends die-to-die pitch below the ~10 um microbump limit
+  (5/3/1 um demonstrations) and is motivated by interconnect density,
+  bandwidth-per-watt and latency: on-package die-to-die energy can go below
+  0.5 pJ/bit with ~2 ns latency, versus several pJ/bit and tens of ns for
+  SerDes.  Costs are yield sensitivity (sub-micron alignment, particles),
+  thermal coupling and process complexity.
+* BTAssign / BTAssign-R (TODAES 2026, ISPD 2024) formulate routing-aware legal
+  HBT assignment and report 1-5% (avg 2.8-3.1%) routed-WL improvement with
+  strict legality; bipartite-matching legalization is sensitive to the
+  initial terminal positions.
+* H3D (ICCAD 2025) is the native F2F 3D global router baseline: heterogeneous
+  grid, DP-based HBT count/location optimization, reported 12% shorter WL and
+  25% fewer HBTs versus its baselines.
+* Oxho-3D (GLSVLSI 2025) reduces HBT usage to ~28.8% of the ICCAD'22 contest
+  winner while keeping the best normalized WL, illustrating that HBT count is
+  a first-class optimization objective in placement.
+* The 2026 EDA Elite Challenge (Open3DBench) targets timing-driven 3D global
+  routing with HBT co-optimization (metal-layer-sharing net selection +
+  incremental HBT placement), with 6.4 um pitch, 3 ohm and 0.6 fF per HBT.
+
+## 6. Status
+
+* HBT usage statistics and the count/WL Pareto: complete (sections 1-2).
+* Local reassignment: complete and negative for this flow (section 3).
+* Global-assignment headroom: complete (section 4); the measured upper bound
+  is about 0.1% WL on the order-sensitive case.
+* GPU maze: hardware available (4x A800 80GB, CUDA 11.5); not started.  The
+  maze is an irregular A*/priority-queue search with per-expansion resource
+  and HBT checks, so a useful GPU port needs a batched/multi-query design
+  rather than a straight port.

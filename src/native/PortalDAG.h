@@ -55,6 +55,7 @@ struct PortalDAG {
 
 PortalDAG buildPortalDAG(const RoutingGraph&, int net, const ProjectedTopology&,
                          size_t portalWidth, unsigned expansion,
-                         const ResourceReadView*, const Deadline&);
+                         const ResourceReadView*, const Deadline&,
+                         const std::set<int>* forcedSites = nullptr);
 
 }  // namespace native3d

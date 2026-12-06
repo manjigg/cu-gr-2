@@ -15,6 +15,7 @@ struct PortalCandidates {
 
 MedianRegion unitTreeRegion(const std::vector<MedianRegion>& children);
 PortalCandidates hbtCandidates(const RoutingGraph&, int net, const MedianRegion&,
-                               size_t count, const ResourceReadView*, const Deadline&);
+                               size_t count, const ResourceReadView*, const Deadline&,
+                               const std::set<int>* forced = nullptr);
 
 }  // namespace native3d

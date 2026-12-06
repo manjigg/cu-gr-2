@@ -8,6 +8,7 @@
 #include <chrono>
 #include <fstream>
 #include <numeric>
+#include <random>
 #include <sys/resource.h>
 #include <thread>
 #include <unordered_map>
@@ -680,6 +681,10 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             return std::tie(netPins[a], hpwl[a], a) >
                    std::tie(netPins[b], hpwl[b], b);
         });
+    } else if (netOrder == "random") {
+        // Order-sensitivity probe for the global HBT-assignment study.
+        std::mt19937 rng(cfg.value("jdag_order_seed", Json(1)).get<unsigned>());
+        std::shuffle(order.begin(), order.end(), rng);
     } else {
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
             return std::tie(hpwl[a], a) < std::tie(hpwl[b], b);
@@ -927,9 +932,11 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     // Snapshot-era joint candidate used by the batched Stage 1 path.  The
     // frozen view is read-only; ledger mutation happens in the commit loop.
     auto computeJoint = [&](int net, unsigned expansion, size_t width,
-                            const Deadline& parent) -> JointCandidate {
+                            const Deadline& parent,
+                            const std::set<int>* forcedSites = nullptr,
+                            bool allowPrepared = false) -> JointCandidate {
         JointCandidate candidate;
-        if (state[net].prepared) {
+        if (state[net].prepared && !allowPrepared) {
             candidate.reason = "ALREADY_ROUTED";
             return candidate;
         }
@@ -950,7 +957,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             {
                 const auto start = Clock::now();
                 ++local.dagAttempts;
-                dag = buildPortalDAG(*graph, net, *topology, width, expansion, &view, limit);
+                dag = buildPortalDAG(*graph, net, *topology, width, expansion, &view, limit,
+                                     forcedSites);
                 candidate.dagSeconds = secondsSince(start);
             }
             local.dagNodes += dag.nodes.size();
@@ -1592,6 +1600,85 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         }
         report["repair_seconds"] = secondsSince(start);
         report["repair_processed"] = processed;
+    }
+
+    // Optional HBT local reassignment after all nets are routed.  Every
+    // nearby site is re-evaluated by the same joint DP with the portal layer
+    // restricted to that physical site; a replacement is accepted only when
+    // the router's own weighted route cost strictly decreases and the strict
+    // resource transaction succeeds.  Capacity and spacing rules are enforced
+    // by the normal availability checks.  Default off.
+    if (graph->overflowSquared() <= 1e-20) {
+        const int hbtLocalNets = cfg.value("jdag_hbt_local_nets", Json(0)).get<int>();
+        if (hbtLocalNets > 0) {
+            const auto start = Clock::now();
+            const double budget = positive(cfg, "jdag_hbt_local_seconds", 30.0);
+            const double windowUm = positive(cfg, "jdag_hbt_local_window_um", 30.0);
+            const int candidates = std::max(1, cfg.value(
+                "jdag_hbt_local_candidates", Json(8)).get<int>());
+            const int maxSites = std::max(1, cfg.value(
+                "jdag_hbt_local_max_hbt", Json(1)).get<int>());
+            Deadline deadline(budget);
+            std::vector<int> work;
+            for (int net : order) {
+                const auto& st = state[net];
+                if (!st.prepared || int(st.prepared->hbtSites().size()) != maxSites)
+                    continue;
+                work.push_back(net);
+            }
+            std::stable_sort(work.begin(), work.end(), [&](int a, int b) {
+                return state[a].prepared->wirelength() >
+                       state[b].prepared->wirelength();
+            });
+            if (int(work.size()) > hbtLocalNets) work.resize(hbtLocalNets);
+            const int64_t window = int64_t(windowUm * graph->model.units);
+            size_t attempts = 0, accepted = 0;
+            for (int net : work) {
+                if (deadline.expired()) break;
+                const auto& current = state[net];
+                if (!current.prepared ||
+                    int(current.prepared->hbtSites().size()) != maxSites)
+                    continue;
+                const int currentSite = current.prepared->hbtSites().front();
+                const auto siteIt = graph->sites.find(currentSite);
+                if (siteIt == graph->sites.end()) continue;
+                XY low{siteIt->second.bonded[0] - window,
+                       siteIt->second.bonded[1] - window};
+                XY high{siteIt->second.bonded[0] + window,
+                        siteIt->second.bonded[1] + window};
+                const auto nearby = graph->sitesNearRegion(
+                    low, high, size_t(candidates + 1));
+                double bestCost = current.prepared->cost();
+                JointCandidate bestCandidate;
+                bool haveBest = false;
+                for (const Site* site : nearby) {
+                    if (site->id == currentSite) continue;
+                    if (deadline.expired()) break;
+                    ++attempts;
+                    std::set<int> forced{site->id};
+                    JointCandidate candidate = computeJoint(
+                        net, 0, config.portalWidth, deadline, &forced, true);
+                    if (!candidate.solved || !candidate.prepared) continue;
+                    if (!(candidate.prepared->cost() + 1e-9 < bestCost)) continue;
+                    bestCost = candidate.prepared->cost();
+                    bestCandidate = std::move(candidate);
+                    haveBest = true;
+                }
+                if (haveBest && graph->replacePrepared(net, bestCandidate.prepared)) {
+                    state[net].route = std::move(bestCandidate.route);
+                    state[net].prepared = bestCandidate.prepared;
+                    state[net].method = "joint_DP_hbt_local";
+                    state[net].proxy = bestCandidate.proxy;
+                    state[net].reason.clear();
+                    ++accepted;
+                }
+            }
+            report["hbt_local_seconds"] = secondsSince(start);
+            report["hbt_local_nets_considered"] = work.size();
+            report["hbt_local_attempts"] = attempts;
+            report["hbt_local_accepted"] = accepted;
+            saveBest();
+        }
     }
 
     if (!best.empty()) {

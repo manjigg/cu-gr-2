@@ -17,10 +17,29 @@ MedianRegion unitTreeRegion(const std::vector<MedianRegion>& children) {
     return region;
 }
 PortalCandidates hbtCandidates(const RoutingGraph& graph,int net,const MedianRegion& region,size_t count,
-                              const ResourceReadView* view,const Deadline& time) {
+                              const ResourceReadView* view,const Deadline& time,
+                              const std::set<int>* forced) {
     Measured profile(Timing::JdagPortal);
     if(!count) throw std::invalid_argument("Zero portal candidate width");
     PortalCandidates result;
+    if(forced) {
+        // Local-search probe: restrict the portal layer to the requested
+        // physical site(s) so the joint DP evaluates exactly that assignment.
+        for(int id:*forced) {
+            const auto site=graph.sites.find(id);
+            if(site==graph.sites.end()) continue;
+            bool usable=false;
+            for(const auto& edge:site->second.transitions) {
+                if(graph.available(net,{edge},view)) {usable=true;break;}
+                for(auto resource:graph.blockingResources(net,edge,view))
+                    result.blocked.insert(resource);
+            }
+            if(usable) result.sites.push_back(id);
+        }
+        result.legal=result.sites.size();
+        result.visited=forced->size();
+        return result;
+    }
     std::vector<std::tuple<int64_t,int,int>> ordered;
     std::set<int> visited;
     for(int dx=-1;dx<=1;++dx) for(int dy=-1;dy<=1;++dy) {
