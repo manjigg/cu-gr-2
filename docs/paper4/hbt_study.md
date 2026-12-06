@@ -58,12 +58,18 @@ that the detailed wirelength follows the global-route trade-off:
 
 | Benchmark | HBT weight | HBT | HBT change | Detailed WL (um) | WL change | Detailed vias | Via change | DRC |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| mor1kx | 4 (candidate) | 4,707 | 0 | 1,331,476 | 0 | 521,481 | 0 | 0 |
+| mor1kx | 8 | 4,315 | -8.33% | 1,336,111 | +0.348% | 519,031 | -0.47% | 0 |
+| mor1kx | 16 | 3,901 | -17.12% | 1,343,220 | +0.882% | 516,906 | -0.88% | 0 |
 | ethmac | 4 (candidate) | 3,824 | 0 | 393,201 | 0 | 210,286 | 0 | 0 |
 | ethmac | 8 | 3,744 | -2.09% | 393,459 | +0.066% | 209,643 | -0.31% | 0 |
 
-(ethmac w8: joint connectivity passed, geometry passed.  mor1kx w8/w16 runs
-are in progress; their detailed results will be appended when the reports
-land.)
+All validated runs report DRC 0, joint connectivity passed and geometry
+passed.  The detailed deltas follow the global-route trade-off and are
+slightly smaller (mor1kx w8 +0.348% detailed versus +0.384% GR; w16 +0.882%
+versus +1.018%).  The bond-budget mode therefore trades 8-17% of the HBT
+count for 0.35-0.88% detailed WL and also reduces detailed vias by up to
+0.9%.  The bp w8 detailed run is in progress.
 
 ## 3. Local HBT reassignment (direction 2 prototype)
 
@@ -152,8 +158,8 @@ heuristic, so its expected gain is of the same 0.05-0.1% order.
 * Local reassignment: complete and negative for this flow (section 3).
 * Global-assignment headroom: complete (section 4); a uniform `hpwl` order
   recovers 0.051% of the total GR WL, which bounds the matching headroom.
-* Detailed-level Pareto: ethmac w8 PASSED (DCR 0, +0.066% WL for -2.09%
-  HBT); mor1kx w8/w16 and bp w8 are in progress.
+* Detailed-level Pareto: mor1kx w8/w16 and ethmac w8 PASSED (DRC 0, joint
+  passed); bp w8 is in progress.
 * GPU maze: hardware available (4x A800 80GB, CUDA 11.5); not started.  The
   maze is an irregular A*/priority-queue search with per-expansion resource
   and HBT checks, so a useful GPU port needs a batched/multi-query design
