@@ -117,6 +117,32 @@ optimizer than either the per-pin maze or the pattern decomposition; the
 joint DP is too slow on the giant nets and the pattern tree cannot recover
 the maze's wirelength.
 
-Detailed validation of this mode is pending.  The baseline mode remains the
-quality reference (313.4 s, detailed WL mean ratio 0.9715 versus H3D, HBT
-0.7899, Q 0.8807).
+## Detailed validation (all seven cases)
+
+The fast-mode guides were validated with the same TritonRoute flow:
+
+| Benchmark | Detailed WL (um) | Baseline detailed WL | change | Detailed vias | Detailed HBT | DRC | Joint |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| aes | 151,899 | 151,829 | +0.046% | 122,370 | 381 | 0 | passed |
+| tinyRocket | 328,333 | 327,956 | +0.115% | 202,324 | 1,961 | 0 | passed |
+| ethmac | 393,206 | 393,201 | +0.001% | 209,958 | 3,822 | 0 | passed |
+| mor1kx | 1,331,619 | 1,331,476 | +0.011% | 521,735 | 4,701 | 0 | passed |
+| jpegencode | 2,492,470 | 2,485,887 | +0.265% | 1,386,109 | 17,189 | 0 | passed |
+| ariane | 3,124,742 | 3,080,517 | +1.436% | 1,324,408 | 14,449 | 0 | passed |
+| bp | 4,650,027 | 4,398,455 | +5.720% | 1,816,062 | 8,209 | 0 | passed |
+| **Total** | **12,472,296** | **12,169,321** | **+2.49%** | **5,582,966** | **50,712** | **0** | **7/7** |
+
+All seven reports PASSED with DRC 0, joint connectivity passed, geometry
+passed, and `verify_final_provenance.py` reports 0 errors.  The detailed
+changes track the global-route deltas (bp +5.72%, ariane +1.44%, the rest
+0.001-0.27%).
+
+Against the official H3D result files the fast mode gives mean ratios
+WL **0.9818**, vias **0.9539**, HBT **0.7140**, router time **2.147** and
+Q_norm **0.8479**.  Excluding the H3D ariane detailed failure the six-case
+means are WL 0.979, vias 0.954, HBT 0.709, RT 2.201, Q 0.844.
+
+The baseline quality mode remains (313.4 s, detailed WL mean 0.9715, HBT
+0.7899, RT 2.536, Q 0.8807).  The fast mode trades 1.0 point of WL ratio
+(still 1.8% shorter than H3D) for a 29% runtime cut, a 9.6-point HBT ratio
+improvement and a better Q_norm.
