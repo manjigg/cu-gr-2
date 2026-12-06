@@ -63,13 +63,16 @@ that the detailed wirelength follows the global-route trade-off:
 | mor1kx | 16 | 3,901 | -17.12% | 1,343,220 | +0.882% | 516,906 | -0.88% | 0 |
 | ethmac | 4 (candidate) | 3,824 | 0 | 393,201 | 0 | 210,286 | 0 | 0 |
 | ethmac | 8 | 3,744 | -2.09% | 393,459 | +0.066% | 209,643 | -0.31% | 0 |
+| bp | 4 (candidate) | 17,717 | 0 | 4,398,455 | 0 | 1,873,580 | 0 | 0 |
+| bp | 8 | 15,605 | -11.92% | 4,415,890 | +0.396% | 1,860,747 | -0.69% | 0 |
 
 All validated runs report DRC 0, joint connectivity passed and geometry
 passed.  The detailed deltas follow the global-route trade-off and are
 slightly smaller (mor1kx w8 +0.348% detailed versus +0.384% GR; w16 +0.882%
 versus +1.018%).  The bond-budget mode therefore trades 8-17% of the HBT
 count for 0.35-0.88% detailed WL and also reduces detailed vias by up to
-0.9%.  The bp w8 detailed run is in progress.
+0.9%.  bp w8 confirms the trend at the largest design: -11.92% HBT for
++0.396% detailed WL and -0.69% vias.
 
 ## 3. Local HBT reassignment (direction 2 prototype)
 
@@ -158,8 +161,8 @@ heuristic, so its expected gain is of the same 0.05-0.1% order.
 * Local reassignment: complete and negative for this flow (section 3).
 * Global-assignment headroom: complete (section 4); a uniform `hpwl` order
   recovers 0.051% of the total GR WL, which bounds the matching headroom.
-* Detailed-level Pareto: mor1kx w8/w16 and ethmac w8 PASSED (DRC 0, joint
-  passed); bp w8 is in progress.
+* Detailed-level Pareto: mor1kx w8/w16, ethmac w8 and bp w8 PASSED (DRC 0,
+  joint passed).
 * GPU maze: probe complete (`docs/paper4/gpu_maze_probe.md`).  On the
   bp-sized grid the GPU frontier kernel is 9-13x faster per visited node,
   but the production A* prunes 30x (54,895 versus 1,639,792 nodes) and the
