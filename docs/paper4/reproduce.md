@@ -238,6 +238,35 @@ component hashes are identical); then run
 result-3/paper4/singlefast_v2 --wall-metric` and
 `verify_final_provenance.py`.
 
+### Stage-1 10 s cap candidate (under validation)
+
+The Stage-1 budget sweep is reproduced by replaying a preserved manifest with
+only `seed_seconds` patched, e.g. for bp at 10 s:
+
+```bash
+python3 scripts/paper4/run_from_manifest.py build-paper4/route \
+    result-3/paper4/singlefast_spare/bp/manifest.json \
+    result-3/paper4/seedtune/bp_s10c --workdir run-paper4 \
+    --threads 1 --seed 10
+```
+
+The candidate keeps the four validated runs whose budgets are already below
+the cap (aes 2 s, tinyRocket 3.5 s, ethmac 3 s, mor1kx 9 s) and uses the 10 s
+runs for jpegencode, ariane and bp:
+
+* jpegencode: `result-3/paper4/seedtune/jpegencode_s10/`
+* ariane: `result-3/paper4/seedtune/ariane_s10/`
+* bp: `result-3/paper4/seedtune/bp_s10c/` (`--threads 1`, clean run;
+  `bp_s10`/`bp_s15`/`bp_s25` are the sweep points)
+
+Detailed validation of the three 10 s guide sets is in progress in
+`result-3/paper4detail/seedtune_jpegencode_s10`,
+`result-3/paper4detail/seedtune_ariane_s10` and
+`result-3/paper4detail/seedtune_bp_s10c`; the four unchanged cases reuse
+`result-3/paper4detail/singlefast_spare`.  The candidate is **UNVERIFIED**
+until all seven reports pass; assemble it with `compare_h3d_files.py` and
+`verify_final_provenance.py` once they do.
+
 ## Input verification
 
 ```bash

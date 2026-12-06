@@ -262,14 +262,78 @@ seven-case Q_norm is **0.8796** versus 0.8800 for the final.  aes reuses the
 validated fast report (identical guide/component hashes); the other six were
 revalidated from the v2 guides in `result-3/paper4detail/singlefast_v2`.
 
+## Stage 1 budget re-tune (bp, single thread)
+
+The 45 s Stage 1 budget was inherited from the pre-optimization schedule,
+when the strict maze cost 40-50 ms on the large nets and the joint DP had to
+cover as many of them as possible.  After the maze constant-factor work the
+crossover moved: 21.5M maze expansions now cost about 130 s, and the DP tail
+processed by Stage 1 is comparatively expensive.  A budget sweep on bp
+(`seed_seconds` only; all weights, portal widths and Stage 3 limits
+unchanged) measures this directly:
+
+| Stage 1 budget | Threads | Router wall (s) | Process (s) | Stage 3 (s) | nets to Stage 3 | GR WL (um) | HBT | Status |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 45 s (validated) | 1 | 203.38 | 221.02 | 140.93 | 2,993 | 4,239,315.9 | 17,709 | SUCCESS |
+| 25 s | 1 | 172.36 | 186.96 | 131.29 | 3,217 | 4,239,759.0 | 17,719 | SUCCESS |
+| 15 s | 1 | 161.17 | 175.57 | 131.17 | 3,321 | 4,239,095.4 | 17,681 | SUCCESS |
+| 10 s | 8 (batch 1) | 163.76 | 179.02 | 136.64 | 3,413 | 4,239,093.3 | 17,717 | SUCCESS |
+| 10 s | 1 (clean) | 167.64 | 183.72 | 139.33 | 3,453 | 4,239,108.0 | 17,717 | SUCCESS |
+
+Every run is SUCCESS with zero unrouted nets, zero wire/via overflow and
+zero HBT violations.  GR WL and HBT are flat within 0.01% / 0.2% over the
+whole sweep; the Stage 3 workload absorbs the nets the shorter budget leaves
+unrouted at no measurable quality cost.  The 25 s and 15 s rows were measured
+while two other bp runs were active; the two 10 s rows quantify that
+contention (175.6 s under load, 167.6 s clean), so the 25/15 s walls are
+conservative upper bounds.  The clean single-thread seed-10 run is **167.6 s
+router wall / 183.7 s process**, 17.6% below the validated 45 s run.
+
+Detailed validation status: the seed-10 guides from the 8-thread/batch-1 run
+have passed TritonRoute on both dies (DRC 0, geometry passed, joint
+connectivity passed): detailed WL 4,398,622 um, vias 1,873,669, HBT 17,717
+versus 4,399,754 / 1,872,735 / 17,709 for the validated 45 s candidate
+(-0.026% WL, +0.05% vias, +8 HBT).  The clean `--threads 1` run stops at a
+slightly different net inside the 10 s deadline (252-253 attempted nets
+versus 292 on the batch path, whose commits are outside the search timer),
+so its bottom guide differs by that one net; its detailed validation is in
+progress in `result-3/paper4detail/seedtune_bp_s10c` and is **UNVERIFIED**
+until that report lands.
+
+Deadline-dependent net inclusion also means the seed-limited guides are not
+bit-reproducible across runs: the published artifact must record the exact
+guide hashes (the detail provenance does).  Quality statistics are stable
+because the affected nets are cheap tail nets.
+
+The same 10 s cap was measured on the two other designs whose validated
+budgets exceed 10 s (jpegencode 30 s, ariane 22 s); the four smaller designs
+(aes 2 s, tinyRocket 3.5 s, ethmac 3 s, mor1kx 9 s) are already below the cap
+and keep their validated runs unchanged:
+
+| Benchmark | Validated budget | Router wall (s) | WL (um) | HBT | 10 s cap: wall (s) | WL (um) | HBT | Status |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| jpegencode | 30 s | 58.65 | 2,372,724.8 | 17,446 | 40.98 | 2,372,783.6 | 17,444 | SUCCESS, 0 unrouted |
+| ariane | 22 s | 68.75 | 2,912,603.4 | 15,842 | 58.46 | 2,912,632.8 | 15,842 | SUCCESS, 0 unrouted |
+
+A uniform `min(validated budget, 10 s)` rule therefore lowers the seven-case
+single-thread router-wall total from 377.1 s to about 313 s (-17%), with the
+GR WL and HBT unchanged to within 0.003% and 0.05% across the three designs.
+The jpegencode / ariane 10 s rows were measured with concurrent
+detailed-validation jobs active, so the walls are conservative upper bounds.  Detailed validation of
+these exact guides is in progress (`result-3/paper4detail/seedtune_*_s10`)
+and is **UNVERIFIED** until the reports land; the four unchanged cases reuse
+their validated reports from `result-3/paper4detail/singlefast_spare`.
+
 ## Remaining opportunities
 
 ### A. Throughput-matched budget rule
 
 The current fast table is per-design search limits.  Expressing the Stage 1
 budget as a work quota (nets attempted) instead of wall seconds would make the
-parallel and serial configurations directly comparable.  Until then, a
-parallel budget must be chosen per design to match the serial work volume.
+parallel and serial configurations directly comparable, and would remove the
+deadline-dependent net inclusion measured in the bp budget sweep above.  Until
+then, a parallel budget must be chosen per design to match the serial work
+volume.
 
 ### B. Quality-neutral scheduler cleanup
 
