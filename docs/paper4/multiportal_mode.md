@@ -79,9 +79,13 @@ giant nets live (bp -44.7%, ariane -23.7%); the small designs change by
 
 ## What did not work
 
-* **Joint DP over the chosen portals** (0.2 s/net): the DP cannot solve
-  500-900-pin nets inside the budget; it falls through to the pattern
-  construction, adding 68 s with no WL change (4,481,463 versus 4,481,459).
+* **Joint DP over the chosen portals**: before the FLUTE scaling the DP
+  never ran on the giant nets (projectTopology threw), so the earlier
+  0.2 s/net test added 68 s with no WL change.  With `jdag_flute_scale`
+  the DP does run and accepts 137/310 nets with WL 4,455,304 (+5.10%),
+  but 0.5 s/net consumes the 120 s pass budget, the remaining nets fall
+  back to the maze, and the total wall rises to 242 s - worse than the
+  167.6 s baseline.  Not viable.
 * **Site selection by total pin L1 distance** instead of nearest to the
   cell centroid: +0.12% WL and +6 s on bp.
 * **Per-net regression analysis**: the +242k um regression is spread over
