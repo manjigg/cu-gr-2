@@ -51,6 +51,20 @@ per 1% of HBT count.  The HBT weight is therefore useful as a bond-budget
 knob (fewer terminals at a measured, modest WL cost) but not as a WL
 optimization lever; the candidate weight 4.0 sits near the knee.
 
+### Detailed-level check
+
+The bond-budget variants are sent through the same TritonRoute flow to verify
+that the detailed wirelength follows the global-route trade-off:
+
+| Benchmark | HBT weight | HBT | HBT change | Detailed WL (um) | WL change | Detailed vias | Via change | DRC |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ethmac | 4 (candidate) | 3,824 | 0 | 393,201 | 0 | 210,286 | 0 | 0 |
+| ethmac | 8 | 3,744 | -2.09% | 393,459 | +0.066% | 209,643 | -0.31% | 0 |
+
+(ethmac w8: joint connectivity passed, geometry passed.  mor1kx w8/w16 runs
+are in progress; their detailed results will be appended when the reports
+land.)
+
 ## 3. Local HBT reassignment (direction 2 prototype)
 
 A config-gated post-pass (`jdag_hbt_local_*`, default off) runs after Stage 3
@@ -73,35 +87,42 @@ afterwards (BTAssign reports 2.8-3.1% there).
 ## 4. Net-order sensitivity (global-assignment headroom probe)
 
 The sequential greedy assignment depends on the net order.  The candidate
-manifests use `jdag_order=pin_hpwl` (except bp, `hpwl`).  Measured on two
-cases (same algorithm and budgets):
+manifests use `jdag_order=pin_hpwl` (except bp, `hpwl`).  Replaying every case
+with `hpwl` (same algorithm and budgets):
 
-| Benchmark | order | GR WL (um) | WL change | HBT | vias | status |
+| Benchmark | candidate order | candidate GR WL (um) | hpwl GR WL (um) | WL change | HBT change | status |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| ethmac | pin_hpwl (candidate) | 373,127.0 | 0 | 3,824 | 153,221 | SUCCESS |
-| ethmac | hpwl | 372,711.2 | -0.111% | 3,834 | 153,201 | SUCCESS |
-| ethmac | hard_first | 382,436.5 | +2.495% | 3,944 | 154,070 | SUCCESS |
-| mor1kx | pin_hpwl (candidate) | 1,269,260.3 | 0 | 4,707 | 351,931 | SUCCESS |
-| mor1kx | hpwl | 1,269,115.4 | -0.011% | 4,714 | 351,609 | SUCCESS |
-| mor1kx | hard_first | 1,269,176.3 | -0.007% | 4,735 | 355,197 | SUCCESS |
+| aes | pin_hpwl | 132,892.2 | 132,795.6 | -0.073% | +2 | SUCCESS |
+| tinyRocket | pin_hpwl | 306,139.7 | 305,634.5 | -0.165% | +3 | SUCCESS |
+| ethmac | pin_hpwl | 373,127.0 | 372,711.2 | -0.111% | +10 | SUCCESS |
+| mor1kx | pin_hpwl | 1,269,260.3 | 1,269,115.4 | -0.011% | +7 | SUCCESS |
+| jpegencode | pin_hpwl | 2,372,783.6 | 2,370,209.0 | -0.109% | +34 | SUCCESS |
+| ariane | pin_hpwl | 2,912,632.8 | 2,910,413.1 | -0.076% | -6 | SUCCESS |
+| bp | hpwl | 4,239,108.0 | 4,239,108.0 | 0 | 0 | SUCCESS |
+| **Total** | | **11,605,943.6** | **11,599,986.8** | **-0.051%** | **+50** | |
 
-The order effect is case dependent: ethmac is sensitive (2.5% between the
-extremes) while mor1kx is almost flat.  The default `hpwl` order is slightly
-better than the candidate's `pin_hpwl` on both measured cases.
+All runs are SUCCESS with zero unrouted nets and zero overflow.  `hpwl` is
+uniformly (weakly) better than the mixed candidate policy: -0.051% total GR
+WL for +0.08% HBT.
 
-Random-order replay (same algorithm and budgets, `jdag_order=random` with
-different seeds) bounds how much a global assignment could recover:
+Order extremes measured on two cases:
 
-| Benchmark | random seeds (WL change vs pin_hpwl) | HBT range |
-| --- | --- | ---: |
-| ethmac | +1.246%, +1.383%, +1.433%, +1.303%, +1.302%, +1.352% | 3,894-3,910 |
-| mor1kx | -0.015%, +0.004%, -0.028% | 4,714-4,736 |
+| Benchmark | order | WL change | note |
+| --- | --- | ---: | --- |
+| ethmac | hpwl | -0.111% | best tested |
+| ethmac | pin_hpwl | 0 | candidate |
+| ethmac | random (6 seeds) | +1.25% to +1.43% | worse |
+| ethmac | hard_first | +2.495% | worst |
+| mor1kx | hpwl | -0.011% | best tested |
+| mor1kx | pin_hpwl | 0 | candidate |
+| mor1kx | random (3 seeds) | -0.028% to +0.004% | flat |
+| mor1kx | hard_first | -0.007% | flat |
 
-Random orders are clearly worse than the two heuristics on ethmac and
-indistinguishable on mor1kx.  Together with the local-reassignment result,
-the measured headroom for an explicit global HBT assignment is small: the
-best simple order found (hpwl) is 0.111% below the candidate on ethmac and
-0.011% on mor1kx, and no free-site local move improved the ethmac solution.
+Together with the local-reassignment result, the measured headroom for an
+explicit global HBT assignment is small: the best simple order (hpwl)
+recovers 0.051% of the total GR WL, and no free-site local move improved the
+ethmac solution.  A matching-based assignment would have to beat the best
+heuristic, so its expected gain is of the same 0.05-0.1% order.
 
 ## 5. Literature context
 
@@ -129,8 +150,10 @@ best simple order found (hpwl) is 0.111% below the candidate on ethmac and
 
 * HBT usage statistics and the count/WL Pareto: complete (sections 1-2).
 * Local reassignment: complete and negative for this flow (section 3).
-* Global-assignment headroom: complete (section 4); the measured upper bound
-  is about 0.1% WL on the order-sensitive case.
+* Global-assignment headroom: complete (section 4); a uniform `hpwl` order
+  recovers 0.051% of the total GR WL, which bounds the matching headroom.
+* Detailed-level Pareto: ethmac w8 PASSED (DCR 0, +0.066% WL for -2.09%
+  HBT); mor1kx w8/w16 and bp w8 are in progress.
 * GPU maze: hardware available (4x A800 80GB, CUDA 11.5); not started.  The
   maze is an irregular A*/priority-queue search with per-expansion resource
   and HBT checks, so a useful GPU port needs a batched/multi-query design
