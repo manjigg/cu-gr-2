@@ -1411,12 +1411,12 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             "jdag_multiportal_net_seconds", Json(5.0)).get<double>()));
         const auto view = graph->readView(net);
         const auto& terminals = graph->terminals(net);
-        struct Center { XY xy; int die; };
+        struct Center { XY xy; int die; int pin; };
         std::vector<Center> centers;
         centers.reserve(terminals.size());
-        for (const auto& terminal : terminals) {
-            const XY xy = graph->center(terminal.front());
-            centers.push_back({xy, terminal.front().dieIdx});
+        for (int i = 0; i < int(terminals.size()); ++i) {
+            const XY xy = graph->center(terminals[i].front());
+            centers.push_back({xy, terminals[i].front().dieIdx, i});
         }
         XY low = centers.front().xy, high = centers.front().xy;
         for (const auto& c : centers) for (int axis : {0, 1}) {
@@ -1489,9 +1489,21 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 (cluster.mixed ? mixedCells : singleCells).push_back(cluster);
             }
         }
-        // Portals are only useful where both dies' pins meet: a one-die cell
-        // forces the other die's tree to reach across the bond for nothing.
-        std::vector<Cluster>& clusters = mixedCells.empty() ? singleCells : mixedCells;
+        // With the both-die full-tree construction a one-die cell forces the
+        // other die's tree to reach across the bond for nothing.  The backbone
+        // construction does not have that problem: each cell's pins connect
+        // locally and the portal joins the backbone, so all cells are useful.
+        std::vector<Cluster> allClustersStorage;
+        std::vector<Cluster>* clusterList = nullptr;
+        if (cfg.value("jdag_multiportal_all_cells", false)) {
+            allClustersStorage = mixedCells;
+            allClustersStorage.insert(allClustersStorage.end(),
+                                      singleCells.begin(), singleCells.end());
+            clusterList = &allClustersStorage;
+        } else {
+            clusterList = mixedCells.empty() ? &singleCells : &mixedCells;
+        }
+        std::vector<Cluster>& clusters = *clusterList;
         if (clusters.empty()) {
             state[net].reason = "MULTIPORTAL_NO_CLUSTERS";
             return false;
@@ -1499,6 +1511,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         std::stable_sort(clusters.begin(), clusters.end(),
             [](const Cluster& a, const Cluster& b) { return a.pins > b.pins; });
         std::vector<const Site*> chosen;
+        std::vector<std::vector<int>> chosenPins;
         std::set<int> used;
         for (const auto& cluster : clusters) {
             if (int(chosen.size()) >= k || limit.expired()) break;
@@ -1517,7 +1530,13 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 }
                 if (!farEnough) continue;
                 if (!graph->available(net, {site->transitions.front()}, &view)) continue;
+                std::vector<int> cellPins;
+                for (const auto& c : centers)
+                    if (c.xy[0] >= cluster.low[0] && c.xy[0] <= cluster.high[0] &&
+                        c.xy[1] >= cluster.low[1] && c.xy[1] <= cluster.high[1])
+                        cellPins.push_back(c.pin);
                 chosen.push_back(site);
+                chosenPins.push_back(std::move(cellPins));
                 used.insert(site->id);
                 break;
             }
@@ -1553,6 +1572,104 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                     state[net].reason = std::string("MULTIPORTAL_DP_COMMIT: ") + error.what();
                 }
             }
+        }
+        // Correct two-layer structure: each portal serves the pins of its own
+        // mixed cell on both dies, the portals are linked by one backbone tree
+        // on die 0, and every portal is used as a real crossing.  The earlier
+        // "one tree per die over all portals" collapsed to 1-4 crossings
+        // because the MST dropped the redundant HBT edges.
+        if (cfg.value("jdag_multiportal_backbone", false)) {
+            Edges bedges;
+            GRPoint broot(0, 0, 0, 0);
+            bool bhaveRoot = false, bok = true;
+            auto buildDie = [&](int die, const std::vector<std::vector<GRPoint>>& access) -> bool {
+                GRNet local(net, globalNet.localNet[die] >= 0 ?
+                    graph->model.dies[die]->design->getAllNets().at(globalNet.localNet[die]).getName() :
+                    globalNetName(net), access, nullptr);
+                try {
+                    PatternRoute pattern(local, graph->model.dies[die]->grid, graph->parameters());
+                    pattern.constructSteinerTree();
+                    pattern.constructRoutingDAG();
+                    pattern.run();
+                    const auto tree = local.getRoutingTree();
+                    if (!tree) return false;
+                    if (!bhaveRoot) {
+                        broot = GRPoint(die, tree->layerIdx, tree->x, tree->y);
+                        bhaveRoot = true;
+                    }
+                    std::function<void(std::shared_ptr<GRTreeNode>)> collect =
+                        [&](std::shared_ptr<GRTreeNode> node) {
+                            for (const auto& child : node->children) {
+                                if (node->layerIdx == child->layerIdx) {
+                                    const int axis = int(graph->model.dies[die]->grid.getLayerDirection(node->layerIdx));
+                                    int l = std::min((*node)[axis], (*child)[axis]);
+                                    int h = std::max((*node)[axis], (*child)[axis]);
+                                    int r = (*node)[1 - axis];
+                                    for (int c = l; c < h; ++c) {
+                                        GRPoint a(die, node->layerIdx, axis == 0 ? c : r, axis == 0 ? r : c);
+                                        GRPoint b(die, node->layerIdx, axis == 0 ? c + 1 : r, axis == 0 ? r : c + 1);
+                                        bedges.insert(Edge(a, b, GREdgeType::WIRE));
+                                    }
+                                } else {
+                                    int l = std::min(node->layerIdx, child->layerIdx);
+                                    int h = std::max(node->layerIdx, child->layerIdx);
+                                    for (int layer = l; layer < h; ++layer) {
+                                        GRPoint a(die, layer, node->x, node->y);
+                                        GRPoint b(die, layer + 1, node->x, node->y);
+                                        bedges.insert(Edge(a, b, GREdgeType::VIA));
+                                    }
+                                }
+                                collect(child);
+                            }
+                        };
+                    collect(tree);
+                    return true;
+                } catch (const std::exception&) {
+                    return false;
+                }
+            };
+            for (size_t ci = 0; ci < chosen.size() && bok; ++ci) {
+                for (int die = 0; die < 2 && bok; ++die) {
+                    std::vector<std::vector<GRPoint>> access;
+                    for (int pin : chosenPins[ci])
+                        if (pin >= 0 && pin < int(terminals.size()) &&
+                            terminals[pin].front().dieIdx == die)
+                            access.push_back(terminals[pin]);
+                    const Edge& hbt = chosen[ci]->transitions.front();
+                    const GRPoint landing = die == 0 ? hbt.a : hbt.b;
+                    access.push_back({landing});
+                    if (access.size() > 1) {
+                        if (!buildDie(die, access)) bok = false;
+                    } else if (!bhaveRoot) {
+                        broot = landing;
+                        bhaveRoot = true;
+                    }
+                }
+            }
+            std::vector<std::vector<GRPoint>> backbone;
+            if (bok) for (const Site* site : chosen)
+                backbone.push_back({site->transitions.front().a});
+            if (bok && backbone.size() > 1) bok = buildDie(0, backbone);
+            if (bok && bhaveRoot) {
+                for (const Site* site : chosen) bedges.insert(site->transitions.front());
+                Route route{broot, bedges};
+                if (normalizeRoute(*graph, net, route)) {
+                    try {
+                        graph->validate(net, route, &view);
+                        PreparedRoute prepared = graph->prepareRoute(net, route);
+                        graph->commitPrepared(net, prepared);
+                        state[net].route = std::move(route);
+                        state[net].prepared = prepared;
+                        state[net].method = "multiportal_backbone";
+                        state[net].reason.clear();
+                        state[net].proxy = jdag::infinity;
+                        return true;
+                    } catch (const std::exception& error) {
+                        state[net].reason = std::string("MULTIPORTAL_BACKBONE_COMMIT: ") + error.what();
+                    }
+                }
+            }
+            // Fall through to the pattern construction on failure.
         }
         Edges edges;
         bool ok = true;
