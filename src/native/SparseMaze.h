@@ -9,6 +9,10 @@ struct MazeEffort {
     std::map<Resource,unsigned> blocked;
     void observe(const std::vector<Resource>& resources);
 };
+// Temporary, low-overhead section accounting for the maze inner loop.  Only
+// the calling thread's counters are reported; single-thread runs see all of
+// it.  No routing decision depends on these values.
+Json mazeSectionProfile();
 class SparseMaze {
 public:
     SparseMaze(const RoutingGraph& graph,int netId,const Deadline& deadline,const ResourceReadView* snapshot=nullptr,MazeEffort* counters=nullptr):

@@ -631,7 +631,10 @@ bool RoutingGraph::extendPath(int net,const Edges& path,Edges& tree,Demand& dema
     checkView(net,view);
     Measured measured(Timing::Available);
     Edges added;
-    std::set_difference(path.begin(),path.end(),tree.begin(),tree.end(),std::inserter(added,added.end()));
+    // The path is tiny and the tree can hold hundreds of thousands of edges.
+    // set_difference walks both ranges, so this was O(tree) per accepted pin;
+    // membership tests keep the same (sorted) added set in O(path log tree).
+    for(const auto& edge:path) if(!tree.count(edge)) added.insert(edge);
     auto nextHbt=hbt;
     if(!collectHbtSites(net,added,nextHbt) || !availableSites(nextHbt,releasedSites(view),view)) return false;
     const auto increase=computeDemand(added);

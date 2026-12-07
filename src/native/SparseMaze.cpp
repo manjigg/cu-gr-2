@@ -15,6 +15,14 @@ void MazeEffort::observe(const std::vector<Resource>& resources) {
     }
 }
 namespace {
+struct MazeSections {
+    double select=0,setup=0,seed=0,search=0,validate=0;
+    uint64_t passes=0,seeds=0;
+};
+thread_local MazeSections mazeSections;
+double elapsed(std::chrono::steady_clock::time_point a,std::chrono::steady_clock::time_point b) {
+    return std::chrono::duration<double>(b-a).count();
+}
 class MazeWorkspace {
     struct Label {
         uint64_t generation=0;
@@ -122,6 +130,28 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     const Resource denseLimit = graph.model.config.value(
         "jdag_maze_dense_nodes", Json(400000)).get<uint64_t>();
     const bool denseWorkspace = cached && graph.nodeCount() <= denseLimit;
+    // Lazy seeding: deliver tree sources only as close to the target as the
+    // A* priority frontier currently requires.  Unseeded tree points have
+    // L1 distance > seededRadius, hence f > radius*distancePrice; seeding is
+    // extended exactly when the heap minimum exceeds that bound, so the pop
+    // order (and therefore the route) is identical to seeding the tree at
+    // once, including tie-breaking.
+    const bool lazySeed = graph.model.config.value("jdag_maze_lazy_seed", false);
+    // Pin-batch selection: one nearest-pin scan serves K connections instead
+    // of one.  Per-pin search, lazy seeding and validation are unchanged;
+    // only the growth order is frozen for the batch.  K=1 is the historical
+    // greedy scan.
+    const int pinBatch=std::max<int>(1,graph.model.config.value("jdag_maze_pin_batch",Json(1)).get<int>());
+    // Only high-fanout nets amortise the scan; small nets keep the exact
+    // per-pin greedy order (batching them cost up to 1.9% WL on aes).
+    const int pinBatchMinPins=std::max<int>(3,graph.model.config.value("jdag_maze_pin_batch_min_pins",Json(128)).get<int>());
+    // A queued pin keeps an exact score against the tree: the scan covers
+    // the tree at scan time and every later connection only adds its path,
+    // so comparing the new path vertices is sufficient.  Pins outside the
+    // queue that become nearer mid-batch are picked up by the next scan;
+    // this approximation is why the batch is off by default.
+    struct PendingPin {int pin; double score; int64_t l1;};
+    std::vector<PendingPin> pendingPins;
     thread_local MazeWorkspace workspace;
     thread_local std::vector<Edge> neighborBuffer;
     Demand treeDemand;
@@ -129,27 +159,73 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     XY treeLow=graph.center(tree.root),treeHigh=treeLow;
     while(true) {
         time.check();
+        const auto sectionStart=std::chrono::steady_clock::now();
         std::vector<GRPoint> targets;
         auto isTarget=[&](GRPoint p) {
             return std::find(targets.begin(),targets.end(),p)!=targets.end();
         };
         const std::vector<GRPoint>* nextPin=nullptr;
         double nearest=std::numeric_limits<double>::infinity();
-        for(const auto& pin:pins) {
-            if(std::any_of(pin.begin(),pin.end(),isConnected)) continue;
-            if(pins.size()<=2) {targets.insert(targets.end(),pin.begin(),pin.end());continue;}
-            // 按到现有树的距离挑选下一个真实终端，再从树的所有节点共同出发。
-            // 避免高扇出网的巨大目标包围盒将 A* 退化为全芯片洪泛。
-            for(auto p:pin) {
-                auto xy=graph.center(p);
-                auto it=vertexIndex.qbegin(bgi::nearest(boostPoint(xy[0],xy[1]),1));
-                auto q=indexPoints[it->second];auto loc=graph.center(q);
-                double score=(std::abs(loc[0]-xy[0])+std::abs(loc[1]-xy[1]))*graph.minimumCostPerBondDbu()+
-                    graph.layerDistance(graph.stateIndex(q),graph.stateIndex(p));
-                if(!nextPin||score<nearest) {nearest=score;nextPin=&pin;}
+        // L1 part of the winning score; the lazy-seed shell starts from the
+        // nearest tree vertex of the chosen pin.
+        int64_t nearestL1=0;
+        const bool queued=pinBatch>1 && int(pins.size())>=pinBatchMinPins;
+        if(queued) {
+            while(!pendingPins.empty() &&
+                  std::any_of(pins[pendingPins.front().pin].begin(),
+                              pins[pendingPins.front().pin].end(),isConnected))
+                pendingPins.erase(pendingPins.begin());
+            if(pendingPins.empty()) {
+                // One scan ranks every unconnected pin; the K nearest are
+                // consumed in that order before the tree is re-ranked.
+                std::vector<std::tuple<double,int,int64_t>> order;
+                for(int pi=0;pi<int(pins.size());++pi) {
+                    const auto& pin=pins[pi];
+                    if(std::any_of(pin.begin(),pin.end(),isConnected)) continue;
+                    double score=std::numeric_limits<double>::infinity();
+                    int64_t l1=0;
+                    for(auto p:pin) {
+                        auto xy=graph.center(p);
+                        auto it=vertexIndex.qbegin(bgi::nearest(boostPoint(xy[0],xy[1]),1));
+                        auto q=indexPoints[it->second];auto loc=graph.center(q);
+                        const int64_t d=std::abs(loc[0]-xy[0])+std::abs(loc[1]-xy[1]);
+                        const double s=d*graph.minimumCostPerBondDbu()+
+                            graph.layerDistance(graph.stateIndex(q),graph.stateIndex(p));
+                        if(s<score) {score=s;l1=d;}
+                    }
+                    order.emplace_back(score,pi,l1);
+                }
+                const int take=std::min<int>(pinBatch,int(order.size()));
+                std::partial_sort(order.begin(),order.begin()+take,order.end());
+                for(int i=0;i<take;++i)
+                    pendingPins.push_back({std::get<1>(order[i]),std::get<0>(order[i]),std::get<2>(order[i])});
             }
+            if(!pendingPins.empty()) {
+                const auto chosen=pendingPins.front();
+                pendingPins.erase(pendingPins.begin());
+                targets.insert(targets.end(),pins[chosen.pin].begin(),pins[chosen.pin].end());
+                nearestL1=chosen.l1;
+            }
+        } else {
+            for(const auto& pin:pins) {
+                if(std::any_of(pin.begin(),pin.end(),isConnected)) continue;
+                if(pins.size()<=2) {targets.insert(targets.end(),pin.begin(),pin.end());continue;}
+                // 按到现有树的距离挑选下一个真实终端，再从树的所有节点共同出发。
+                // 避免高扇出网的巨大目标包围盒将 A* 退化为全芯片洪泛。
+                for(auto p:pin) {
+                    auto xy=graph.center(p);
+                    auto it=vertexIndex.qbegin(bgi::nearest(boostPoint(xy[0],xy[1]),1));
+                    auto q=indexPoints[it->second];auto loc=graph.center(q);
+                    const int64_t l1=std::abs(loc[0]-xy[0])+std::abs(loc[1]-xy[1]);
+                    double score=l1*graph.minimumCostPerBondDbu()+
+                        graph.layerDistance(graph.stateIndex(q),graph.stateIndex(p));
+                    if(!nextPin||score<nearest) {nearest=score;nextPin=&pin;nearestL1=l1;}
+                }
+            }
+            if(nextPin) targets.insert(targets.end(),nextPin->begin(),nextPin->end());
         }
-        if(nextPin) targets.insert(targets.end(),nextPin->begin(),nextPin->end());
+        const auto selectEnd=std::chrono::steady_clock::now();
+        mazeSections.select+=elapsed(sectionStart,selectEnd);
         if(targets.empty()) break;
         bool accessible=false;
         for(const auto& p:targets) {
@@ -189,13 +265,72 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 if(xy[a]<std::min(lo[a],treeLow[a])-margin || xy[a]>std::max(hi[a],treeHigh[a])+margin) return false;
             return true;
         };
+        const auto setupEnd=std::chrono::steady_clock::now();
+        mazeSections.setup+=elapsed(selectEnd,setupEnd);
         using Item=std::tuple<double,double,GRPoint>;
         std::priority_queue<Item,std::vector<Item>,std::greater<Item>> queue;
+        const auto seedStart=std::chrono::steady_clock::now();
         workspace.next(graph.nodeCount(),denseWorkspace);
-        for(auto p:connected) {workspace.write(graph.nodeId(p),0,p);queue.emplace(remaining(p),0,p);}
+        bool lazyPending=lazySeed;
+        int64_t seededRadius=lazySeed?nearestL1:0;
+        int64_t farRadius=0;
+        if(lazyPending) for(int a:{0,1})
+            farRadius+=std::max<int64_t>(treeHigh[a],hi[a])-std::min<int64_t>(treeLow[a],lo[a]);
+        auto boxDistance=[&](GRPoint p) {
+            auto xy=graph.center(p);int64_t distance=0;
+            for(int a:{0,1}) distance+=std::max<int64_t>({0,lo[a]-xy[a],xy[a]-hi[a]});
+            return distance;
+        };
+        auto seedAll=[&]() {
+            for(auto p:connected) {
+                const auto id=graph.nodeId(p);
+                if(workspace.distance(id)==0) continue;
+                workspace.write(id,0,p);
+                queue.emplace(remaining(p),0,p);
+            }
+            lazyPending=false;
+        };
+        if(!lazyPending) seedAll();
+        const auto seedEnd=std::chrono::steady_clock::now();
+        mazeSections.seed+=elapsed(seedStart,seedEnd);
+        mazeSections.seeds+=lazyPending?0:connected.size();
+        ++mazeSections.passes;
+        // Extend the seeded shell up to `radius` around the target box.  Only
+        // not-yet-seeded tree vertices are inserted, so every source appears
+        // at most once.
+        auto seedShell=[&](int64_t radius) {
+            const auto shellStart=std::chrono::steady_clock::now();
+            const double x0=double(lo[0])-double(radius),x1=double(hi[0])+double(radius);
+            const double y0=double(lo[1])-double(radius),y1=double(hi[1])+double(radius);
+            const boostBox area(boostPoint(x0,y0),boostPoint(x1,y1));
+            uint64_t added=0;
+            for(auto it=vertexIndex.qbegin(bgi::intersects(area));it!=vertexIndex.qend();++it) {
+                const auto p=indexPoints[it->second];
+                const auto id=graph.nodeId(p);
+                if(workspace.distance(id)==0 || boxDistance(p)>radius) continue;
+                workspace.write(id,0,p);
+                queue.emplace(remaining(p),0,p);
+                ++added;
+            }
+            mazeSections.seed+=elapsed(shellStart,std::chrono::steady_clock::now());
+            mazeSections.seeds+=added;
+        };
         bool reached=false,restart=false;
-        while(!queue.empty()) {
+        while(true) {
             time.check();
+            if(lazyPending) {
+                // Unseeded tree vertices lie at L1 > seededRadius, so their
+                // f exceeds radius*distancePrice.  While the heap minimum is
+                // below that bound the pop order is the fully-seeded one.
+                if(queue.empty() || std::get<0>(queue.top())>double(seededRadius)*graph.minimumCostPerBondDbu()) {
+                    if(seededRadius>=farRadius) seedAll();
+                    else {
+                        seededRadius=seededRadius==0?1:std::min<int64_t>(farRadius,seededRadius*2);
+                        seedShell(seededRadius);
+                    }
+                    continue;
+                }
+            } else if(queue.empty()) break;
             Item current=queue.top();
             queue.pop();
             const auto u=std::get<2>(current);
@@ -215,8 +350,10 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                     combined.insert(path.begin(),path.end());
                 }
                 // 单条边合法不保证整段路径的 Via 金属需求可容纳。
+                const auto validStart=std::chrono::steady_clock::now();
                 const bool valid=cached?graph.extendPath(net,path,tree.edges,treeDemand,chosenSites,view):
                                         graph.available(net,combined,view);
+                mazeSections.validate+=elapsed(validStart,std::chrono::steady_clock::now());
                 if(!valid) {
                     Profile::count(Event::MazeRetries);
                     Profile::retry();
@@ -242,6 +379,24 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                     }
                 excluded.clear();
                 if(!cached) tree.edges.swap(combined);
+                if(queued) {
+                    // Exact refresh of the queued scores against the newly
+                    // added path (the rest of the tree is already accounted
+                    // for), then re-rank the batch.
+                    for(auto& c:pendingPins) for(const auto& e:path) for(auto q:{e.a,e.b}) {
+                        const auto loc=graph.center(q);
+                        const int stateQ=graph.stateIndex(q);
+                        for(auto p:pins[c.pin]) {
+                            const auto xy=graph.center(p);
+                            const int64_t l1=std::abs(loc[0]-xy[0])+std::abs(loc[1]-xy[1]);
+                            const double s=l1*graph.minimumCostPerBondDbu()+
+                                graph.layerDistance(stateQ,graph.stateIndex(p));
+                            if(s<c.score) {c.score=s;c.l1=l1;}
+                        }
+                    }
+                    std::sort(pendingPins.begin(),pendingPins.end(),
+                              [](const PendingPin& a,const PendingPin& b){return a.score<b.score;});
+                }
                 reached=true;break;
             }
             if(effort) ++effort->expanded;
@@ -268,11 +423,23 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 queue.emplace(next+remaining(v),-next,v);
             }
         }
+        mazeSections.search+=elapsed(seedEnd,std::chrono::steady_clock::now());
         if(restart) continue;
         if(!reached) return false;
     }
     try {graph.validate(net,tree,view);} catch(const std::invalid_argument&) {return false;}
     return true;
+}
+Json mazeSectionProfile() {
+    Json j;
+    j["select_seconds"]=mazeSections.select;
+    j["setup_seconds"]=mazeSections.setup;
+    j["seed_seconds"]=mazeSections.seed;
+    j["search_seconds"]=mazeSections.search;
+    j["validate_seconds"]=mazeSections.validate;
+    j["passes"]=mazeSections.passes;
+    j["seeds"]=mazeSections.seeds;
+    return j;
 }
 Routes SparseMaze::seed(int stride,bool allowDieDetour) const {
     Measured measured(Timing::Maze);

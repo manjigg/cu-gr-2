@@ -2283,6 +2283,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     report["commit_seconds"] = commitSeconds;
     report["maze_seconds"] = mazeSeconds;
     report["maze_expansions"] = mazeExpansions;
+    report["maze_sections"] = mazeSectionProfile();
     report["used_mirror_mismatches"] = graph->usedMirrorMismatches();
     report["dp_attach_seconds"] = counters.attachSeconds;
     report["dp_core_seconds"] = counters.dpCoreSeconds;
