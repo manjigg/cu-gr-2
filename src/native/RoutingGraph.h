@@ -119,6 +119,9 @@ public:
     const Occupancy& demand() const {return used;}
     size_t usedMirrorMismatches() const;
     ResourceReadView readView(int net) const {return ResourceReadView(this,net,ledgerVersion,owned.at(net));}
+    // Optional per-net whitelist of HBT sites for die-local maze experiments.
+    void restrictHbt(int net, std::set<int> sites) { hbtAllow[net] = std::move(sites); }
+    void clearHbtRestriction(int net) { hbtAllow.erase(net); }
     Resource hbtResource(int site) const {return siteId(site);}
     std::vector<int> spacingNeighbors(int site) const;
     void searchPrices(Occupancy prices) {dynamicPrice=std::move(prices);}
@@ -157,6 +160,7 @@ private:
     // Dense membership of siteLines for the maze's per-expansion onLine test.
     std::array<std::array<std::vector<char>,2>,2> siteLineFlags;
     std::map<int,std::vector<int>> fixedByNet;
+    std::map<int,std::set<int>> hbtAllow;
     std::array<unsigned,2> l1Weights{{1,1}};
     double distancePrice;
     std::vector<std::vector<double>> layerLower;

@@ -398,7 +398,14 @@ void RoutingGraph::neighbors(GRPoint p,int net,std::vector<Edge>& out) const {
         q=p; q.layerIdx+=k; insert(Edge(p,q,GREdgeType::VIA));
     }
     auto it=landings.find(p);
-    if(it!=landings.end()) for(const auto& e:it->second) insert(e);
+    if(it!=landings.end()) {
+        const auto allow=hbtAllow.find(net);
+        for(const auto& e:it->second) {
+            if(e.type==GREdgeType::HBT && allow!=hbtAllow.end() &&
+               !allow->second.count(e.site)) continue;
+            insert(e);
+        }
+    }
 }
 double RoutingGraph::wireUm(const Edge& e) const {
     const auto& g=model.dies[e.a.dieIdx]->grid;

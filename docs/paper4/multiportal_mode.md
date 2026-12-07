@@ -97,6 +97,13 @@ giant nets live (bp -44.7%, ariane -23.7%); the small designs change by
   (+5.69%) and 7,149 HBT but 138.6 s - the same wirelength as the mixed
   cells at a much higher cost.  The decomposition's ~+5.7% floor on bp is
   not a portal-placement artifact.
+* **Restricted die-local maze** (`jdag_multiportal_localmaze`): keep the
+  maze's die-side routing but allow HBT transitions only at the chosen
+  portals.  bp: 213.3 s, WL 4,454,056 (+5.07%), HBT 9,739.  The pass spends
+  the full 120 s on 148 nets (0.81 s/net), then Stage 3 handles the rest;
+  the HBT restriction does not speed the die-side search and the forced
+  crossings do not recover the wirelength.  Worse than both the baseline
+  (167.6 s, 0%) and the fast mode (88-93 s, +5.72%).
 * **FLUTE bound**: the 500-900-pin nets hit
   `(x-range + y-range) * pins > INT_MAX` in projectTopology and were
   rejected before the DP ever saw them.  `jdag_flute_scale` now quantizes

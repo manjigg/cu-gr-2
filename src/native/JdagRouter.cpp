@@ -1545,6 +1545,17 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             state[net].reason = "MULTIPORTAL_NO_SITES";
             return false;
         }
+        // Die-local maze: keep the maze's die-side routing quality but only
+        // allow HBT transitions at the chosen portals.  This prunes the HBT
+        // branching of the search without approximating the die-side tree.
+        if (cfg.value("jdag_multiportal_localmaze", false)) {
+            std::set<int> sites;
+            for (const Site* site : chosen) sites.insert(site->id);
+            graph->restrictHbt(net, std::move(sites));
+            const bool okMaze = mazeAttempt(net, limit);
+            graph->clearHbtRestriction(net);
+            if (okMaze) return true;
+        }
         // Optional: let the joint Die-Layer-HBT DP choose the die-side
         // routing over exactly these portals.  The DP is the strongest 3D
         // optimizer in this router but needs a small portal set on giant
