@@ -15,6 +15,8 @@
 | `paperV4Teatry` | 29b6b9a | HBT 研究、GPU、multiportal | 快速 multiportal **221.2 s**、Q **0.8479**、RT 2.147 | 7/7 |
 | `v4try` | 81e8534 + 工作区 | Stage-3 运行时精确优化 | 新质量模式 **262.6 s**（−16.2%），Q 0.8807、RT 2.365；detailed WL +0.0018% | 7/7 |
 | `v4trysoon` | 95ff5bd + 工作区 | GPU 选点、guide 输出并行、Stage 1 减半 | **加速质量模式 206.3 s**，detailed WL 12,170,653、vias 5,647,160、HBT 61,834、RT 1.918、Q 0.8806 | 7/7 |
+| `v4trynext` | 5aa4b0b + 未提交实验 | 逐项尝试 + bp 逐案例配置审计 + q 质量候选 | q 的 GR WL −0.508%/vias −1.83%，但 detailed **+0.076% WL / +0.251% vias**（bp +0.216%/+0.746%）→ **否决**；206.3 s 基线不变 | q 7/7 PASSED（但 WL/vias 变差） |
+| `v4meeting` | fa49fc1 | 资源模型核查、HBT 研究、H7 detailed-aware、landing patch | 资源模型审计 16+20 测试通过；H2 0/1093、H5 上界≈0、T1/T2 无收益；**landing patch** ethmac 同路线 detailed WL −0.066%、vias −0.097%、DRC 0 | ethmac 干净 dual A/B；mor 指示性 |
 
 分支关系：
 
@@ -24,7 +26,9 @@ paperV4 (6353f7d  发布 final + v2 单线程)
        ├─ paperV4tryTwo (14399d4  MST 拓扑探针，负结果)
        └─ paperV4Teatry (29b6b9a  multiportal 快速模式)
              └─ v4try (81e8534 + 95ff5bd  运行时精确优化)
-                  └─ v4trysoon (当前  GPU 选点 + guide 并行 + 加速质量模式)
+                  └─ v4trysoon (95ff5bd  GPU 选点 + guide 并行 + 加速质量模式)
+                       ├─ v4trynext (5aa4b0b + 未提交实验  q 质量候选，detailed 否决)
+                       └─ v4meeting (fa49fc1  资源模型/HBT 研究/H7/landing patch)
 ```
 
 ---
@@ -457,7 +461,120 @@ errors。Q_norm **0.8806**；RT 比值首次低于 2。detailed WL 比 CPU 质�
   −1.89% / HBT −11.15%；w2.0 WL +1.238% / GR vias −2.79% / HBT −20.76%。
   GR 孔数降幅 ~2% 饱和，HBT 降幅大；detailed 孔数未验证，未引入候选。
 
-## 7. 现在应该用哪个结果（总的选型）
+## 7. `v4trynext`：逐项尝试、配置审计与 q 质量候选（2026-12-08）
+
+详细记录：`docs/paper4/v4trynext.md`（未跟踪，位于工作区）。该分支由
+`v4trysoon` 分出，没有独立提交（分支指针 5aa4b0b），实验产物在
+`result-3/paper4next/`；资源审计/空间并行等 WIP 在 `stash@{0}`。
+
+### 7.1 搜索/配置尝试（全部负或零收益）
+
+| 尝试 | 结果 |
+| --- | --- |
+| 弯折代价 bend 0.2 / 0.5 | 与基线树逐位相同（0.2 与 0.5 也相同），仅时间开销；已回退 |
+| Stage-3 rounds 8 | 与 4 轮相同（不动点） |
+| Stage-1 seed 10 s / 2.5 s | 质量饱和（±4 µm、±21 vias） |
+| guide 输出 8→16 线程 + 关审计日志 | 七案例 guide 阶段 20.23→11.56 s；total 206.33→201.54 s（一次运行）；输出与已验证运行不保证逐字节相同（wall-clock 等长路径），**要发布需以其自身 guide 重做 detailed** |
+| 统一权重 wire 2.0 | 七案例 WL **+0.035%**（bp 反噬 +0.489%）、HBT +9.74% |
+| 统一权重 hbt 2.0 | WL −0.049%，HBT +3.30%（Q 变差） |
+
+### 7.2 q 质量候选（详细验证：否决）
+
+配置：published uniform 算法键 + lazy/GPU/guide 并行/expand 1 + **去掉
+bp 的单 Die 本地 PatternRoute 预路由**（其余六案例本来没有）+ 顺序
+pin_hpwl + 统一 guide 16 线程/关日志。GR 七案例：
+
+| 七案例 GR | B0（206.3s 候选） | q | 变化 |
+| --- | ---: | ---: | ---: |
+| GR WL (µm) | 11,607,540 | 11,548,569 | **−0.508%** |
+| GR vias | 3,835,740 | 3,765,620 | **−1.83%** |
+| GR HBT | 61,834 | 61,795 | −39 |
+| total (s) | 206.33 | 227.7（一次运行） | +10.4% |
+
+Detailed（`result-3/paper4next/detail_q`，7/7 PASSED、DRC 0、joint
+passed）却变差：
+
+| 七案例 detailed | B0 | q | 变化 |
+| --- | ---: | ---: | ---: |
+| detailed WL (µm) | 12,170,653 | 12,179,906 | **+0.076%** |
+| detailed vias | 5,647,160 | 5,661,343 | **+0.251%** |
+
+bp 单案例：detailed WL +9,519（+0.216%）、vias +13,980（+0.746%），主导
+了负结果；其余案例在噪声内（ariane −155、ethmac −126、mor −32、
+tiny +41、jpeg +6、aes 0）。**结论：q 被否决**；GR WL 不能作为 guide/
+路由形态类改动的 detailed 代理。
+
+### 7.3 数据路径
+
+| 内容 | 路径 |
+| --- | --- |
+| q GR 运行 | `result-3/paper4next/q/<case>` |
+| q manifests | `result-3/paper4next/manifests_q/<case>.json` |
+| q detailed | `result-3/paper4next/detail_q/<case>` |
+| 对比基线 detailed | `result-3/paper4detail/gpu_final_half` |
+| guide 线程/预算扫描 | `result-3/paper4next/sweep/`（t16nolog、u25、wire2、hbt2） |
+| bend/rounds/seed 探针 | `result-3/paper4next/out_bp_*` |
+
+## 8. `v4meeting`：资源模型、HBT 研究与 detailed-aware（2026-12-08）
+
+当前分支（`fa49fc1` 及之前共 8 个本地提交，未推送）。详细记录：
+`docs/v4meeting/`。
+
+### 8.1 阶段 0/1：基线冻结与资源模型（70b76f3）
+
+- B0 = v4trysoon 加速质量模式：206.33 s、detailed 12,170,653 /
+  5,647,160 / 61,834，7/7；计时口径核实（routing_total 不含 guide 输出；
+  路由单线程 + guide 8 线程 + GPU 选点）。
+- 资源模型：Wire 验证正确；**Via 平面 footprint 公式正确但当前 LEF
+  无 AREA/MINLENGTH → minLength=0 → footprint 恒为 0**（合成 min-area
+  LEF 验证公式会激活）；**HBT 只占独占站点，JDAG 显式拒绝 coupled
+  footprint**，着陆金属/Via 不预留，HBT 代价只有 hbtWeight。
+- 测试：既有 16 项 + 新增 20 项账本/回滚/footprint 测试全部 PASSED。
+
+### 8.2 阶段 2/5：HBT 统计与权重（c10cd61、28f3669）
+
+- 全局 HBT 利用率 15–38%，局部 tile max 1.0、P95 0.66–1.0；
+  **多 HBT（≥2）线网占 bp 线长 51.7%、mor1kx 45.9%**。
+- H1 权重扫描（30 轮）：无统一权重在 WL 上支配 B0(4,1)；各案例 WL 最优
+  权重不同（mor 0 / ethmac 0.5 / bp 2），不可按案例调参；hbt=8/16 只是
+  Q/HBT 轴 Pareto（WL +0.4~1.5% 换 HBT −8~28%）。
+- 数据：`result-3/v4meeting/hbt_statistics/`、
+  `result-3/v4meeting/hbt_weight/`。
+
+### 8.3 阶段 3/5：HBT 数量与跨网匹配（负结果）
+
+- H2 多 HBT Add/Remove/Move：mor1kx 1,093 次候选、**0 accepted**（整网
+  联合 DP 候选空间是不动点）。
+- H5 跨网上界（忽略站点占用）：ethmac/mor1kx 前 50 大网 **0 改进**；
+  bp 仅 0.0037% → 跨网 Swap/匹配方向关闭。
+- 文档：`docs/v4meeting/hbt_adaptive.md`、`hbt_matching.md`。
+
+### 8.4 阶段 6/10：GR→DR 差距与 landing patch（28f3669 起）
+
+- 逐网解析 routed.def：DR 开销集中在跨 Die/HBT 网（+5~10%），单 Die 网
+  反而更短（ethmac −0.62%、bp −3.26%）；多脚网 +4~8%。
+- **HBT landing guide patch**（默认关闭）：着陆层 metal7 + metal6 加
+  1 gcell；GR 路线不变。ethmac **同路线 dual A/B**：patch vs nopatch
+  detailed WL **393,215 vs 393,475（−0.066%）**、vias **210,177 vs
+  210,381（−0.097%）**、DRC 0、joint passed；mor1kx 指示性同量级
+  （−0.047%/−0.109%）。bp 的同路线 A/B 待跑。
+- T1/T2（`ce489f4`）：增量 GPU 最近点精确（三方对照 + bp 逐轮 0
+  mismatch）但**不省时**（select 12.15→12.35 s）；center 缓存在噪声内。
+- 数据：`result-3/v4meeting/detailed_gap/`、
+  `result-3/v4meetingdetail/landing_dual_ethmac_{patch,nopatch}`；
+  文档 `docs/v4meeting/detailed_aware.md`、`gpu_acceleration.md`。
+
+### 8.5 当前结论
+
+- B0（206.33 s / 12,170,653 / 5,647,160 / 61,834）仍是唯一已验证的加速
+  候选；q 与所有 HBT 重分配方向均被否决。
+- v4meeting 的唯一新 detailed 正收益是 landing patch（~0.05–0.1% WL、
+  ~0.1% vias），可作为 F1 小收益项；是否纳入最终配置需七案例 detailed
+  验证（bp 同路线 A/B 先做）。
+- B0 空载 3 次重测（当前版本、默认关闭新诊断）正在进行，结果存
+  `result-3/v4meeting/baseline/`。
+
+## 9. 现在应该用哪个结果（总的选型）
 
 | 候选（分支） | 七案例时间 | detailed WL | vias | HBT | RT/H3D | Q_norm | 详细验证 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -468,6 +585,8 @@ errors。Q_norm **0.8806**；RT 比值首次低于 2。detailed WL 比 CPU 质�
 | mt8 8 线程（paperV4try） | 297.1 s（8 线程） | 12,169,245 | 5,647,156 | 61,907 | 2.177 | 0.8806 | 7/7 |
 | GPU 质量（v4trysoon） | 233.4 s | 12,171,138 | 5,646,126 | 61,834 | 2.308 | 0.8806 | 7/7 |
 | **加速质量（v4trysoon）** | **206.3 s** | **12,170,653** | **5,647,160** | **61,834** | **1.918** | **0.8806** | **7/7** |
+| q 质量候选（v4trynext） | 227.7 s | 12,179,906（+0.076%） | 5,661,343（+0.251%） | 61,795 | ~2.1 | — | 7/7，但**否决** |
+| landing patch 候选（v4meeting） | 206.3 s（patch 不增时） | ethmac −0.066%、mor 指示性 −0.047% | ethmac −0.097% | 不变 | — | — | ethmac 干净 A/B；bp/七案例待验 |
 | 快速 multiportal（paperV4Teatry） | 221.2 s | 12,472,296 | **5,582,966** | **50,712** | 2.147 | **0.8479** | 7/7 |
 | *H3D 官方参考* | *114.0 s* | *12,580,562* | *5,904,282* | *78,152* | *1.0* | *—* | *ariane 失败* |
 
@@ -492,7 +611,7 @@ RT 2.365、Q 0.8807，7/7；不用 GPU/多线程输出，适合作为与 H3D 的
 支配（同 detailed 结果、慢 16.2%）；快速+惰性的 detailed 未重验（guide
 与已验证快速配置不同）。
 
-## 8. 产物与数据来源
+## 10. 产物与数据来源
 
 | 内容 | 全局根 | 详细根 / 对比 |
 | --- | --- | --- |
