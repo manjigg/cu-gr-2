@@ -205,7 +205,7 @@ void renderNet(const RoutingGraph& g,const Route& tree,int netId,const GuidePara
     if(gp.edgeLog) out.edges=edgeStream.str();
 }
 }
-Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const std::string& dir,const std::vector<bool>* selected) {
+Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const std::string& dir,const std::vector<bool>* selected,int hbtLandingOverride) {
     GuideParams gp;
     gp.expand=g.model.config.value("guide_expand_gcells", 0);
     gp.along=g.model.config.value("guide_expand_along", false);
@@ -217,6 +217,7 @@ Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const 
     gp.edgeLog=g.model.config.value("enable_route_edges_log", true);
     gp.hbtFootprint=g.model.config.value("enable_hbt_footprint", false);
     gp.hbtLanding=std::max(0,g.model.config.value("guide_hbt_landing_patch_gcells", Json(0)).get<int>());
+    if(hbtLandingOverride>=0) gp.hbtLanding=hbtLandingOverride;
     const int threads=std::max(1,g.model.config.value("guide_output_threads", Json(1)).get<int>());
     auto top=outputFile(dir,"top.guide"),bottom=outputFile(dir,"bottom.guide");
     auto hbt=outputFile(dir,"hbt_assignment.tsv"),components=outputFile(dir,"components.jsonl");

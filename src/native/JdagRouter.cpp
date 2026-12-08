@@ -2393,6 +2393,14 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     {
         Accumulator timer(outputSeconds);
         metrics = writeSolution(*graph, routes, output, &routed);
+        // Same-route control for the HBT landing patch: render the unpatched
+        // guides from the identical route into output/nopatch, so the
+        // detailed A/B isolates the guide shape from run-to-run variation.
+        if (graph->model.config.value("guide_hbt_landing_dual", false) &&
+            graph->model.config.value("guide_hbt_landing_patch_gcells", Json(0)).get<int>() > 0) {
+            boost::filesystem::create_directories(output + "/nopatch");
+            writeSolution(*graph, routes, output + "/nopatch", &routed, 0);
+        }
     }
     const double processWall = secondsSince(wallStart);
     const auto status = unrouted ? "PARTIAL_ROUTE" :

@@ -71,8 +71,13 @@ via/HBT 计数和 `components.jsonl` 的扇出按逻辑网 id 连接。
 
 解读：方向正确但幅度小，约收回 ethmac 跨 Die 开销（+11,088 µm）的 2%。
 GR 路线未变，差异只来自 guide 形状；同一 B0 manifest、同一工具链。
-两个案例的 patch 臂 GR 路线与 B0 的差异分别为 0（ethmac）和 −6.3 µm
-（mor1kx，负载下的 wall-clock 噪声），远小于 detailed 收益，结论稳健。
+**方法学修正**：后续 dual 测试发现，即使 GR 的 WL/vias/HBT 与 B0 相同，
+top.guide 仍可能因 wall-clock 预算的等长路径选择而与 B0 不同（bottom 与
+components 相同）。因此上述跨运行 A/B（patch 臂 vs 历史 B0）只是
+**指示性**的；权威对照必须用"同一 GR 路线双 guide 输出"：新增
+`guide_hbt_landing_dual`（默认关闭）把 patch 与 nopatch 两套 guide 从
+同一条路线写入 output/ 与 output/nopatch。干净的 ethmac dual A/B 正在
+运行（patch vs nopatch，同一路线）；bp 在 q 批次结束后用同一方法。
 bp（多 HBT 巨网，GR→DR 开销 5–10%）的 A/B 需要**同一条路线**的对照：
 首次尝试的 bp patch 臂 GR 路线与 B0 相差 HBT 17,689 vs 17,647，
 已停止以避免混入路线差异；将用“同一 GR 路线双 guide 输出（patch/无
