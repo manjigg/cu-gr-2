@@ -1,4 +1,4 @@
-# F2F-JDAG 分支汇总与逐案例结果（截至 2026-12-07）
+# F2F-JDAG 分支汇总与逐案例结果（截至 2026-12-08）
 
 本文按分支记录"思路 → 关键结果数据 → 结论"。所有数字来自各候选目录下的
 `summary.csv`、`routing_statistics.json`、`report.json` 和官方 H3D 结果
@@ -14,6 +14,7 @@
 | `paperV4tryTwo` | 14399d4 | 多拓扑 joint DP 探针 | 负结果：MST 拓扑平均差 5–11% | 无新候选 |
 | `paperV4Teatry` | 29b6b9a | HBT 研究、GPU、multiportal | 快速 multiportal **221.2 s**、Q **0.8479**、RT 2.147 | 7/7 |
 | `v4try` | 81e8534 + 工作区 | Stage-3 运行时精确优化 | 新质量模式 **262.6 s**（−16.2%），Q 0.8807、RT 2.365；detailed WL +0.0018% | 7/7 |
+| `v4trysoon` | 95ff5bd + 工作区 | GPU 选点、guide 输出并行、Stage 1 减半 | **加速质量模式 206.3 s**，detailed WL 12,170,653、vias 5,647,160、HBT 61,834、RT 1.918、Q 0.8806 | 7/7 |
 
 分支关系：
 
@@ -22,7 +23,8 @@ paperV4 (6353f7d  发布 final + v2 单线程)
   └─ paperV4try (c8bd029  10 s cap 单线程 + mt8 8 线程)
        ├─ paperV4tryTwo (14399d4  MST 拓扑探针，负结果)
        └─ paperV4Teatry (29b6b9a  multiportal 快速模式)
-             └─ v4try (81e8534 + 工作区  运行时精确优化)
+             └─ v4try (81e8534 + 95ff5bd  运行时精确优化)
+                  └─ v4trysoon (当前  GPU 选点 + guide 并行 + 加速质量模式)
 ```
 
 ---
@@ -349,33 +351,148 @@ random 6 seeds +1.25–1.43%，hard_first +2.495%。全局 HBT 分配的上界�
 
 ---
 
-## 6. 现在应该用哪个结果
+## 6. `v4trysoon`：GPU 选点、guide 输出并行与加速质量模式（2026-12-08）
 
-| 候选 | 七案例时间 | detailed WL | vias | HBT | RT/H3D | Q_norm | 详细验证 |
+`v4trysoon` 从 `v4try`（95ff5bd）创建。核心算法仍是 paperV4 的 F2F-JDAG
+（统一 bonded 坐标系、portal 嵌入式 DAG、Die-Layer-HBT 联合 DP、Stage
+1/2/3、严格容量），没有换算法；新增的是加速与实现优化：
+
+1. **GPU 最近引脚选点**：替代每 pass 最贵的 R-tree 最近点扫描；
+2. **guide 输出并行**（可配置线程数，输出逐字节不变）；
+3. **Stage 1 预算统一减半**（大案例的证据见下）。
+
+### 6.1 GPU 最近引脚选点
+
+CUDA 可选编译（`cmake -DCUGR_GPU_SELECT=ON`，默认关闭，CPU 构建不变；
+运行期 `jdag_maze_gpu_select` 门控，失败自动回退 CPU）。一个 CUDA block
+对应一个引脚，256 线程扫描全部树点求欧氏最近点（平局取最小索引），CPU
+仍用原来的 double 代价公式。独立基准（A800，与 CPU 暴力参考 0 不一致）：
+
+| 规模 n 引脚 × m 树点 | GPU 每 pass | CPU 现状 |
+| --- | ---: | ---: |
+| 450 × 2,400（bp 平均） | 31.1 µs | 318 µs |
+| 900 × 6,000（巨网后期） | 72.6 µs | — |
+| 100 × 20,000（树大引脚少） | 130.4 µs | — |
+
+bp 同二进制 A/B（只切 `jdag_maze_gpu_select`）：
+
+| bp | CPU 质量（惰性） | GPU ≥128 pin | GPU ≥512 pin |
+| --- | ---: | ---: | ---: |
+| router | 125.76 s | 91.17 s | 92.91 s |
+| select 段 | 45.21 s | 6.71 s | 10.82 s |
+| GR WL (um) | 4,239,105.9 | 4,241,581.8 (+0.058%) | 4,240,475.1 (+0.032%) |
+| HBT | 17,717 | 17,634 | 17,648 |
+
+WL 差值来自最近点平局取点与 Stage 1 截止点；迷宫搜索/合法性不变（SUCCESS、
+0 unrouted、0 overflow）。质量模式采用 gate 512（WL 更接近 CPU）。
+
+### 6.2 GPU 质量模式七案例（已验证，233.4 s）
+
+| Benchmark | CPU 质量 (s) | GPU 质量 (s) | GR WL (um) | ΔWL vs CPU | HBT | detailed WL (um) | detailed vias | DRC |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| aes | 4.09 | 4.21 | 132,881.7 | −0.0095% | 408 | 151,585 | 122,313 | 0 |
+| tinyRocket | 8.25 | 8.07 | 306,139.7 | 0 | 1,968 | 327,956 | 202,377 | 0 |
+| ethmac | 8.01 | 8.23 | 373,127.0 | 0 | 3,824 | 393,201 | 210,286 | 0 |
+| mor1kx | 24.83 | 26.07 | 1,269,266.6 | +0.0005% | 4,707 | 1,331,460 | 521,325 | 0 |
+| jpegencode | 39.66 | 40.74 | 2,372,796.2 | 0 | 17,444 | 2,486,348 | 1,387,222 | 0 |
+| ariane | 52.00 | 52.92 | 2,912,748.3 | +0.0040% | 15,835 | 3,080,748 | 1,331,221 | 0 |
+| bp | 125.76 | 93.20 | 4,240,475.1 | +0.0323% | 17,648 | 4,399,840 | 1,871,382 | 0 |
+| **总** | **262.59** | **233.43** | **11,607,434.6** | **+0.0127%** | **61,834** | **12,171,138** | **5,646,126** | **0** |
+
+`verify_final_provenance.py`：PASSED、0 errors；7/7 detail passed、joint
+passed、geometry passed。相对 H3D：WL 0.9713、vias 0.9588、HBT 0.7900、
+RT **2.308**、Q_norm **0.8806**。
+
+### 6.3 guide 输出并行与 Stage 1 预算减半
+
+* **guide 输出并行**：guide 生成按网独立，改成按块并行、按网序写回
+  （`guide_output_threads`，默认 1 = 原行为）。确定性配置下 t1 与 t8 的
+  top.guide、bottom.guide、components.jsonl、hbt_assignment.tsv、
+  route_edges.tsv **五个文件逐字节一致**；guide 阶段同条件 47.82 → 20.51 s
+  （2.33×）。端到端两次批次因共享机器负载漂移（±10–30 s）被抵消，收益按
+  阶段时间认定。
+* **Stage 1 预算 10 s → 5 s**（同条件 A/B，GPU + guide 8 线程）：
+
+| case | 10 s 总时间 | 5 s 总时间 | Δ | 10 s GR WL | 5 s GR WL | ΔWL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| bp | 86.52 | 78.60 | −7.92 s | 4,240,475.12 | 4,240,449.92 | −0.0006% |
+| ariane | 51.48 | 47.60 | −3.88 s | 2,912,735.70 | 2,912,834.40 | +0.0034% |
+| jpegencode | 41.87 | 45.54 | +3.67 s | 2,372,796.15 | 2,372,800.35 | +0.0002% |
+
+  三个大案例统一砍到 5 s，净节省约 8 s，WL 变化 ≤0.004%；jpeg 反而变慢
+  3.7 s（Stage 3 补网），说明预算与设计相关。最终加速配置对全部七案例
+  统一减半。
+
+### 6.4 加速质量模式七案例完整表（当前最优，206.3 s）
+
+配置：GPU 选点（gate 512）+ 惰性播种 + guide 输出 8 线程 + Stage 1 预算
+统一减半。GR 时间与 detailed 数据来自同一套 manifest/guide：
+
+| Benchmark | GR 时间 (s) | detailed WL (um) | detailed vias | HBT | DRC | WL/H3D | vias/H3D | HBT/H3D | RT/H3D | joint |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| aes | 3.04 | 151,498 | 122,152 | 408 | 0 | 0.9976 | 0.9721 | 0.7786 | 1.7510 | passed |
+| tinyRocket | 6.43 | 328,079 | 202,673 | 1,968 | 0 | 0.9797 | 0.9832 | 0.9082 | 2.0887 | passed |
+| ethmac | 6.73 | 393,365 | 210,263 | 3,824 | 0 | 0.9054 | 0.9451 | 0.7801 | 2.0939 | passed |
+| mor1kx | 21.40 | 1,331,407 | 521,716 | 4,707 | 0 | 1.0026 | 0.9304 | 0.6150 | 2.2879 | passed |
+| jpegencode | 37.69 | 2,486,070 | 1,386,471 | 17,445 | 0 | 0.9925 | 0.9807 | 0.9004 | 1.5088 | passed |
+| ariane | 46.64 | 3,080,073 | 1,330,883 | 15,835 | 0 | 0.9850 | 0.9568 | 0.8159 | 1.9035 | passed |
+| bp | 84.39 | 4,400,161 | 1,873,002 | 17,647 | 0 | 0.9363 | 0.9438 | 0.7316 | 1.7896 | passed |
+| **总/均值** | **206.33** | **12,170,653** | **5,647,160** | **61,834** | **0** | **0.9713** | **0.9589** | **0.7900** | **1.9176** | **7/7** |
+
+7/7 PASSED、DRC 0、geometry passed、joint passed、provenance PASSED、0
+errors。Q_norm **0.8806**；RT 比值首次低于 2。detailed WL 比 CPU 质量
+候选（12,169,321）差 +0.011%，比 H3D 短 2.9%。关闭 route_edges 审计日志的
+同配置实测 209.06 s（那批路由阶段受负载影响），同负载预计约 202 s；
+**<200 s 尚未被干净实测**。
+
+### 6.5 快速模式 + 惰性、mp512 与 via Pareto
+
+* 快速 multiportal + 惰性：bp 92.71 → **83.64 s（−9.8%）**，GR WL
+  4,481,459.08、HBT 8,209 与已验证快速模式完全一致；六小案例无收益，
+  七案例合计 219.88 s（GR；top.guide 与已验证快速配置不同，detailed 未
+  重新验证）。GPU 叠加到快速模式无收益（bp 84.01 s）。
+* multiportal 仅 ≥512 pin：bp 87.88 s，GR WL 4,468,155.6（**−0.30%** vs
+  快速），HBT 8,723（+6.3%），WL 优先的快速变体。
+* via 权重 Pareto（只改全局 `weights.via`）：bp w1.5 WL +0.578% / GR vias
+  −1.89% / HBT −11.15%；w2.0 WL +1.238% / GR vias −2.79% / HBT −20.76%。
+  GR 孔数降幅 ~2% 饱和，HBT 降幅大；detailed 孔数未验证，未引入候选。
+
+## 7. 现在应该用哪个结果（总的选型）
+
+| 候选（分支） | 七案例时间 | detailed WL | vias | HBT | RT/H3D | Q_norm | 详细验证 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **快速 multiportal**（paperV4Teatry） | **221.2 s** | 12,472,296（+2.49%） | 5,582,966 | **50,712** | **2.147** | **0.8479** | 7/7 |
-| **新质量模式**（v4try 工作区） | 262.6 s | **12,169,543（+0.0018%）** | 5,648,147 | 61,908 | 2.365 | 0.8807 | 7/7 |
-| cap10 质量（paperV4try） | 313.4 s | 12,169,321 | 5,647,241 | 61,908 | 2.536 | 0.8807 | 7/7 |
-| mt8 8 线程（paperV4try） | 297.1 s（8 线程） | 12,169,245 | 5,647,156 | 61,907 | 2.177 | 0.8806 | 7/7 |
-| v2 单线程（paperV4） | 373.7 s | 12,262,593 | 5,925,643 | 61,910 | 2.764 | 0.8838 | 7/7 |
 | 发布 final（paperV4） | 1,096.4 s | 12,265,493 | 5,939,460 | 61,963 | 8.698 | 0.8800 | 7/7 |
+| v2 单线程（paperV4） | 373.7 s | 12,262,593 | 5,925,643 | 61,910 | 2.764 | 0.8838 | 7/7 |
+| cap10 质量（paperV4try） | 313.4 s | 12,169,321 | 5,647,241 | 61,908 | 2.536 | 0.8807 | 7/7 |
+| CPU 质量（v4try） | 262.6 s | 12,169,543 | 5,648,147 | 61,908 | 2.365 | 0.8807 | 7/7 |
+| mt8 8 线程（paperV4try） | 297.1 s（8 线程） | 12,169,245 | 5,647,156 | 61,907 | 2.177 | 0.8806 | 7/7 |
+| GPU 质量（v4trysoon） | 233.4 s | 12,171,138 | 5,646,126 | 61,834 | 2.308 | 0.8806 | 7/7 |
+| **加速质量（v4trysoon）** | **206.3 s** | **12,170,653** | **5,647,160** | **61,834** | **1.918** | **0.8806** | **7/7** |
+| 快速 multiportal（paperV4Teatry） | 221.2 s | 12,472,296 | **5,582,966** | **50,712** | 2.147 | **0.8479** | 7/7 |
+| *H3D 官方参考* | *114.0 s* | *12,580,562* | *5,904,282* | *78,152* | *1.0* | *—* | *ariane 失败* |
 
-**综合最优（主推）：快速 multiportal。** Q_norm 0.8479 最低、221.2 s 最快、
-HBT 只有 H3D 的 71.4%，detailed WL 仍比 H3D 短 1.8%；7/7 通过。
+**综合最优（时间 + 线长，主推）：加速质量模式（v4trysoon）。** 206.3 s 最快，
+detailed WL 12,170,653 与最优只差 0.009%，vias/HBT 与 CPU 质量持平，7/7
+详细验证 + provenance 通过；相对 H3D 的 RT 比值 1.918（唯一低于 2）、WL
+0.971、Q 0.8806。注意它是 GPU + 多线程输出 + 预算减半的加速实现，论文中
+需与 CPU 单线程基线分开标注。
 
-**WL 优先：v4try 新质量模式。** detailed WL 为 H3D 的 0.971（短 2.9%），
-262.6 s、RT 2.365；它完全支配旧的 cap10 质量候选（同 detailed WL/HBT，
-快 16.2%）。
+**Q/HBT 最优：快速 multiportal。** Q_norm 0.8479 最低、HBT 只有 H3D 的
+71.4%、vias 最少（5,582,966），221.2 s；代价是 detailed WL +2.49%（bp
++5.72%）。它是 HBT 预算/Q 视角的最优点。
+
+**公平单线程 CPU：CPU 质量模式。** 262.6 s、detailed WL 12,169,543、
+RT 2.365、Q 0.8807，7/7；不用 GPU/多线程输出，适合作为与 H3D 的公平对比。
 
 **HBT 预算变体：** mor1kx/ethmac/bp 的 w8/w16 detailed Pareto，可在 HBT
 受限时使用。
 
-**不建议进主表：** 引脚批量（未详细验证、以 WL 换时间）；`paperV4tryTwo`
-无候选；旧的 313.4 s 质量候选已被新质量模式支配。
+**不建议进主表：** 引脚批量选择（未详细验证、以 WL 换时间）；
+`paperV4tryTwo`（无候选）；旧的 cap10/313.4 s 质量候选已被 CPU 质量模式
+支配（同 detailed 结果、慢 16.2%）；快速+惰性的 detailed 未重验（guide
+与已验证快速配置不同）。
 
----
-
-## 7. 产物与数据来源
+## 8. 产物与数据来源
 
 | 内容 | 全局根 | 详细根 / 对比 |
 | --- | --- | --- |
@@ -384,12 +501,15 @@ HBT 只有 H3D 的 71.4%，detailed WL 仍比 H3D 短 1.8%；7/7 通过。
 | cap10 质量 | `result-3/paper4/singlefast_cap10` | `result-3/paper4detail/singlefast_cap10` |
 | mt8 8 线程 | `result-3/paper4/mt8_best` | `result-3/paper4detail/mt8_best` |
 | 快速 multiportal | `result-3/paper4/multiportal/fast_final` | `result-3/paper4detail/multiportal_fast` |
-| 新质量模式（v4try） | `result-3/paper4/lazy_quality` | `result-3/paper4detail/lazy_quality` |
+| CPU 质量（v4try） | `result-3/paper4/lazy_quality` | `result-3/paper4detail/lazy_quality` |
+| GPU 质量（v4trysoon） | `result-3/paper4soon/gpu_quality512` | `result-3/paper4detail/gpu_quality512` |
+| **加速质量（v4trysoon）** | `result-3/paper4soon/gpu_final_half` | `result-3/paper4detail/gpu_final_half` |
+| 快速 + 惰性（GR） | `result-3/paper4soon/fast_lazy`、`bp_fast_lazy` | 未重验 |
+| via 权重扫描 | `result-3/paper4soon/*_via15`、`*_via2` | 未详细验证 |
 
 H3D 比值由 `scripts/paper4/compare_h3d_files.py <global_root> <detail_root>`
 统一计算，参考文件为 `results_3D/results-3/global_routing_summary.csv` 与
 `results_3D/detail-routing-3/detail-routing-identifying-before_identifier_recheck.csv`。
-v2 的 H3D 比值是本次用同一脚本重算的口径。
 
 详细验证统一命令：
 
@@ -402,7 +522,7 @@ python3 scripts/paper4/compare_h3d_files.py <global_root> <detail_root> --out <d
 python3 scripts/paper4/verify_final_provenance.py <global_root> <detail_root>
 ```
 
-**状态说明.** `v4try` 的惰性播种/extendPath 修改目前只在当前工作区（未提交），
-新配置默认关闭（`jdag_maze_lazy_seed` 需显式打开），旧候选复现不受影响；
-`lazy_quality` 的 manifest 与 guide 已冻结。文档记录的所有 "PASSED" 均来自
-七案例报告齐全且 provenance 校验通过的结果。
+**状态说明.** `v4trysoon` 的 GPU 集成、guide 并行、CMake 选项和文档目前
+未提交；惰性播种/extendPath 已在 `v4try` 提交（32be0ec、95ff5bd），新配置
+默认关闭，旧候选复现不受影响。文档记录的所有 "PASSED" 均来自七案例报告
+齐全且 provenance 校验通过的结果；未验证的组合已按 GR-only 标注。
