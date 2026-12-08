@@ -14,7 +14,7 @@
 | `paperV4tryTwo` | 14399d4 | 多拓扑 joint DP 探针 | 负结果：MST 拓扑平均差 5–11% | 无新候选 |
 | `paperV4Teatry` | 29b6b9a | HBT 研究、GPU、multiportal | 快速 multiportal **221.2 s**、Q **0.8479**、RT 2.147 | 7/7 |
 | `v4try` | 81e8534 + 工作区 | Stage-3 运行时精确优化 | 新质量模式 **262.6 s**（−16.2%），Q 0.8807、RT 2.365；detailed WL +0.0018% | 7/7 |
-| `v4trysoon` | 95ff5bd + 工作区 | GPU 选点、guide 输出并行、Stage 1 减半 | **加速质量模式 206.3 s**，detailed WL 12,170,653、vias 5,647,160、HBT 61,834、RT 1.918、Q 0.8806 | 7/7 |
+| `v4trysoon` | 95ff5bd + 工作区 | GPU 选点、guide 输出并行、Stage 1 减半 | **加速质量模式 206.3 s**（原始单次；同配置空载 3 次中位 **196.7 s**），detailed WL 12,170,653、vias 5,647,160、HBT 61,834、Q 0.8806 | 7/7 |
 | `v4trynext` | 5aa4b0b + 未提交实验 | 逐项尝试 + bp 逐案例配置审计 + q 质量候选 | q 的 GR WL −0.508%/vias −1.83%，但 detailed **+0.076% WL / +0.251% vias**（bp +0.216%/+0.746%）→ **否决**；206.3 s 基线不变 | q 7/7 PASSED（但 WL/vias 变差） |
 | `v4meeting` | fa49fc1 | 资源模型核查、HBT 研究、H7 detailed-aware、landing patch | 资源模型审计 16+20 测试通过；H2 0/1093、H5 上界≈0、T1/T2 无收益；**landing patch** ethmac 同路线 detailed WL −0.066%、vias −0.097%、DRC 0 | ethmac 干净 dual A/B；mor 指示性 |
 
@@ -571,8 +571,10 @@ tiny +41、jpeg +6、aes 0）。**结论：q 被否决**；GR WL 不能作为 gu
 - v4meeting 的唯一新 detailed 正收益是 landing patch（~0.05–0.1% WL、
   ~0.1% vias），可作为 F1 小收益项；是否纳入最终配置需七案例 detailed
   验证（bp 同路线 A/B 先做）。
-- B0 空载 3 次重测（当前版本、默认关闭新诊断）正在进行，结果存
-  `result-3/v4meeting/baseline/`。
+- B0 空载 3 次重测（当前版本、默认关闭新诊断）：七案例 routing_total
+  合计 **198.15 / 195.83 / 196.69 s，中位 196.69 s（±1.2）**，全部
+  SUCCESS；数据存 `result-3/v4meeting/baseline/`。论文 RT 口径为
+  `routing_total`（不含 guide 输出），guide 并行只影响 process wall。
 
 ## 9. 现在应该用哪个结果（总的选型）
 
