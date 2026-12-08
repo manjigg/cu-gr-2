@@ -86,12 +86,35 @@ GPU 最近引脚选择开启（`jdag_maze_gpu_select=true`，gate 512 引脚）�
   探针结论（GPU 全图搜索慢于 CPU A*；真正的 GAMER 风格仅作为 T5 原型）。
 - `docs/paper4/branch_summary.md`：各分支结果、失败实验与当前选型。
 
-## 6. B0 重测计划与状态
+## 6. B0 空载重测（3 次，2026-12-08 20:06）
 
-- 现有 206.33 s / detailed 12,170,653 来自已验证的 `gpu_final_half` 运行，
-  源码与当前 `v4meeting` 一致（除默认关闭的诊断开关）。
-- 同条件重测（七案例、同 manifest、同机器、空载）在 **v4trynext 的
-  detailed 验证批次结束后**执行（该批次当前占用机器；在负载下测时会
-  失真）。重测至少 3 次，报告中位数与波动范围；结果保存到
-  `result-3/v4meeting/baseline/`。
-- 正式对比一律以该重测 B0 为基线，不再跨历史分支拼接数字。
+同一 B0 manifests（gpu_final_half）、同一 build-gpu、`-threads 1`、
+detailed 批次已结束后的空载机器，3 次 × 七案例，全部 SUCCESS：
+
+| 运行 | 七案例 routing_total 合计 (s) |
+| --- | ---: |
+| run1 | 198.15 |
+| run2 | 195.83 |
+| run3 | 196.69 |
+| **中位数** | **196.69（范围 195.83–198.15，±1.2）** |
+
+逐案例中位数：aes 3.11、tinyRocket 6.35、ethmac 6.58、mor1kx 21.09、
+jpegencode 34.42、ariane 44.81、bp 80.83。
+
+说明：
+
+- 原记录的 206.33 s 是 2026-12-08 05:12 的**单次**运行（当时机器并非
+  完全空载）；同配置空载中位数是 **196.69 s**，相对 H3D 的 RT 比值应为
+  ~1.83（按 206.33 算的 1.918 偏高）。论文/对比应使用该中位数并注明
+  测试条件。
+- 论文 RT 口径是 `routing_total_seconds`（router entry → final commit，
+  不含 guide 输出）。因此 guide 输出线程数/审计日志只影响包含 guide 的
+  process wall，不影响该 RT 指标；此前把 guide 并行折算进 total 的说法
+  需按此口径修正。
+- detailed 12,170,653 仍来自 05:12 那次运行的 guide；本次重测的 guide 与
+  它只在 wall-clock 等长路径的个别网上有噪声级差异（配置相同）。正式
+  发布时如需严格一致，可对中位数所在运行的 guide 重做一次 detailed
+  （约 5 h）。
+- 数据：`result-3/v4meeting/baseline/run{1,2,3}_<case>/`。
+
+正式对比一律以该重测 B0 为基线，不再跨历史分支拼接数字。
