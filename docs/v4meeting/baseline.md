@@ -1,0 +1,97 @@
+# v4meeting 阶段 0：B0 基线冻结与计时口径
+
+## 1. 分支与源码
+
+- 当前分支：`v4meeting`，由 `v4trysoon` 创建，两者提交均为 `5aa4b0b`
+  （`git merge-base --is-ancestor v4trysoon v4meeting` 成立）。
+- `v4meeting` 相对 `5aa4b0b` 的唯一源码改动：`JdagRouter.cpp` 新增
+  `resource_probe` / `resource_probe_nets` 诊断（默认关闭，不影响路由）。
+- 构建：
+  - `build-paper4/route`：CPU，Release `-O3 -DNDEBUG`，用于夹具与正确性测试；
+  - `build-gpu/route`：`CUGR_GPU_SELECT=ON`，Release `-O3`，CUDA arch 80，
+    用于 B0 性能运行。
+- 硬件：128 逻辑核；4× NVIDIA A800 80GB；`nvidia-smi` 驱动 575.51.03。
+
+## 2. B0 候选与结果（v4trysoon 加速质量模式）
+
+B0 全局根：`result-3/paper4soon/gpu_final_half/<case>/{manifest.json,output/}`；
+详细验证根：`result-3/paper4detail/gpu_final_half/`。
+
+| case | routing_total (s) | stage1 (s) | stage3 (s) | maze (s) | guide (s) | detailed WL | detailed vias | HBT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| aes | 3.04 | 1.02 | 1.76 | 1.26 | 0.34 | 151,498 | 122,152 | 408 |
+| tinyRocket | 6.43 | 1.77 | 4.02 | 2.87 | 0.64 | 328,079 | 202,673 | 1,968 |
+| ethmac | 6.73 | 1.51 | 4.44 | 3.08 | 0.72 | 393,365 | 210,263 | 3,824 |
+| mor1kx | 21.40 | 4.52 | 14.46 | 9.96 | 1.73 | 1,331,407 | 521,716 | 4,707 |
+| jpegencode | 37.69 | 5.00 | 27.53 | 17.38 | 4.14 | 2,486,070 | 1,386,471 | 17,445 |
+| ariane | 46.64 | 5.00 | 36.21 | 26.50 | 4.28 | 3,080,073 | 1,330,883 | 15,835 |
+| bp | 84.39 | 5.00 | 60.45 | 48.14 | 8.37 | 4,400,161 | 1,873,002 | 17,647 |
+| **合计** | **206.33** | **23.82** | **148.87** | **109.18** | **20.23** | **12,170,653** | **5,647,160** | **61,834** |
+
+（该表与 `docs/paper4/branch_summary.md` §6.4 的加速质量模式一致；detailed
+一栏为 `result-3/paper4detail/gpu_final_half` 的逐案例实测值，合计
+12,170,653 / 5,647,160 / 61,834，七案例 7/7 PASSED、DRC 0、joint
+connectivity 通过、provenance 0 errors。）
+
+相对 H3D：WL 0.9713、vias 0.9589、HBT 0.7900、RT 1.918、Q_norm 0.8806
+（具体分母与逐案例比值见 `result-3/paper4soon/gpu_final_half/summary_h3d_files.json`）。
+
+## 3. 计时字段口径（必须先确认再看任何时间）
+
+`JdagRouter.cpp` 的实际定义：
+
+- `wallStart`：`routeF2fJdag()` 入口（LEF/DEF import 之后）。
+- `routingWallSeconds`：`wallStart` → 最终 commit 完成（**不含 guide 输出**），
+  即 `routing_total_seconds` / `routing_wall_seconds`。
+- `guide_output_seconds`：`writeSolution()`（top/bottom guide、components、
+  hbt assignment、route_edges）的墙钟。
+- `process_wall_seconds`：`wallStart` → guide 输出结束（含 guide）。
+- `global_routing_seconds`：多线程时为 `routingWallSeconds`；单线程时为
+  `module_worker_seconds`（各模块计时之和，不含局部 PatternRoute pass、
+  pre-Stage-3 fallback、排序等，故可能小于 wall）。
+- Runner 的 `wall_seconds` 还包含进程启动与 import，不能与
+  `routing_total_seconds` 混用。
+
+**论文/提示词中的 RT 206.32 s = 七案例 `routing_total_seconds` 之和**，
+不是进程 wall，也不是线程累计时间。B0 运行的 `thread_count = 1`、
+`batch_size = 1`、`parallel_stage3 = false`；`guide_output_threads = 8`；
+GPU 最近引脚选择开启（`jdag_maze_gpu_select=true`，gate 512 引脚）。也就是
+说 B0 的并行只在 guide 输出阶段，路由主循环是单线程。
+
+## 4. 已核实的算法/资源状态（B0）
+
+- 权重：wire 1.0、via 1.0、hbt 4.0、congestion 1.0、overflow 1.0；
+  `hbt_pressure` 未设（回退到 congestion 1.0）。
+- 容量策略：Stage 1/2 `JDAGIntermediate`（允许带二次拥塞价的临时 overflow），
+  Stage 3 切换 `JDAGFinalStrict`（硬容量，超容量候选直接拒绝）。
+- HBT：站点容量 1、独占；`min_spacing = pitch = 6000`，间距检查由阵列保证；
+  着陆层为两侧顶层金属（metal7）；`enable_hbt_footprint` 被 JDAG 显式拒绝；
+  `enable_hbt_access_model` 未启用。
+- Via：`track_intersections` 容量（上下层 track 数之积）；landing footprint
+  公式存在但因 Nangate LEF 无 min-area 而恒为 0（详见
+  `docs/v4meeting/resource_model.md`）。
+- 关键开关：`jdag_maze_lazy_seed=true`、`jdag_maze_gpu_select=true`、
+  `guide_expand_gcells=1`、`jdag_stage2_rounds=0`（B0 的 gpu_final_half
+  配置）；bp 的 manifest 另带 `jdag_local_pattern_seconds=30`、
+  `jdag_batch=1`（B0 既有行为，后续实验若改动须作为独立配置并 A/B）。
+
+## 5. 已有研究结论（避免重复）
+
+- `docs/paper4/hbt_study.md`：HBT 数量与 WL 的 Pareto；单网局部 HBT
+  重分配收益 ≤0.004%（mor1kx），网序试验总 WL −0.051%；全局 HBT 分配的
+  固定候选空间上界很小。
+- `docs/paper4/maze_runtime.md`：bp maze 段落计时；惰性播种、extendPath
+  成员测试两个精确加速；pin-batch 以 WL 换时间（默认关闭）。
+- `docs/paper4/gpu_maze_probe.md`：GPU 全网格/单源 A* 与启发式保持 A* 的
+  探针结论（GPU 全图搜索慢于 CPU A*；真正的 GAMER 风格仅作为 T5 原型）。
+- `docs/paper4/branch_summary.md`：各分支结果、失败实验与当前选型。
+
+## 6. B0 重测计划与状态
+
+- 现有 206.33 s / detailed 12,170,653 来自已验证的 `gpu_final_half` 运行，
+  源码与当前 `v4meeting` 一致（除默认关闭的诊断开关）。
+- 同条件重测（七案例、同 manifest、同机器、空载）在 **v4trynext 的
+  detailed 验证批次结束后**执行（该批次当前占用机器；在负载下测时会
+  失真）。重测至少 3 次，报告中位数与波动范围；结果保存到
+  `result-3/v4meeting/baseline/`。
+- 正式对比一律以该重测 B0 为基线，不再跨历史分支拼接数字。

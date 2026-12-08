@@ -2285,6 +2285,117 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     report["maze_expansions"] = mazeExpansions;
     report["maze_sections"] = mazeSectionProfile();
     report["used_mirror_mismatches"] = graph->usedMirrorMismatches();
+    // Resource diagnostics (test/debug only; disabled by default).  The ledger
+    // snapshot plus the per-net prepared demand lets the correctness tests
+    // check commit/release accounting and the Via landing-footprint model
+    // directly, without re-implementing the resource formulas in Python.
+    if (cfg.value("resource_probe", false)) {
+        const auto probeStart = Clock::now();
+        Json audit = Json::object();
+        const char* names[3] = {"wire", "via", "hbt"};
+        double allCapacity[3] = {0, 0, 0};
+        size_t allResources[3] = {0, 0, 0};
+        for (Resource id = 0; id < 2 * graph->nodeCount(); ++id) {
+            const auto loc = graph->location(id);
+            if (loc.type == GREdgeType::VIA) {
+                const auto& die = *graph->model.dies[loc.die];
+                if (!die.design->viaTypes().count({loc.layer, loc.layer + 1})) continue;
+            }
+            const int k = loc.type == GREdgeType::WIRE ? 0 : 1;
+            allCapacity[k] += graph->capacity(id);
+            ++allResources[k];
+        }
+        for (const auto& item : graph->sites) allCapacity[2] += item.second.capacity;
+        allResources[2] = graph->sites.size();
+        for (int k = 0; k < 3; ++k) {
+            size_t usedCount = 0, ge90 = 0, ge75 = 0, ge50 = 0;
+            double demand = 0, capacityUsed = 0, maxUtil = 0;
+            for (const auto& item : graph->demand()) {
+                const auto loc = graph->location(item.first);
+                const int type = loc.type == GREdgeType::WIRE ? 0 :
+                                 loc.type == GREdgeType::VIA ? 1 : 2;
+                if (type != k) continue;
+                const double cap = graph->capacity(item.first);
+                const double util = cap > 0 ? item.second / cap : 0.;
+                ++usedCount; demand += item.second; capacityUsed += cap;
+                maxUtil = std::max(maxUtil, util);
+                if (util >= 0.9) ++ge90;
+                if (util >= 0.75) ++ge75;
+                if (util >= 0.5) ++ge50;
+            }
+            audit[names[k]] = Json{{"used_resources", usedCount},
+                                   {"demand", demand},
+                                   {"capacity_used", capacityUsed},
+                                   {"capacity_all", allCapacity[k]},
+                                   {"resources_all", allResources[k]},
+                                   {"utilization", allCapacity[k] > 0 ? demand / allCapacity[k] : 0.},
+                                   {"max_utilization", maxUtil},
+                                   {"util_ge_0_9", ge90}, {"util_ge_0_75", ge75},
+                                   {"util_ge_0_5", ge50}};
+        }
+        // Invariant: the ledger must equal the sum of the committed prepared
+        // demands.  A nonzero mismatch means a commit/release leak.
+        std::map<Resource, double> netSum;
+        for (const auto& st : state)
+            if (st.prepared)
+                for (const auto& r : st.prepared->resources()) netSum[r.first] += r.second;
+        size_t mismatches = 0;
+        double maxDelta = 0, absDelta = 0;
+        std::set<Resource> keys;
+        for (const auto& item : graph->demand()) keys.insert(item.first);
+        for (const auto& item : netSum) keys.insert(item.first);
+        for (Resource id : keys) {
+            const auto at = graph->demand().find(id);
+            const double ledger = at == graph->demand().end() ? 0. : at->second;
+            const auto ns = netSum.find(id);
+            const double sum = ns == netSum.end() ? 0. : ns->second;
+            const double delta = std::abs(ledger - sum);
+            if (delta > 1e-9) { ++mismatches; maxDelta = std::max(maxDelta, delta); absDelta += delta; }
+        }
+        audit["ledger_vs_net_sum"] = Json{{"mismatches", mismatches},
+                                          {"max_abs_delta", maxDelta},
+                                          {"sum_abs_delta", absDelta}};
+        report["resource_audit"] = audit;
+        {
+            std::ofstream ledger(output + "/resource_ledger.tsv");
+            ledger << "id\ttype\tdie\tlayer\tx\ty\tcapacity\tdemand\towners\n";
+            ledger.precision(17);
+            for (const auto& item : graph->demand()) {
+                if (item.second <= 1e-12) continue;
+                const auto loc = graph->location(item.first);
+                ledger << item.first << '\t'
+                       << (loc.type == GREdgeType::WIRE ? "WIRE" :
+                           loc.type == GREdgeType::VIA ? "VIA" : "HBT") << '\t'
+                       << loc.die << '\t' << loc.layer << '\t' << loc.x << '\t' << loc.y << '\t'
+                       << graph->capacity(item.first) << '\t' << item.second << '\t';
+                const auto& owners = graph->users(item.first);
+                for (size_t i = 0; i < owners.size(); ++i) {
+                    if (i) ledger << ',';
+                    ledger << owners[i];
+                }
+                ledger << '\n';
+            }
+        }
+        if (cfg.value("resource_probe_nets", false)) {
+            std::ofstream nets(output + "/net_resources.jsonl");
+            for (size_t net = 0; net < state.size(); ++net) {
+                const auto& st = state[net];
+                if (!st.prepared) continue;
+                Json row = Json{{"net", net}, {"name", globalNetName(int(net))},
+                                {"method", st.method},
+                                {"base_cost", st.prepared->cost()},
+                                {"wire_um", st.prepared->wirelength()},
+                                {"vias", st.prepared->vias()},
+                                {"hbt", st.prepared->hbtSites()}};
+                Json resources = Json::array();
+                for (const auto& r : st.prepared->resources())
+                    resources.push_back(Json::array({r.first, r.second}));
+                row["resources"] = resources;
+                nets << row.dump() << '\n';
+            }
+        }
+        report["resource_probe_seconds"] = secondsSince(probeStart);
+    }
     report["dp_attach_seconds"] = counters.attachSeconds;
     report["dp_core_seconds"] = counters.dpCoreSeconds;
     report["guide_output_seconds"] = outputSeconds;
