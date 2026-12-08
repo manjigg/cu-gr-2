@@ -131,9 +131,11 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     Edges excluded;
     RTree vertexIndex;
     std::vector<GRPoint> indexPoints;
+    std::vector<XY> indexCenters;
     auto indexVertex=[&](GRPoint p) {
         auto xy=graph.center(p);boostPoint q(xy[0],xy[1]);
         vertexIndex.insert({boostBox(q,q),int(indexPoints.size())});indexPoints.push_back(p);
+        indexCenters.push_back(xy);
 #ifdef HAVE_CUDA_SELECT
         if(gpuOn) gpuTree.push_back({int64_t(xy[0]),int64_t(xy[1])});
 #endif
@@ -194,22 +196,49 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
             static thread_local std::vector<GpuSelectPoint> activePoints;
             static thread_local std::vector<int> activePin;
             static thread_local std::vector<GRPoint> activeAccess;
+            static thread_local std::vector<int> activeIds;
             static thread_local std::vector<int> nearestTree;
-            activePoints.clear();activePin.clear();activeAccess.clear();
+            const bool incremental=graph.model.config.value(
+                "jdag_maze_gpu_select_incremental",false);
+            activePoints.clear();activePin.clear();activeAccess.clear();activeIds.clear();
+            int stableId=0;
             for(int pi=0;pi<int(pins.size());++pi) {
                 const auto& pin=pins[pi];
-                if(std::any_of(pin.begin(),pin.end(),isConnected)) continue;
+                const bool connected=std::any_of(pin.begin(),pin.end(),isConnected);
                 for(auto p:pin) {
+                    if(connected) {++stableId;continue;}
                     auto xy=graph.center(p);
                     activePoints.push_back({int64_t(xy[0]),int64_t(xy[1])});
                     activePin.push_back(pi);
                     activeAccess.push_back(p);
+                    if(incremental) activeIds.push_back(stableId);
+                    ++stableId;
                 }
             }
-            if(!activePoints.empty() &&
-               gpuSelect.setPins(activePoints.data(),int(activePoints.size()))) {
+            const bool pinSet=!activePoints.empty() &&
+                (incremental?gpuSelect.setPins(activePoints.data(),activeIds.data(),
+                                               int(activePoints.size()))
+                            :gpuSelect.setPins(activePoints.data(),int(activePoints.size())));
+            if(pinSet) {
                 nearestTree.resize(activePoints.size());
-                if(gpuSelect.query(gpuTree.data(),int(gpuTree.size()),nearestTree.data())) {
+                if(incremental?gpuSelect.queryIncremental(gpuTree.data(),int(gpuTree.size()),
+                                                          nearestTree.data())
+                              :gpuSelect.query(gpuTree.data(),int(gpuTree.size()),
+                                               nearestTree.data())) {
+                    if(incremental && graph.model.config.value(
+                           "jdag_maze_gpu_select_check",false)) {
+                        // Test hook: the incremental cache must reproduce the
+                        // full scan exactly at every pass.
+                        static thread_local std::vector<int> checkNearest;
+                        checkNearest.resize(activePoints.size());
+                        if(!gpuSelect.query(gpuTree.data(),int(gpuTree.size()),
+                                            checkNearest.data()))
+                            throw std::runtime_error("GPU select check failed");
+                        for(size_t k=0;k<nearestTree.size();++k)
+                            if(nearestTree[k]!=checkNearest[k])
+                                throw std::runtime_error(
+                                    "GPU incremental nearest mismatch");
+                    }
                     int bestPin=-1;
                     double bestScore=std::numeric_limits<double>::infinity();
                     int64_t bestL1=0;
@@ -222,7 +251,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                             const int idx=nearestTree[i];
                             if(idx<0) continue;
                             const auto q=indexPoints[idx];
-                            const auto loc=graph.center(q);
+                            const auto& loc=indexCenters[idx];
                             const int64_t l1=std::abs(loc[0]-activePoints[i].x)+
                                 std::abs(loc[1]-activePoints[i].y);
                             const double score=l1*graph.minimumCostPerBondDbu()+
@@ -257,7 +286,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                     for(auto p:pin) {
                         auto xy=graph.center(p);
                         auto it=vertexIndex.qbegin(bgi::nearest(boostPoint(xy[0],xy[1]),1));
-                        auto q=indexPoints[it->second];auto loc=graph.center(q);
+                        auto q=indexPoints[it->second];const auto& loc=indexCenters[it->second];
                         const int64_t d=std::abs(loc[0]-xy[0])+std::abs(loc[1]-xy[1]);
                         const double s=d*graph.minimumCostPerBondDbu()+
                             graph.layerDistance(graph.stateIndex(q),graph.stateIndex(p));
@@ -285,7 +314,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 for(auto p:pin) {
                     auto xy=graph.center(p);
                     auto it=vertexIndex.qbegin(bgi::nearest(boostPoint(xy[0],xy[1]),1));
-                    auto q=indexPoints[it->second];auto loc=graph.center(q);
+                    auto q=indexPoints[it->second];const auto& loc=indexCenters[it->second];
                     const int64_t l1=std::abs(loc[0]-xy[0])+std::abs(loc[1]-xy[1]);
                     double score=l1*graph.minimumCostPerBondDbu()+
                         graph.layerDistance(graph.stateIndex(q),graph.stateIndex(p));
