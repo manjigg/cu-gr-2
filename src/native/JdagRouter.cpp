@@ -2159,6 +2159,122 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         }
     }
 
+    // HBT quantity-adaptive local search: for multi-HBT nets try removing,
+    // adding or replacing one physical site.  Every candidate is re-routed by
+    // the same joint DP with the forced site set and accepted only when the
+    // complete weighted route cost strictly decreases and the strict resource
+    // transaction succeeds.  The HBT weight is part of that cost, so k is not
+    // fixed in advance.  Default off; the budget is a wall-clock safety cap.
+    {
+        const int netBudget = cfg.value("jdag_hbt_adaptive_nets", Json(0)).get<int>();
+        if (graph->overflowSquared() <= 1e-20 && netBudget > 0) {
+            const auto start = Clock::now();
+            const double budget = positive(cfg, "jdag_hbt_adaptive_seconds", 30.0);
+            const double windowUm = positive(cfg, "jdag_hbt_adaptive_window_um", 30.0);
+            const int candidates = std::max(1, cfg.value(
+                "jdag_hbt_adaptive_candidates", Json(6)).get<int>());
+            const int maxSites = std::max(2, cfg.value(
+                "jdag_hbt_adaptive_max_sites", Json(8)).get<int>());
+            const bool doRemove = cfg.value("jdag_hbt_adaptive_remove", true);
+            const bool doAdd = cfg.value("jdag_hbt_adaptive_add", true);
+            const bool doMove = cfg.value("jdag_hbt_adaptive_move", true);
+            Deadline deadline(budget);
+            std::vector<int> work;
+            for (int net : order) {
+                const auto& st = state[net];
+                if (!st.prepared) continue;
+                const int count = int(st.prepared->hbtSites().size());
+                if (count < 2 || count > maxSites) continue;
+                work.push_back(net);
+            }
+            std::stable_sort(work.begin(), work.end(), [&](int a, int b) {
+                return state[a].prepared->wirelength() >
+                       state[b].prepared->wirelength();
+            });
+            if (int(work.size()) > netBudget) work.resize(netBudget);
+            size_t attempts = 0, accepted = 0, removed = 0, added = 0, moved = 0;
+            const int64_t window = int64_t(windowUm * graph->model.units);
+            for (int net : work) {
+                if (deadline.expired()) break;
+                const auto& current = state[net];
+                if (!current.prepared) continue;
+                std::vector<int> sites = current.prepared->hbtSites();
+                std::sort(sites.begin(), sites.end());
+                XY low, high;
+                bool first = true;
+                for (const auto& group : graph->terminals(net))
+                    for (const GRPoint& point : group) {
+                        const XY xy = graph->center(point);
+                        if (first) { low = high = xy; first = false; }
+                        else for (int axis : {0, 1}) {
+                            low[axis] = std::min(low[axis], xy[axis]);
+                            high[axis] = std::max(high[axis], xy[axis]);
+                        }
+                    }
+                if (first) continue;
+                low[0] -= window; low[1] -= window;
+                high[0] += window; high[1] += window;
+                const auto nearby = graph->sitesNearRegion(
+                    low, high, size_t(candidates + sites.size() + 1));
+                std::vector<int> extra;
+                for (const Site* site : nearby)
+                    if (!std::binary_search(sites.begin(), sites.end(), site->id))
+                        extra.push_back(site->id);
+                double bestCost = current.prepared->cost();
+                JointCandidate bestCandidate;
+                bool haveBest = false;
+                auto evaluate = [&](std::set<int> forced) {
+                    if (deadline.expired() || forced.empty()) return;
+                    ++attempts;
+                    JointCandidate candidate = computeJoint(
+                        net, 0, config.portalWidth, deadline, &forced, true);
+                    if (!candidate.solved || !candidate.prepared) return;
+                    if (!(candidate.prepared->cost() + 1e-9 < bestCost)) return;
+                    bestCost = candidate.prepared->cost();
+                    bestCandidate = std::move(candidate);
+                    haveBest = true;
+                };
+                if (doRemove) for (int site : sites) {
+                    std::set<int> forced(sites.begin(), sites.end());
+                    forced.erase(site);
+                    evaluate(std::move(forced));
+                }
+                if (doAdd) for (int site : extra) {
+                    std::set<int> forced(sites.begin(), sites.end());
+                    forced.insert(site);
+                    evaluate(std::move(forced));
+                }
+                if (doMove) for (int site : sites) for (int replacement : extra) {
+                    std::set<int> forced(sites.begin(), sites.end());
+                    forced.erase(site);
+                    forced.insert(replacement);
+                    evaluate(std::move(forced));
+                }
+                if (haveBest && graph->replacePrepared(net, bestCandidate.prepared)) {
+                    const int delta = int(bestCandidate.prepared->hbtSites().size()) -
+                                      int(sites.size());
+                    state[net].route = std::move(bestCandidate.route);
+                    state[net].prepared = bestCandidate.prepared;
+                    state[net].method = "joint_DP_hbt_adaptive";
+                    state[net].proxy = bestCandidate.proxy;
+                    state[net].reason.clear();
+                    ++accepted;
+                    if (delta < 0) ++removed;
+                    else if (delta > 0) ++added;
+                    else ++moved;
+                }
+            }
+            report["hbt_adaptive_seconds"] = secondsSince(start);
+            report["hbt_adaptive_nets_considered"] = work.size();
+            report["hbt_adaptive_attempts"] = attempts;
+            report["hbt_adaptive_accepted"] = accepted;
+            report["hbt_adaptive_removed"] = removed;
+            report["hbt_adaptive_added"] = added;
+            report["hbt_adaptive_moved"] = moved;
+            saveBest();
+        }
+    }
+
     if (!best.empty()) {
         // Publish the best complete zero-overflow snapshot as one transaction.
         for (int net = 0; net < int(state.size()); ++net)
@@ -2235,6 +2351,11 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     report["legal_hbt_sites"] = graph->sites.size();
     report["used_hbt"] = usedHbt;
     report["hbt_utilization"] = graph->sites.empty() ? 0.0 : double(usedHbt) / graph->sites.size();
+    // HBT candidate pressure (counts site checks and the two hard rejection
+    // reasons; informational only, no routing decision reads them).
+    report["hbt_stats"] = Json{{"site_checks", graph->hbtSiteChecks()},
+                               {"reject_occupied", graph->hbtRejectOccupied()},
+                               {"reject_spacing", graph->hbtRejectSpacing()}};
     report["dag_nodes"] = counters.dagNodes;
     report["dag_edges"] = counters.dagEdges;
     report["dag_streams"] = counters.dagStreams;

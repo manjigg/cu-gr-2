@@ -507,10 +507,11 @@ bool RoutingGraph::availableSites(const std::vector<int>& chosen,const std::vect
         return used.count(siteId(id)) && !(released && std::binary_search(released->begin(),released->end(),id));
     };
     for(int id:chosen) {
-        if(alreadyUsed(id)) {Profile::count(Event::HbtOccupied);return false;}
+        hbtChecks.fetch_add(1,std::memory_order_relaxed);
+        if(alreadyUsed(id)) {hbtOccupied.fetch_add(1,std::memory_order_relaxed);Profile::count(Event::HbtOccupied);return false;}
         for(int other:spacingNeighbors(id))
             if(std::binary_search(chosen.begin(),chosen.end(),other) || alreadyUsed(other) || sites.at(other).owner>=0) {
-                Profile::count(Event::HbtSpacing);return false;
+                hbtSpacing.fetch_add(1,std::memory_order_relaxed);Profile::count(Event::HbtSpacing);return false;
             }
     }
     return true;
