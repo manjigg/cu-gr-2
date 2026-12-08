@@ -76,8 +76,25 @@ top.guide 仍可能因 wall-clock 预算的等长路径选择而与 B0 不同（
 components 相同）。因此上述跨运行 A/B（patch 臂 vs 历史 B0）只是
 **指示性**的；权威对照必须用"同一 GR 路线双 guide 输出"：新增
 `guide_hbt_landing_dual`（默认关闭）把 patch 与 nopatch 两套 guide 从
-同一条路线写入 output/ 与 output/nopatch。干净的 ethmac dual A/B 正在
-运行（patch vs nopatch，同一路线）；bp 在 q 批次结束后用同一方法。
+同一条路线写入 output/ 与 output/nopatch。
+
+### 干净 dual A/B（ethmac，同一 GR 路线）
+
+| ethmac | nopatch | patch 1 | 变化 |
+| --- | ---: | ---: | ---: |
+| detailed WL (µm) | 393,475 | **393,215** | **−260（−0.066%）** |
+| detailed vias | 210,381 | **210,177** | **−204（−0.097%）** |
+| DRC | 0 / 0 | 0 / 0 | — |
+| joint | passed* | passed | — |
+
+\* nopatch 的 detail 流程首次报 joint failed，原因是 dual 子目录缺少
+`routing_statistics.json`（联合检查读全局统计）；补上该文件后用
+`native_joint.verify_routes` 复核为 passed（0 disconnected / 0 mixed）。
+这是实验工件问题，不是连通性失败。
+
+结论：landing patch 在同一路线下把 ethmac detailed WL 降 0.066%、vias
+降 0.097%，DRC 0、joint passed；幅度小但干净、方向确定。bp 的同路线
+A/B 排在 q detailed 批次结束后（同一 dual 方法）。
 bp（多 HBT 巨网，GR→DR 开销 5–10%）的 A/B 需要**同一条路线**的对照：
 首次尝试的 bp patch 臂 GR 路线与 B0 相差 HBT 17,689 vs 17,647，
 已停止以避免混入路线差异；将用“同一 GR 路线双 guide 输出（patch/无
