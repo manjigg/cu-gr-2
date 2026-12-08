@@ -8,6 +8,20 @@
 #endif
 
 namespace native3d {
+namespace {
+// Debug-only export of one real maze search task (the target die's cost
+// surface, tree sources, target pin access points and heuristic parameters).
+// The production routing decision never reads the exported file.
+struct ExportState {
+    bool init=false;
+    std::string dir;
+    int remaining=0,minPins=512,counter=0,skip=0;
+    int64_t minL1=0;
+};
+bool exportMazeTask(const RoutingGraph& graph,int net,const ResourceReadView* view,
+                    const std::vector<GRPoint>& sources,const std::vector<GRPoint>& targets,
+                    XY lo,XY hi,XY treeLow,XY treeHigh,bool bounded,int64_t nearestL1);
+}
 void MazeEffort::observe(const std::vector<Resource>& resources) {
     // Misra–Gries 有界热点计数仅用于选择相关线网，不能证明不可布通。
     for(auto id:resources) {
@@ -364,6 +378,9 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 if(xy[a]<std::min(lo[a],treeLow[a])-margin || xy[a]>std::max(hi[a],treeHigh[a])+margin) return false;
             return true;
         };
+        // Debug-only: export this search task (the production result is not
+        // changed; the export is off by default and limited by a budget).
+        exportMazeTask(graph,net,view,connected,targets,lo,hi,treeLow,treeHigh,bounded,nearestL1);
         const auto setupEnd=std::chrono::steady_clock::now();
         mazeSections.setup+=elapsed(selectEnd,setupEnd);
         using Item=std::tuple<double,double,GRPoint>;
@@ -540,6 +557,107 @@ Json mazeSectionProfile() {
     j["seeds"]=mazeSections.seeds;
     return j;
 }
+namespace {
+bool exportMazeTask(const RoutingGraph& graph,int net,const ResourceReadView* view,
+                    const std::vector<GRPoint>& sources,const std::vector<GRPoint>& targets,
+                    XY lo,XY hi,XY treeLow,XY treeHigh,bool bounded,int64_t nearestL1) {
+    static thread_local ExportState state;
+    const auto& cfg=graph.model.config;
+    if(!state.init) {
+        state.init=true;
+        state.dir=cfg.value("jdag_maze_export_dir",std::string());
+        state.remaining=cfg.value("jdag_maze_export_max",Json(0)).get<int>();
+        state.minPins=cfg.value("jdag_maze_export_min_pins",Json(512)).get<int>();
+        state.skip=cfg.value("jdag_maze_export_skip",Json(0)).get<int>();
+        state.minL1=cfg.value("jdag_maze_export_min_l1",Json(0)).get<int64_t>();
+    }
+    if(state.remaining<=0 || state.dir.empty()) return false;
+    if(int(graph.terminals(net).size())<state.minPins) return false;
+    if(nearestL1<state.minL1) return false;
+    if(state.skip>0) {--state.skip;return false;}
+    if(targets.empty()) return false;
+    const int die=targets.front().dieIdx;
+    for(const auto& t:targets) if(t.dieIdx!=die) return false;
+    const auto& grid=graph.model.dies[die]->grid;
+    const int W=int(grid.getSize(0)),H=int(grid.getSize(1)),L=int(grid.getNumLayers());
+    const int nGlobal=graph.model.dies[0]->grid.getNumLayers()+
+                      graph.model.dies[1]->grid.getNumLayers();
+    const int offset=die?int(graph.model.dies[0]->grid.getNumLayers()):0;
+    const int64_t margin=int64_t(graph.model.units)*12;
+    const double distancePrice=graph.minimumCostPerBondDbu();
+    std::vector<int> dirs(L);
+    for(int l=0;l<L;++l) dirs[l]=int(grid.getLayerDirection(l));
+    std::vector<float> wire(size_t(W)*H*L,1e30f),via(size_t(W)*H*std::max(0,L-1),1e30f);
+    std::vector<int64_t> centers(size_t(W)*H*2,0);
+    std::vector<unsigned char> mask(size_t(W)*H*L,0);
+    for(int y=0;y<H;++y) for(int x=0;x<W;++x) {
+        const auto center=graph.center(GRPoint(die,0,x,y));
+        centers[2*(size_t(y)*W+x)]=center[0];
+        centers[2*(size_t(y)*W+x)+1]=center[1];
+    }
+    auto inside=[&](GRPoint p) {
+        if(!bounded) return true;
+        const auto xy=graph.center(p);
+        for(int a:{0,1})
+            if(xy[a]<std::min(lo[a],treeLow[a])-margin || xy[a]>std::max(hi[a],treeHigh[a])+margin)
+                return false;
+        return true;
+    };
+    for(int l=0;l<L;++l) for(int y=0;y<H;++y) for(int x=0;x<W;++x) {
+        const GRPoint p(die,l,x,y);
+        const size_t idx=(size_t(l)*H+y)*W+x;
+        const bool in=inside(p);
+        mask[idx]=in?1:0;
+        if(!in) continue;
+        const int dir=dirs[l];
+        GRPoint q=p;q[dir]+=1;
+        if(q[dir]<int(grid.getSize(dir))) {
+            const double cost=graph.stepCost(net,Edge(p,q,GREdgeType::WIRE),view);
+            if(std::isfinite(cost)) wire[idx]=float(cost);
+        }
+        if(l+1<L) {
+            GRPoint r=p;r.layerIdx+=1;
+            const double cost=graph.stepCost(net,Edge(p,r,GREdgeType::VIA),view);
+            if(std::isfinite(cost)) via[(size_t(l)*H+y)*W+x]=float(cost);
+        }
+    }
+    std::vector<int> srcIds;
+    for(const auto& p:sources) if(p.dieIdx==die && p.layerIdx<L &&
+        p.x>=0 && p.x<W && p.y>=0 && p.y<H)
+        srcIds.insert(srcIds.end(),{p.layerIdx,p.x,p.y});
+    std::vector<int> tgtIds;
+    for(const auto& p:targets) tgtIds.insert(tgtIds.end(),{p.layerIdx,p.x,p.y});
+    char name[512];
+    std::snprintf(name,sizeof(name),"%s/task_%d_%d.bin",state.dir.c_str(),net,state.counter++);
+    FILE* f=std::fopen(name,"wb");
+    if(!f) return false;
+    const char magic[8]={'M','Z','T','A','S','K','2','\0'};
+    std::fwrite(magic,1,8,f);
+    int header[8]={W,H,L,die,offset,nGlobal,int(srcIds.size()/3),int(tgtIds.size()/3)};
+    std::fwrite(header,sizeof(int),8,f);
+    std::fwrite(&distancePrice,sizeof(double),1,f);
+    const int boundedInt=bounded?1:0;
+    std::fwrite(&boundedInt,sizeof(int),1,f);
+    std::fwrite(&margin,sizeof(int64_t),1,f);
+    int64_t box[8]={lo[0],lo[1],hi[0],hi[1],treeLow[0],treeLow[1],treeHigh[0],treeHigh[1]};
+    std::fwrite(box,sizeof(int64_t),8,f);
+    std::fwrite(dirs.data(),sizeof(int),L,f);
+    for(int i=0;i<nGlobal;++i) for(int j=0;j<nGlobal;++j) {
+        const double value=graph.layerDistance(i,j);
+        std::fwrite(&value,sizeof(double),1,f);
+    }
+    std::fwrite(wire.data(),sizeof(float),wire.size(),f);
+    std::fwrite(via.data(),sizeof(float),via.size(),f);
+    std::fwrite(centers.data(),sizeof(int64_t),centers.size(),f);
+    std::fwrite(mask.data(),1,mask.size(),f);
+    std::fwrite(srcIds.data(),sizeof(int),srcIds.size(),f);
+    std::fwrite(tgtIds.data(),sizeof(int),tgtIds.size(),f);
+    std::fclose(f);
+    --state.remaining;
+    return true;
+}
+}
+
 Routes SparseMaze::seed(int stride,bool allowDieDetour) const {
     Measured measured(Timing::Maze);
     if(stride<1) throw std::invalid_argument("Sparse pitch must be positive");
