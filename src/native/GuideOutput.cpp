@@ -19,6 +19,9 @@ struct GuideParams {
     double spare=0;
     bool edgeLog=true;
     bool hbtFootprint=false;
+    // Targeted patch around every HBT landing cell: add a (2k+1)^2 box on
+    // the landing layer and the layer below, leaving the GR route untouched.
+    int hbtLanding=0;
 };
 // Per-net output.  Everything below depends only on the net's route and the
 // immutable design/grid, so nets can be rendered in parallel and then written
@@ -88,6 +91,7 @@ void renderNet(const RoutingGraph& g,const Route& tree,int netId,const GuidePara
         pins[i].push_back({*hit});
         desc[i]["pins"].push_back({pin.original.pinIndex<0?"PIN":die.instance(pin.original.instanceIndex).getName(),die.pinName(pin.original)});
     }
+    std::vector<std::vector<GRPoint>> landingPoints(roots.size());
     for(const auto& edge:tree.edges) if(edge.type==GREdgeType::HBT) {
         const auto& s=g.sites.at(edge.site); out.sites.push_back(s.id);++out.assignments;
         out.hbt+=std::to_string(netId);out.hbt+='\t';out.hbt+=std::to_string(s.id);
@@ -108,6 +112,7 @@ void renderNet(const RoutingGraph& g,const Route& tree,int netId,const GuidePara
                 }
             }
             desc[i]["landings"].push_back(landing);pins[i].push_back({p});
+            landingPoints[i].push_back(p);
             out.hbt+='\t';out.hbt+=std::to_string(s.local[d][0]);out.hbt+='\t';out.hbt+=std::to_string(s.local[d][1]);
             out.hbt+='\t';out.hbt+=landing["layer"].get<std::string>();out.hbt+='\t';
             out.hbt+=desc[i]["name"].get<std::string>();
@@ -122,6 +127,21 @@ void renderNet(const RoutingGraph& g,const Route& tree,int netId,const GuidePara
         std::vector<std::pair<int,utils::BoxT<int>>> guides;
         GlobalRouter::componentGuides(grid,g.parameters(),local,guides,out.pinArea,out.wireArea);
         for(const auto& pin:pins[i]) for(auto p:pin) guides.emplace_back(p.layerIdx,utils::BoxT<int>(p.x,p.y));
+        if(gp.hbtLanding>0) {
+            // Detailed-aware HBT landing patch: give the detailed router room
+            // around the landing cell on the top metal and the layer below.
+            const int sx=int(grid.getSize(0)),sy=int(grid.getSize(1));
+            for(const GRPoint& point:landingPoints[i]) {
+                const int lowLayer=std::max(1,point.layerIdx-1);
+                for(int layer=point.layerIdx;layer>=lowLayer;--layer) {
+                    const int loX=std::max(0,point.x-gp.hbtLanding);
+                    const int hiX=std::min(sx-1,point.x+gp.hbtLanding);
+                    const int loY=std::max(0,point.y-gp.hbtLanding);
+                    const int hiY=std::min(sy-1,point.y+gp.hbtLanding);
+                    guides.emplace_back(layer,utils::BoxT<int>(loX,loY,hiX,hiY));
+                }
+            }
+        }
         if(gp.expand>0) {
             // Give the detailed router freedom around the global route,
             // but only into adjacent gcells whose track edges still have
@@ -196,6 +216,7 @@ Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const 
     // it; the guides, components and HBT assignment are unchanged.
     gp.edgeLog=g.model.config.value("enable_route_edges_log", true);
     gp.hbtFootprint=g.model.config.value("enable_hbt_footprint", false);
+    gp.hbtLanding=std::max(0,g.model.config.value("guide_hbt_landing_patch_gcells", Json(0)).get<int>());
     const int threads=std::max(1,g.model.config.value("guide_output_threads", Json(1)).get<int>());
     auto top=outputFile(dir,"top.guide"),bottom=outputFile(dir,"bottom.guide");
     auto hbt=outputFile(dir,"hbt_assignment.tsv"),components=outputFile(dir,"components.jsonl");

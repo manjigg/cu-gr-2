@@ -1,0 +1,58 @@
+# v4meeting 阶段 6（H7）：逐网 GR→DR 线长差距分析
+
+数据：B0 全局根 `result-3/paper4soon/gpu_final_half` + 详细根
+`result-3/paper4detail/gpu_final_half`。脚本
+`scripts/v4meeting/gr_dr_gap.py`；产物
+`result-3/v4meeting/detailed_gap/{<case>_gr_dr.csv,summary.md}`。
+
+方法：逐网解析两 die 的 `routed.def`（每段 Manhattan 长度，单位 2000
+DBU/µm；解析器与 `detail.json` 的 per-die 总和核对：ethmac WL 227,357.6
+vs 227,357.0、vias 114,423 精确），与 GR `route_edges.tsv` 的 wire_um、
+via/HBT 计数和 `components.jsonl` 的扇出按逻辑网 id 连接。
+
+## 1. 结果（B0）
+
+| case | 网数 | GR WL | DR WL | 总 gap | HBT=0 gap | HBT=1 gap | HBT≥2 gap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ethmac | 17,430 | 373,181.6 | 387,471.5 | **+3.83%** | −0.62% | **+7.16%** | +4.1~5.1% |
+| mor1kx | 38,928 | 1,269,272.9 | 1,313,834.7 | **+3.51%** | — | — | — |
+| bp | 191,703 | 4,240,460.4 | 4,323,871.1 | **+1.97%** | **−3.26%** | +4.92% | +4.7~10.6% |
+
+（mor1kx 的逐 HBT 分组在 summary.md；HBT=0 的网同样接近 0 或负。）
+
+按扇出（ethmac）：2–3 脚 **−1.83%**；4–8 脚 +5.75%；9–16 脚 +8.41%；
+17–32 +6.55%；33–64 +6.17%；65–128 +4.13%。
+
+## 2. 解释
+
+1. **DR 不是 uniformly 更差**：大量 2–3 脚单 Die 网被 TritonRoute 优化得
+   比 GR 更短（bp 单 Die 网合计 −3.26%）。GR→DR 的总差距是两类网抵消后的
+   净值。
+2. **真正的 detailed 开销集中在跨 Die/HBT 网**：HBT=1 的网 DR 比 GR 长
+   5–7%；多 HBT 巨网 5–10.6%。bp 的 HBT≥1 网 GR 合计约 2.58M µm，按 5–8%
+   估算 detailed 额外 ~13–20 万 µm，扣除单 Die 网的 −5.4 万后还剩 +8.3 万
+   （即观测到的 +83,410）。
+3. **多脚网同样显著**（4 脚以上 +4~8%），说明除了 HBT 着陆接口，分支/
+   引脚访问的 guide 形状也是来源。
+4. 因此全局 guide expansion（B0 已开 1 gcell）不是最优杠杆；应针对
+   **HBT 着陆单元 + 多脚分支的局部 guide** 做定向 patch。
+
+## 3. 下一步实验（H7 候选）
+
+1. 在 `GuideOutput` 增加默认关闭的 `guide_hbt_landing_patch_gcells`
+   （0=关）：对每个网的 HBT 着陆点，在着陆层（metal7）与下一层（metal6）
+   给着陆 cell 加 1–2 gcell 的 guide box；可选仅对跨 Die 网生效。该 patch
+   只改 guide 形状，不改 GR 路线/资源。
+2. A/B：ethmac/mor1kx 先做（跨 Die 开销占比高），详细布线验证
+   detailed WL/vias/DRC；若 WL 下降且 DRC 0，再扩到七案例。
+3. 若 landing patch 无效，则转向多脚分支的局部 guide（按分支节点 patch），
+   或检查 landing_half_width/pin access 的 detailed 行为。
+4. 所有 detailed-aware 代价/guide 改动必须独立开关 + 详细验证；不得把
+   GR−DR 的全部差距当作可优化空间。
+
+## 4. 注意事项
+
+- DR 的逐网 WL 包含引脚访问和 detailed 自身的优化；本分析只建立对应关系
+  和定位开销来源，不声称 gap 全部可回收。
+- 分解到 HBT=0/1/≥2 与扇出桶是**相关性**证据；landing patch 的因果性由
+  独立 A/B 验证。

@@ -124,6 +124,11 @@ public:
     void restrictHbt(int net, std::set<int> sites) { hbtAllow[net] = std::move(sites); }
     void clearHbtRestriction(int net) { hbtAllow.erase(net); }
     Resource hbtResource(int site) const {return siteId(site);}
+    // Probe mode: availability ignores other nets' HBT site occupancy (spacing
+    // and fixed-owner checks too).  Used only for the H4/H5 upper-bound probe;
+    // never commit a route produced under this mode.
+    void probeFreeSites(bool enabled) { hbtFreeProbe = enabled; }
+    bool probeFreeSites() const { return hbtFreeProbe; }
     // HBT pressure instrumentation (counter-only; no routing decision uses it).
     uint64_t hbtSiteChecks() const {return hbtChecks.load(std::memory_order_relaxed);}
     uint64_t hbtRejectOccupied() const {return hbtOccupied.load(std::memory_order_relaxed);}
@@ -180,6 +185,7 @@ private:
     }
     static const std::vector<int>* releasedSites(const ResourceReadView* view);
     mutable std::atomic<uint64_t> hbtChecks{0}, hbtOccupied{0}, hbtSpacing{0};
+    bool hbtFreeProbe = false;
     Occupancy used;
     // Dense mirror of `used` (wire/via ids in [0,2*volume), site ids above),
     // updated with the map at every mutation.  It removes a hash lookup and a

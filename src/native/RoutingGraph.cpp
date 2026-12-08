@@ -506,6 +506,12 @@ bool RoutingGraph::availableSites(const std::vector<int>& chosen,const std::vect
         if(view && view->provisional && std::binary_search(view->provisional->sites.begin(),view->provisional->sites.end(),id)) return true;
         return used.count(siteId(id)) && !(released && std::binary_search(released->begin(),released->end(),id));
     };
+    if(hbtFreeProbe) {
+        // Upper-bound probe: only the site's existence/transition legality is
+        // required; occupancy, spacing and fixed owners are ignored.
+        for(int id:chosen) if(!sites.count(id)) return false;
+        return true;
+    }
     for(int id:chosen) {
         hbtChecks.fetch_add(1,std::memory_order_relaxed);
         if(alreadyUsed(id)) {hbtOccupied.fetch_add(1,std::memory_order_relaxed);Profile::count(Event::HbtOccupied);return false;}

@@ -2275,6 +2275,77 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         }
     }
 
+    // H4/H5 candidate-space upper bound: ignore the HBT site occupancy of the
+    // other nets and ask the same joint DP for each net's best candidate.  No
+    // route is committed; the positive gain over the current route is an
+    // optimistic bound on any cross-net assignment/swap improvement inside this
+    // candidate space.  Wire/via congestion and final legality are unchanged.
+    {
+        const int probeNets = cfg.value("jdag_hbt_probe_nets", Json(0)).get<int>();
+        if (graph->overflowSquared() <= 1e-20 && probeNets > 0) {
+            const auto start = Clock::now();
+            const double budget = positive(cfg, "jdag_hbt_probe_seconds", 30.0);
+            Deadline deadline(budget);
+            std::vector<int> work;
+            for (int net : order) {
+                const auto& st = state[net];
+                if (st.prepared && !st.prepared->hbtSites().empty()) work.push_back(net);
+            }
+            std::stable_sort(work.begin(), work.end(), [&](int a, int b) {
+                return state[a].prepared->wirelength() >
+                       state[b].prepared->wirelength();
+            });
+            if (int(work.size()) > probeNets) work.resize(probeNets);
+            graph->probeFreeSites(true);
+            size_t solved = 0, improved = 0, failed = 0;
+            double currentSum = 0, bestSum = 0, maxGain = 0;
+            std::map<std::string, size_t> reasons;
+            Json rows = Json::array();
+            for (int net : work) {
+                if (deadline.expired()) break;
+                const double current = state[net].prepared->cost();
+                // The Stage-3 maze candidate space is the router's own; the
+                // joint-DP candidate space is empty under the final congestion
+                // view (probed separately and recorded as unavailable).
+                MazeCandidate candidate = computeMaze(net, deadline);
+                if (!candidate.solved || !candidate.prepared) {
+                    ++failed;
+                    ++reasons[candidate.reason.empty() ? "UNSOLVED" : candidate.reason];
+                    continue;
+                }
+                const double best = candidate.prepared->cost();
+                const double gain = current - best;
+                ++solved;
+                currentSum += current;
+                bestSum += std::min(current, best);
+                if (gain > 1e-9) ++improved;
+                maxGain = std::max(maxGain, gain);
+                if (rows.size() < 20) {
+                    std::vector<int> sites = candidate.prepared->hbtSites();
+                    std::sort(sites.begin(), sites.end());
+                    Json siteJson = Json::array();
+                    for (int id : sites) siteJson.push_back(id);
+                    rows.push_back(Json{{"net", net}, {"name", globalNetName(net)},
+                                        {"current_cost", current},
+                                        {"best_free_cost", best},
+                                        {"gain", gain},
+                                        {"free_sites", siteJson}});
+                }
+            }
+            graph->probeFreeSites(false);
+            Json reasonJson = Json::object();
+            for (const auto& item : reasons) reasonJson[item.first] = item.second;
+            report["hbt_probe"] = Json{
+                {"nets_considered", work.size()}, {"solved", solved},
+                {"failed", failed}, {"reasons", reasonJson},
+                {"improved", improved}, {"current_cost_sum", currentSum},
+                {"best_free_cost_sum", bestSum},
+                {"upper_bound_gain", currentSum - bestSum},
+                {"max_gain", maxGain}, {"seconds", secondsSince(start)},
+                {"rows", rows}};
+        }
+    }
+
     if (!best.empty()) {
         // Publish the best complete zero-overflow snapshot as one transaction.
         for (int net = 0; net < int(state.size()); ++net)
