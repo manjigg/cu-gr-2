@@ -3,6 +3,9 @@
 #include "JdagTypes.h"
 #include <algorithm>
 #include <queue>
+#ifdef HAVE_CUDA_SELECT
+#include "GpuSelect.h"
+#endif
 
 namespace native3d {
 void MazeEffort::observe(const std::vector<Resource>& resources) {
@@ -112,6 +115,18 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         return true;
     };
     addConnected(tree.root);
+#ifdef HAVE_CUDA_SELECT
+    // Optional GPU nearest-vertex scan.  The choice matches the CPU scan's
+    // Euclidean-nearest metric; the exact double score is still computed on
+    // the CPU from the returned vertex index.  Off by default and only for
+    // high-fanout nets; the CPU scan below remains the fallback.
+    thread_local GpuSelect gpuSelect;
+    const int gpuMinPins=std::max<int>(3,graph.model.config.value(
+        "jdag_maze_gpu_select_min_pins",Json(128)).get<int>());
+    const bool gpuOn=graph.model.config.value("jdag_maze_gpu_select",false) && gpuSelect.ok();
+    if(gpuOn) gpuSelect.resetTree();
+    std::vector<GpuSelectPoint> gpuTree;
+#endif
     // 同一轮接树遭遇组合占用冲突时，重新搜索另一条回溯分支。
     Edges excluded;
     RTree vertexIndex;
@@ -119,6 +134,9 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     auto indexVertex=[&](GRPoint p) {
         auto xy=graph.center(p);boostPoint q(xy[0],xy[1]);
         vertexIndex.insert({boostBox(q,q),int(indexPoints.size())});indexPoints.push_back(p);
+#ifdef HAVE_CUDA_SELECT
+        if(gpuOn) gpuTree.push_back({int64_t(xy[0]),int64_t(xy[1])});
+#endif
     };
     indexVertex(tree.root);
     const bool cached=(graph.jdagMode() || graph.model.config.value("routing_mode",std::string("exact"))=="fast") &&
@@ -170,7 +188,59 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         // nearest tree vertex of the chosen pin.
         int64_t nearestL1=0;
         const bool queued=pinBatch>1 && int(pins.size())>=pinBatchMinPins;
-        if(queued) {
+        bool usedGpu=false;
+#ifdef HAVE_CUDA_SELECT
+        if(gpuOn && !queued && pins.size()>2 && int(pins.size())>=gpuMinPins) {
+            static thread_local std::vector<GpuSelectPoint> activePoints;
+            static thread_local std::vector<int> activePin;
+            static thread_local std::vector<GRPoint> activeAccess;
+            static thread_local std::vector<int> nearestTree;
+            activePoints.clear();activePin.clear();activeAccess.clear();
+            for(int pi=0;pi<int(pins.size());++pi) {
+                const auto& pin=pins[pi];
+                if(std::any_of(pin.begin(),pin.end(),isConnected)) continue;
+                for(auto p:pin) {
+                    auto xy=graph.center(p);
+                    activePoints.push_back({int64_t(xy[0]),int64_t(xy[1])});
+                    activePin.push_back(pi);
+                    activeAccess.push_back(p);
+                }
+            }
+            if(!activePoints.empty() &&
+               gpuSelect.setPins(activePoints.data(),int(activePoints.size()))) {
+                nearestTree.resize(activePoints.size());
+                if(gpuSelect.query(gpuTree.data(),int(gpuTree.size()),nearestTree.data())) {
+                    int bestPin=-1;
+                    double bestScore=std::numeric_limits<double>::infinity();
+                    int64_t bestL1=0;
+                    size_t i=0;
+                    while(i<activePoints.size()) {
+                        const int pi=activePin[i];
+                        double pinScore=std::numeric_limits<double>::infinity();
+                        int64_t pinL1=0;
+                        for(;i<activePoints.size() && activePin[i]==pi;++i) {
+                            const int idx=nearestTree[i];
+                            if(idx<0) continue;
+                            const auto q=indexPoints[idx];
+                            const auto loc=graph.center(q);
+                            const int64_t l1=std::abs(loc[0]-activePoints[i].x)+
+                                std::abs(loc[1]-activePoints[i].y);
+                            const double score=l1*graph.minimumCostPerBondDbu()+
+                                graph.layerDistance(graph.stateIndex(q),graph.stateIndex(activeAccess[i]));
+                            if(score<pinScore) {pinScore=score;pinL1=l1;}
+                        }
+                        if(pinScore<bestScore) {bestScore=pinScore;bestPin=pi;bestL1=pinL1;}
+                    }
+                    if(bestPin>=0) {nextPin=&pins[bestPin];nearestL1=bestL1;usedGpu=true;}
+                }
+            }
+            // If the GPU failed, usedGpu stays false and the CPU R-tree scan
+            // below recomputes the same selection.
+        }
+#endif
+        if(usedGpu) {
+            targets.insert(targets.end(),nextPin->begin(),nextPin->end());
+        } else if(queued) {
             while(!pendingPins.empty() &&
                   std::any_of(pins[pendingPins.front().pin].begin(),
                               pins[pendingPins.front().pin].end(),isConnected))

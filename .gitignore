@@ -19,6 +19,7 @@ build-baseline-3d
 build-jdag
 build-new3d
 build-timeopt
+build-gpu
 result-3
 build-paper4
 tests/paper4/generated

@@ -41,6 +41,10 @@ find_package(Boost COMPONENTS system filesystem program_options serialization RE
 # Native dual-die F2F-JDAG support.  The object model snapshot used to import
 # each die in an isolated child process requires Boost.Serialization.
 option(CUGR_NATIVE_3D "Build the native dual-die F2F-JDAG router" ON)
+# Optional CUDA acceleration for the maze's nearest-pin scan.  Off by default:
+# the default route binary stays static and CPU-only.  The GPU build is
+# non-static and links the CUDA runtime.
+option(CUGR_GPU_SELECT "Build the optional CUDA nearest-pin selection" OFF)
 if(CUGR_NATIVE_3D)
     add_definitions(-DCUGR_NATIVE_3D)
     execute_process(COMMAND git rev-parse HEAD
@@ -105,7 +109,20 @@ include_directories(${PATH_CUGR})
 #################
 
 # TODO: set static under release mode only
-set_target_properties(route PROPERTIES LINK_FLAGS "-static -Wl,--whole-archive -rdynamic -lpthread -Wl,--no-whole-archive")
+if(CUGR_GPU_SELECT)
+    set_target_properties(route PROPERTIES LINK_FLAGS "-Wl,--whole-archive -rdynamic -lpthread -Wl,--no-whole-archive")
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 14)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    set(CMAKE_CUDA_ARCHITECTURES 80)
+    find_package(CUDAToolkit REQUIRED)
+    set_property(TARGET route PROPERTY CUDA_ARCHITECTURES 80)
+    target_sources(route PRIVATE native/GpuSelect.cu)
+    target_compile_definitions(route PRIVATE HAVE_CUDA_SELECT)
+    target_link_libraries(route PRIVATE CUDA::cudart)
+else()
+    set_target_properties(route PROPERTIES LINK_FLAGS "-static -Wl,--whole-archive -rdynamic -lpthread -Wl,--no-whole-archive")
+endif()
 
 # LEF/DEF
 target_link_libraries(route lef)
