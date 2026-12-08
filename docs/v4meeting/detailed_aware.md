@@ -56,3 +56,22 @@ via/HBT 计数和 `components.jsonl` 的扇出按逻辑网 id 连接。
   和定位开销来源，不声称 gap 全部可回收。
 - 分解到 HBT=0/1/≥2 与扇出桶是**相关性**证据；landing patch 的因果性由
   独立 A/B 验证。
+
+## 5. Landing patch A/B：ethmac 首个 detailed 正结果
+
+实现（默认关闭 `guide_hbt_landing_patch_gcells`，实验取 1）：对每个 HBT
+着陆点，在着陆层（metal7）与下一层（metal6）给着陆 cell 加
+(2k+1)×(2k+1) 的 guide box；GR 路线和 components 逐位不变（guide 每侧
++7,648 行 = 3,824 个 HBT × 2 层）。
+
+| ethmac detailed | B0（已验证） | landing patch 1 | 变化 |
+| --- | ---: | ---: | ---: |
+| detailed WL (µm) | 393,365 | **393,132** | **−233（−0.059%）** |
+| detailed vias | 210,263 | **210,029** | **−234（−0.111%）** |
+| DRC / joint / geometry | 0 / passed / passed | 0 / passed / passed | 通过 |
+
+解读：方向正确但幅度小，约收回 ethmac 跨 Die 开销（+11,088 µm）的 2%。
+GR 路线未变，差异只来自 guide 形状；同一 B0 manifest、同一工具链。
+下一步：mor1kx（跨 Die 开销占比更高）A/B 已启动；bp（多 HBT 巨网，
+GR→DR 开销 5–10%）在 q detailed 批次结束后跑。若 mor/bp 仍只有 ~0.1%
+量级，则 landing patch 作为小收益 F1 候选，不单独作为主创新。
