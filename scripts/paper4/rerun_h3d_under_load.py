@@ -73,6 +73,18 @@ def global_phase(suffix=""):
         fields = time_fields(tlog)
         outputs = [target / f"{case}{suffix}_{die}.guide" for die in ("top", "btm")]
         outputs += [target / f"{case}{suffix}_{die}_hbt.place.def" for die in ("top", "btm")]
+        # The released binary suffixes the guides with the output base but
+        # keeps the placed DEF names unsuffixed; preserve a suffixed copy so
+        # successive runs do not clobber each other's placed DEFs.
+        if suffix:
+            import os
+            for die in ("top", "btm"):
+                src = target / f"{case}_{die}_hbt.place.def"
+                dst = target / f"{case}{suffix}_{die}_hbt.place.def"
+                if src.is_file() and not dst.exists():
+                    os.link(src, dst)
+            outputs += [target / f"{case}{suffix}_{die}_hbt.place.def"
+                        for die in ("top", "btm")]
         ok = all(path.is_file() and path.stat().st_size > 0 for path in outputs)
         row = {
             "case": case, "exit": process.returncode,
