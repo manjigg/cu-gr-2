@@ -126,3 +126,10 @@ jpegencode 34.42、ariane 44.81、bp 80.83。
   `result-3/v4meeting/baseline/root_run2/`。
 
 正式对比一律以该重测 B0 为基线，不再跨历史分支拼接数字。
+
+**2026-12-09 更新（候选，不替换本基线）：** `v4time`（`81cba1b`）把
+`seed_seconds` 从 5 s 改为 0.5 s，已完成七案例详细验证：**175.394 s +
+12,170,094 / 5,646,320 / 61,827（7/7，DRC 0）**，相对 B0 时间 −10.4%、
+WL/vias/HBT 各低约 0.01%。在用户确认采用之前，B0 仍是冻结基线；候选
+数据与逐案例表见 `docs/v4meeting/runtime_v4time.md` §4 与
+`docs/paper4/branch_summary.md` §11。
