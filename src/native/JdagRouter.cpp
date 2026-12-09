@@ -1,6 +1,7 @@
 #include "JdagRouter.h"
 #include "FluteTopology.h"
 #include "GuideOutput.h"
+#include <ctime>
 #include "SparseMaze.h"
 #include "MedianRegion.h"
 #include "gr/PatternRoute.h"
@@ -40,6 +41,19 @@ struct Accumulator {
     Clock::time_point start = Clock::now();
     explicit Accumulator(double& value) : target(value) {}
     ~Accumulator() { target += secondsSince(start); }
+};
+
+double cpuSeconds() {
+    timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0.0;
+    return double(ts.tv_sec) + double(ts.tv_nsec) * 1e-9;
+}
+
+struct CpuAccumulator {
+    double& target;
+    double start = cpuSeconds();
+    explicit CpuAccumulator(double& value) : target(value) {}
+    ~CpuAccumulator() { target += cpuSeconds() - start; }
 };
 
 double positive(const Json& cfg, const char* key, double fallback) {
@@ -543,12 +557,25 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     double initializationSeconds = 0, dagBuildSeconds = 0, dpSeconds = 0,
            fluteSeconds = 0, traceSeconds = 0, validationSeconds = 0,
            commitSeconds = 0, mazeSeconds = 0, outputSeconds = 0;
+    // Profiling only: process CPU time and call counts per phase.  None of
+    // these values are read by any routing decision.
+    double initializationCpu = 0, stage1Cpu = 0, stage2Cpu = 0, stage3Cpu = 0,
+           patternCpu = 0, mazeCpu = 0, validationCpu = 0, commitCpu = 0,
+           outputCpu = 0, stage1Wall = 0, stage2Wall = 0, stage3Wall = 0,
+           patternWall = 0;
+    size_t attemptCalls = 0, stage1Attempts = 0, attemptMazeCalls = 0,
+           mazeReroutes = 0, validateCalls = 0, prepareCalls = 0,
+           commitCalls = 0, computeJointCalls = 0, patternAttempts = 0;
+    double saveBestWall = 0, saveBestCpu = 0, publishWall = 0, publishCpu = 0,
+           resultPrepWall = 0, resultPrepCpu = 0;
+    size_t saveBestCalls = 0;
     Counters counters;
     size_t mazeExpansions = 0;
 
     std::unique_ptr<RoutingGraph> graph;
     {
         Accumulator timer(initializationSeconds);
+        CpuAccumulator cpu(initializationCpu);
         graph.reset(new RoutingGraph(model));
     }
     for (const auto& site : graph->sites) {
@@ -701,6 +728,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     // Cross-die nets continue to use the portal-embedded DAG and joint DP.
     if (localPatternSeconds > 0) {
         const auto start = Clock::now();
+        const double patternCpuStart = cpuSeconds();
         Deadline deadline(localPatternSeconds);
         size_t committed = 0, failed = 0;
         for (int net : order) {
@@ -768,12 +796,17 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         report["local_pattern_seconds"] = secondsSince(start);
         report["local_pattern_committed"] = committed;
         report["local_pattern_failed"] = failed;
+        patternWall = secondsSince(start);
+        patternCpu += cpuSeconds() - patternCpuStart;
+        patternAttempts = committed + failed;
     }
 
     // Attempt one net.  Stage 1 commits a new route; later stages use a
     // transaction and accept only a lexicographic quality improvement.
     auto attempt = [&](int net, unsigned expansion, size_t width, const Deadline& parent,
                        int stage, bool allowReplace) -> bool {
+        ++attemptCalls;
+        if (stage == 1) ++stage1Attempts;
         const int pinCount = int(graph->terminals(net).size());
         const double netLimit = pinCount >= config.largeNetPins
             ? config.largeNetSeconds : config.netSeconds;
@@ -824,6 +857,9 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             PreparedRoute prepared;
             {
                 Accumulator timer(validationSeconds);
+                CpuAccumulator cpu(validationCpu);
+                ++validateCalls;
+                ++prepareCalls;
                 graph->validate(net, solution.route, &view);
                 prepared = graph->prepareRoute(net, solution.route);
             }
@@ -837,6 +873,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             }
             {
                 Accumulator timer(commitSeconds);
+                CpuAccumulator cpu(commitCpu);
+                ++commitCalls;
                 bool committed = false;
                 if (current.prepared) committed = graph->replacePrepared(net, prepared);
                 else committed = (graph->commitPrepared(net, prepared), true);
@@ -873,16 +911,19 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     };
 
     auto mazeAttempt = [&](int net, const Deadline& parent) -> bool {
+        ++attemptMazeCalls;
         const int pinCount = int(graph->terminals(net).size());
         const double netLimit = pinCount >= config.largeNetPins
             ? config.mazeLargeNetSeconds : mazeNetSeconds;
         Deadline limit(parent, netLimit);
         auto& current = state[net];
+        if (current.prepared) ++mazeReroutes;
         try {
             const auto view = graph->readView(net);
             Routes routes;
             {
                 Accumulator timer(mazeSeconds);
+                CpuAccumulator cpu(mazeCpu);
                 ++counters.stage3Attempts;
                 MazeEffort effort;
                 SparseMaze maze(*graph, net, limit, &view, &effort);
@@ -898,6 +939,9 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             PreparedRoute prepared;
             {
                 Accumulator timer(validationSeconds);
+                CpuAccumulator cpu(validationCpu);
+                ++validateCalls;
+                ++prepareCalls;
                 graph->validate(net, candidate, &view);
                 prepared = graph->prepareRoute(net, candidate);
             }
@@ -908,9 +952,13 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                     (std::abs(deltaOverflow) <= 1e-12 && deltaCost < -1e-9);
                 if (!better) return false;
                 Accumulator timer(commitSeconds);
+                CpuAccumulator cpu(commitCpu);
+                ++commitCalls;
                 if (!graph->replacePrepared(net, prepared)) return false;
             } else {
                 Accumulator timer(commitSeconds);
+                CpuAccumulator cpu(commitCpu);
+                ++commitCalls;
                 graph->commitPrepared(net, prepared);
             }
             current.route = std::move(candidate);
@@ -936,6 +984,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                             const Deadline& parent,
                             const std::set<int>* forcedSites = nullptr,
                             bool allowPrepared = false) -> JointCandidate {
+        ++computeJointCalls;
         JointCandidate candidate;
         if (state[net].prepared && !allowPrepared) {
             candidate.reason = "ALREADY_ROUTED";
@@ -1065,6 +1114,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     report["stages"] = Json::array();
     {
         const auto start = Clock::now();
+        const double stage1CpuStart = cpuSeconds();
         Deadline deadline(seedSeconds);
         size_t processed = 0;
         if (threadCount == 1) {
@@ -1121,12 +1171,17 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 }
             }
         }
+        stage1Wall = secondsSince(start);
+        stage1Cpu += cpuSeconds() - stage1CpuStart;
         report["stages"].push_back({{"stage", 1}, {"seconds", secondsSince(start)},
             {"processed", processed}, {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
     }
 
     std::vector<NetState> best;
     auto saveBest = [&]() {
+        Accumulator timer(saveBestWall);
+        CpuAccumulator cpu(saveBestCpu);
+        ++saveBestCalls;
         const auto q = qualityOf(*graph, state);
         if (q.unrouted || q.overflow > 1e-20) return;
         best = state;
@@ -1136,6 +1191,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     // Stage 2: portal-aware DAG augmentation and transactional rerouting.
     {
         const auto start = Clock::now();
+        const double stage2CpuStart = cpuSeconds();
         Deadline deadline(stage2Seconds);
         size_t processed = 0;
         for (unsigned round = 0; round < config.stage2Rounds && !deadline.expired(); ++round) {
@@ -1156,6 +1212,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             saveBest();
             if (!changed) break;
         }
+        stage2Wall = secondsSince(start);
+        stage2Cpu += cpuSeconds() - stage2CpuStart;
         report["stages"].push_back({{"stage", 2}, {"seconds", secondsSince(start)},
             {"processed", processed}, {"attempts", counters.stage2Attempts},
             {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
@@ -1875,6 +1933,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     // Stage 3: native three-dimensional sparse maze under strict capacity.
     {
         const auto start = Clock::now();
+        const double stage3CpuStart = cpuSeconds();
         Deadline deadline(stage3Seconds);
         graph->capacityPolicy(CapacityPolicy::JDAGFinalStrict);
         const std::string stage3Order = cfg.value("jdag_stage3_order", std::string("default"));
@@ -2005,6 +2064,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                                   {"attempts", bucketAttempts[b]},
                                   {"seconds", bucketSeconds[b]}});
         report["stage3_pin_buckets"] = pinBuckets;
+        stage3Wall = secondsSince(start);
+        stage3Cpu += cpuSeconds() - stage3CpuStart;
         report["stages"].push_back({{"stage", 3}, {"seconds", secondsSince(start)},
             {"processed", processed}, {"attempts", counters.stage3Attempts},
             {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
@@ -2348,6 +2409,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
 
     if (!best.empty()) {
         // Publish the best complete zero-overflow snapshot as one transaction.
+        Accumulator timer(publishWall);
+        CpuAccumulator cpu(publishCpu);
         for (int net = 0; net < int(state.size()); ++net)
             if (state[net].prepared) graph->release(net);
         for (int net = 0; net < int(best.size()); ++net) {
@@ -2360,6 +2423,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     // wall is captured separately.  Serial mode keeps the historical sum for
     // bit-compatible reporting with the frozen single-thread artifacts.
     const double routingWallSeconds = secondsSince(wallStart);
+    const auto resultPrepWallStart = Clock::now();
+    const double resultPrepCpuStart = cpuSeconds();
     const auto quality = qualityOf(*graph, state);
     Routes routes;
     routes.reserve(state.size());
@@ -2389,9 +2454,12 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     }
     usedHbt = usedSites.size();
 
+    resultPrepWall = secondsSince(resultPrepWallStart);
+    resultPrepCpu = cpuSeconds() - resultPrepCpuStart;
     Json metrics;
     {
         Accumulator timer(outputSeconds);
+        CpuAccumulator cpu(outputCpu);
         metrics = writeSolution(*graph, routes, output, &routed);
         // Same-route control for the HBT landing patch: render the unpatched
         // guides from the identical route into output/nopatch, so the
@@ -2648,6 +2716,32 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             file << net << '\t' << state[net].method << '\t' << state[net].reason
                  << '\t' << state[net].proxy << '\n';
     }
+    report["profile"] = Json{
+        {"initialization", {{"wall", initializationSeconds}, {"cpu", initializationCpu}}},
+        {"stage1", {{"wall", stage1Wall}, {"cpu", stage1Cpu},
+                    {"attempts", stage1Attempts}, {"calls", attemptCalls}}},
+        {"stage2", {{"wall", stage2Wall}, {"cpu", stage2Cpu}}},
+        {"stage3", {{"wall", stage3Wall}, {"cpu", stage3Cpu},
+                    {"attempts", counters.stage3Attempts},
+                    {"maze_calls", attemptMazeCalls}, {"reroutes", mazeReroutes}}},
+        {"maze", {{"wall", mazeSeconds}, {"cpu", mazeCpu},
+                  {"expansions", mazeExpansions}}},
+        {"validation", {{"wall", validationSeconds}, {"cpu", validationCpu},
+                        {"calls", validateCalls}}},
+        {"commit", {{"wall", commitSeconds}, {"cpu", commitCpu}, {"calls", commitCalls}}},
+        {"pattern", {{"wall", patternWall}, {"cpu", patternCpu},
+                     {"attempts", patternAttempts}}},
+        {"save_best", {{"wall", saveBestWall}, {"cpu", saveBestCpu},
+                       {"calls", saveBestCalls}}},
+        {"publish", {{"wall", publishWall}, {"cpu", publishCpu}}},
+        {"result_prep", {{"wall", resultPrepWall}, {"cpu", resultPrepCpu}}},
+        {"output", {{"wall", outputSeconds}, {"cpu", outputCpu}}},
+        {"total", {{"wall", processWall}, {"cpu", cpuSeconds()},
+                   {"routing_wall", routingWallSeconds}, {"threads", threadCount}}},
+        {"calls", {{"attempt", attemptCalls}, {"computeJoint", computeJointCalls},
+                   {"mazeAttempt", attemptMazeCalls}, {"validate", validateCalls},
+                   {"prepare", prepareCalls}, {"commit", commitCalls}}}
+    };
     {
         std::ofstream file(output + "/routing_statistics.json");
         file << report.dump(2) << '\n';

@@ -1,0 +1,40 @@
+case,phase,wall,cpu,extra
+jpegencode,initialization,1.089389973,1.089415055,{}
+jpegencode,stage1,5.000299428,5.000195867,"{""attempts"": 328, ""calls"": 328}"
+jpegencode,stage2,9.43e-07,9.50999999638213e-07,{}
+jpegencode,stage3,31.1623983,31.102073844,"{""attempts"": 205594, ""maze_calls"": 205594, ""reroutes"": 0}"
+jpegencode,maze,19.841842356,19.7060300150007,"{""expansions"": 5932202}"
+jpegencode,validation,3.33747998900001,3.26481753399995,"{""calls"": 205921}"
+jpegencode,commit,3.237997628,3.16893629799945,"{""calls"": 205921}"
+jpegencode,pattern,0.0,0.0,"{""attempts"": 0}"
+jpegencode,save_best,0.737000674,0.737029697000005,"{""calls"": 3}"
+jpegencode,publish,4.637152947,4.637289215,{}
+jpegencode,result_prep,0.526166157,0.526186987999999,{}
+jpegencode,output,4.63886157,21.194631377,{}
+jpegencode,total,47.627448257,65.329518668,"{""routing_wall"": 42.462413654, ""threads"": 1}"
+ariane,initialization,1.248232938,1.248081871,{}
+ariane,stage1,5.001723295,5.001709807,"{""attempts"": 393, ""calls"": 393}"
+ariane,stage2,9.19e-07,8.44999999749518e-07,{}
+ariane,stage3,43.830640307,43.814415301,"{""attempts"": 156734, ""maze_calls"": 156734, ""reroutes"": 0}"
+ariane,maze,32.234156707,32.1540761250002,"{""expansions"": 8702273}"
+ariane,validation,3.49799925000001,3.43821401900095,"{""calls"": 157126}"
+ariane,commit,3.18068541699999,3.125673756,"{""calls"": 157126}"
+ariane,pattern,0.0,0.0,"{""attempts"": 0}"
+ariane,save_best,0.729055639,0.729421960000009,"{""calls"": 3}"
+ariane,publish,4.897972677,4.900157249,{}
+ariane,result_prep,0.599336181,0.599274483999999,{}
+ariane,output,6.141898167,22.397240532,{}
+ariane,total,62.257952469,79.727635799,"{""routing_wall"": 55.516710002, ""threads"": 1}"
+bp,initialization,1.370956544,1.370787668,{}
+bp,stage1,5.007117043,5.006722947,"{""attempts"": 162, ""calls"": 162}"
+bp,stage2,1.01e-06,8.74000001260811e-07,{}
+bp,stage3,76.292340477,76.296275992,"{""attempts"": 3543, ""maze_calls"": 3543, ""reroutes"": 42}"
+bp,maze,59.612682418,59.608072212,"{""expansions"": 21455156}"
+bp,validation,5.07857137,5.07681945399999,"{""calls"": 3704}"
+bp,commit,4.51574409000001,4.51492797299998,"{""calls"": 3704}"
+bp,pattern,8.571863512,8.571463134,"{""attempts"": 261914}"
+bp,save_best,1.579714426,1.578367753,"{""calls"": 4}"
+bp,publish,12.015595346,12.021054546,{}
+bp,result_prep,0.845452978,0.845990005000004,{}
+bp,output,9.869722465,29.812995872,{}
+bp,total,115.278820838,136.831022899,"{""routing_wall"": 104.563638406, ""threads"": 1}"
