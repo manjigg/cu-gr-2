@@ -35,25 +35,25 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def summarize():
+def summarize(suffix=""):
     records = []
     for benchmark in BENCHMARKS:
         for die in ("top", "btm"):
-            path = OUTPUT / benchmark / die / "result.json"
+            path = OUTPUT / f"{benchmark}{suffix}" / die / "result.json"
             if path.exists():
                 records.append(json.loads(path.read_text()))
-    temporary = OUTPUT / "summary.csv.tmp"
+    temporary = OUTPUT / f"summary{suffix}.csv.tmp"
     with temporary.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=FIELDS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(records)
-    temporary.replace(OUTPUT / "summary.csv")
-    write_json(OUTPUT / "status.json", {"updated_at": timestamp(), "cases": records})
+    temporary.replace(OUTPUT / f"summary{suffix}.csv")
+    write_json(OUTPUT / f"status{suffix}.json", {"updated_at": timestamp(), "cases": records})
     benchmark_fields = (
         "benchmark", "completed_dies", "drc_count", "wire_length_um", "via_count",
         "sum_wall_seconds",
     )
-    temporary = OUTPUT / "benchmark_summary.csv.tmp"
+    temporary = OUTPUT / f"benchmark_summary{suffix}.csv.tmp"
     with temporary.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=benchmark_fields)
         writer.writeheader()
@@ -67,11 +67,11 @@ def summarize():
                         row[key] = sum(record[key] for record in completed)
                 row["sum_wall_seconds"] = round(sum(record["wall_seconds"] for record in completed), 2)
             writer.writerow(row)
-    temporary.replace(OUTPUT / "benchmark_summary.csv")
+    temporary.replace(OUTPUT / f"benchmark_summary{suffix}.csv")
 
 
 def run_case(benchmark, die, args):
-    directory = OUTPUT / benchmark / die
+    directory = OUTPUT / f"{benchmark}{args.suffix}" / die
     directory.mkdir(parents=True, exist_ok=True)
     result_path = directory / "result.json"
     if args.resume and result_path.exists():
@@ -91,8 +91,8 @@ def run_case(benchmark, die, args):
     config = json.loads(config_path.read_text())
     lef = (ROOT / "install" / "bin" / config["lef"]).resolve()
     inputs = Path("/home/wanghh/h3d/cu-gr-2/results_zyx_h3d/global") / benchmark
-    source_def = inputs / f"{benchmark}_{die}_hbt.place.def"
-    guide = inputs / f"{benchmark}_{die}.guide"
+    source_def = inputs / f"{benchmark}{args.suffix}_{die}_hbt.place.def"
+    guide = inputs / f"{benchmark}{args.suffix}_{die}.guide"
     command = [
         "/usr/bin/time", "-f",
         "wall_seconds=%e\nuser_seconds=%U\nsystem_seconds=%S\nmax_rss_kb=%M\nexit_code=%x",
@@ -176,6 +176,7 @@ def main():
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--resume", action="store_true", help="Skip cases already completed")
+    parser.add_argument("--suffix", default="", help="suffix for inputs/outputs (e.g. 2)")
     args = parser.parse_args()
     if args.jobs < 1 or args.threads < 1:
         parser.error("--jobs and --threads must be positive")
@@ -184,7 +185,7 @@ def main():
         parser.error(f"OpenROAD is not executable: {args.openroad}")
     OUTPUT.mkdir(parents=True, exist_ok=True)
     version = subprocess.run([args.openroad, "-version"], capture_output=True, text=True, check=True)
-    write_json(OUTPUT / "run_manifest.json", {
+    write_json(OUTPUT / f"run_manifest{args.suffix}.json", {
         "started_at": timestamp(), "openroad": args.openroad,
         "openroad_version": version.stdout.strip(), "threads_per_job": args.threads,
         "parallel_jobs": args.jobs, "benchmarks": args.benchmarks, "dies": args.dies,
@@ -199,7 +200,7 @@ def main():
         for future in concurrent.futures.as_completed(futures):
             record = future.result()
             failed |= record["status"] != "completed"
-            summarize()
+            summarize(args.suffix)
     return 1 if failed else 0
 
 

@@ -13,6 +13,7 @@ cu-gr-2/results_zyx_h3d/detailed/.
 
 No file outside cu-gr-2/results_zyx_h3d/ is modified.
 """
+import argparse
 import json
 import re
 import subprocess
@@ -44,7 +45,7 @@ def router_elapsed(log_path):
     return float(matches[-1]) if matches else None
 
 
-def global_phase():
+def global_phase(suffix=""):
     (OUT / "global").mkdir(parents=True, exist_ok=True)
     (OUT / "configs").mkdir(parents=True, exist_ok=True)
     rows = []
@@ -56,22 +57,22 @@ def global_phase():
             "lef": str(ZYX / "install" / "benchmarks" / Path(config["lef"]).name),
             "bdef": str(ZYX / "install" / "benchmarks" / case / Path(config["bdef"]).name),
             "tdef": str(ZYX / "install" / "benchmarks" / case / Path(config["tdef"]).name),
-            "output": str(target / f"{case}.guide"),
+            "output": str(target / f"{case}{suffix}.guide"),
         }
-        (OUT / "configs" / f"{case}.json").write_text(json.dumps(new, indent=1) + "\n")
-        tlog = target / "time.log"
-        rlog = target / "run.log"
+        (OUT / "configs" / f"{case}{suffix}.json").write_text(json.dumps(new, indent=1) + "\n")
+        tlog = target / f"time{suffix}.log"
+        rlog = target / f"run{suffix}.log"
         started = time.monotonic()
         with rlog.open("w") as log:
             process = subprocess.run(
                 ["/usr/bin/time", "-f",
                  "wall=%e\nuser=%U\nsys=%S\nmaxrss=%M\nexit=%x", "-o", str(tlog),
-                 str(BIN / "route"), "--config", str(OUT / "configs" / f"{case}.json")],
+                 str(BIN / "route"), "--config", str(OUT / "configs" / f"{case}{suffix}.json")],
                 cwd=str(BIN), stdout=log, stderr=subprocess.STDOUT, check=False)
         wall_python = time.monotonic() - started
         fields = time_fields(tlog)
-        outputs = [target / f"{case}_{die}.guide" for die in ("top", "btm")]
-        outputs += [target / f"{case}_{die}_hbt.place.def" for die in ("top", "btm")]
+        outputs = [target / f"{case}{suffix}_{die}.guide" for die in ("top", "btm")]
+        outputs += [target / f"{case}{suffix}_{die}_hbt.place.def" for die in ("top", "btm")]
         ok = all(path.is_file() and path.stat().st_size > 0 for path in outputs)
         row = {
             "case": case, "exit": process.returncode,
@@ -85,13 +86,13 @@ def global_phase():
         rows.append(row)
         print("GR", json.dumps(row), flush=True)
     total = sum(r["router_elapsed_s"] or 0 for r in rows)
-    with (OUT / "global" / "summary.csv").open("w") as stream:
+    with (OUT / "global" / f"summary{suffix}.csv").open("w") as stream:
         stream.write("case,exit,wall_s,user_s,sys_s,maxrss_kb,router_elapsed_s,outputs_ok\n")
         for r in rows:
             stream.write(",".join(str(r[k]) for k in
                                   ("case", "exit", "wall_s", "user_s", "sys_s",
                                    "maxrss_kb", "router_elapsed_s", "outputs_ok")) + "\n")
-    (OUT / "global" / "total.json").write_text(json.dumps(
+    (OUT / "global" / f"total{suffix}.json").write_text(json.dumps(
         {"router_elapsed_total_s": total,
          "wall_total_s": sum(r["wall_s"] for r in rows),
          "note": "idle reproduction: router total 86.39 s; this run is under load"},
@@ -102,19 +103,23 @@ def global_phase():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suffix", default="", help="suffix for outputs (e.g. 2)")
+    args = parser.parse_args()
+    suffix = args.suffix
     (OUT / "logs").mkdir(parents=True, exist_ok=True)
     print("PHASE 1: global routing (released H3D binary, under load)", flush=True)
-    ok = global_phase()
+    ok = global_phase(suffix)
     if not ok:
         print("GR phase had failures; detailed routing still attempted where inputs exist",
               flush=True)
-    (OUT / "run.pid").write_text(str(__import__("os").getpid()) + "\n")
+    (OUT / f"run{suffix}.pid").write_text(str(__import__("os").getpid()) + "\n")
     print("PHASE 2: detailed routing (authors' OpenROAD flow)", flush=True)
     detailed = ROOT / "scripts" / "paper4" / "rerun_h3d_detailed.py"
     process = subprocess.run(
         [sys.executable, str(detailed),
          "--openroad", "/home/wanghh/h3d/OpenROAD/bazel-bin/openroad",
-         "--jobs", "4", "--threads", "8"],
+         "--jobs", "4", "--threads", "8", "--suffix", suffix],
         cwd=str(ROOT), check=False)
     print("DETAILED exit", process.returncode, flush=True)
     return 0 if ok and process.returncode == 0 else 1
