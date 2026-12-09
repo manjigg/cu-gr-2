@@ -19,6 +19,7 @@ import time
 ROOT = Path("/home/wanghh/h3d/h3d_zyx")
 BENCHMARKS = ("tinyRocket", "aes", "ariane", "bp", "ethmac", "jpegencode", "mor1kx")
 OUTPUT = Path("/home/wanghh/h3d/cu-gr-2/results_zyx_h3d/detailed")
+GLOBAL = Path("/home/wanghh/h3d/cu-gr-2/results_zyx_h3d/global")
 FIELDS = (
     "benchmark", "die", "status", "drc_count", "wire_length_um", "via_count",
     "dr_seconds", "wall_seconds", "max_rss_kb", "exit_code", "error",
@@ -33,6 +34,15 @@ def write_json(path, value):
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
     temporary.replace(path)
+
+
+def hbt_used(benchmark, suffix=""):
+    """HBT count used by the GR phase, printed in the released router log."""
+    log = GLOBAL / benchmark / f"run{suffix}.log"
+    if not log.is_file():
+        return None
+    values = re.findall(r"num used HBT:\s*(\d+)", log.read_text())
+    return int(values[-1]) if values else None
 
 
 def summarize(suffix=""):
@@ -51,7 +61,7 @@ def summarize(suffix=""):
     write_json(OUTPUT / f"status{suffix}.json", {"updated_at": timestamp(), "cases": records})
     benchmark_fields = (
         "benchmark", "completed_dies", "drc_count", "wire_length_um", "via_count",
-        "sum_wall_seconds",
+        "hbt_count", "sum_wall_seconds",
     )
     temporary = OUTPUT / f"benchmark_summary{suffix}.csv.tmp"
     with temporary.open("w", newline="") as stream:
@@ -66,6 +76,7 @@ def summarize(suffix=""):
                     if all(key in record for record in completed):
                         row[key] = sum(record[key] for record in completed)
                 row["sum_wall_seconds"] = round(sum(record["wall_seconds"] for record in completed), 2)
+            row["hbt_count"] = hbt_used(benchmark, suffix)
             writer.writerow(row)
     temporary.replace(OUTPUT / f"benchmark_summary{suffix}.csv")
 
