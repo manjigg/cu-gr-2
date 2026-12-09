@@ -112,9 +112,17 @@ jpegencode 34.42、ariane 44.81、bp 80.83。
   process wall，不影响该 RT 指标；此前把 guide 并行折算进 total 的说法
   需按此口径修正。
 - detailed 12,170,653 仍来自 05:12 那次运行的 guide；本次重测的 guide 与
-  它只在 wall-clock 等长路径的个别网上有噪声级差异（配置相同）。正式
-  发布时如需严格一致，可对中位数所在运行的 guide 重做一次 detailed
-  （约 5 h）。
-- 数据：`result-3/v4meeting/baseline/run{1,2,3}_<case>/`。
+  它只在 wall-clock 等长路径的个别网上有噪声级差异（配置相同）。
+- **195.83 s（run2）的同一版本 detailed 验证已完成**：详细根
+  `result-3/v4meetingdetail/b0_idle_run2`，七案例
+  WL **12,170,909**、vias **5,647,110**、HBT 61,835，DRC 0、
+  joint passed、geometry passed、provenance 通过，7/7；与 05:12 运行的
+  detailed（12,170,653 / 5,647,160）差 +256 µm（+0.002%）/ −50 vias
+  （−0.001%），质量逐位等价。per-case 数据见
+  `result-3/v4meeting/baseline/root_run2/summary_h3d_files.json`；
+  RT/H3D 均值 1.846。**论文可直接采用这对自洽数：195.83 s +
+  12,170,909 / 5,647,110 / 61,835。**
+- 数据：`result-3/v4meeting/baseline/run{1,2,3}_<case>/` 与
+  `result-3/v4meeting/baseline/root_run2/`。
 
 正式对比一律以该重测 B0 为基线，不再跨历史分支拼接数字。
