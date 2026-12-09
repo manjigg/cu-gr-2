@@ -103,9 +103,20 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         lines[d][a].erase(std::unique(lines[d][a].begin(),lines[d][a].end()),
                           lines[d][a].end());
     }
+    // Dense membership for the static stride/pin lines of this grow call.
+    // The line sets are fixed before the search, so a byte lookup replaces a
+    // binary search per neighbor without changing membership.
+    std::vector<uint8_t> lineFlags[2][2];
+    for(int d=0;d<2;++d) for(int a=0;a<2;++a) {
+        const int size=graph.model.dies[d]->grid.getSize(a);
+        lineFlags[d][a].assign(size_t(std::max(0,size)),0);
+        for(int position:lines[d][a])
+            if(position>=0 && position<size) lineFlags[d][a][size_t(position)]=1;
+    }
     auto onLine=[&](int die,int axis,int position) {
-        return std::binary_search(lines[die][axis].begin(),lines[die][axis].end(),position) ||
-            ((cross||allowDieDetour) && graph.landingLine(die,axis,position));
+        const auto& flags=lineFlags[die][axis];
+        if(position>=0 && size_t(position)<flags.size() && flags[size_t(position)]) return true;
+        return (cross||allowDieDetour) && graph.landingLine(die,axis,position);
     };
     thread_local std::vector<uint32_t> connectedFlags;
     thread_local uint32_t connectedGeneration=0;
