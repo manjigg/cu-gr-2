@@ -569,6 +569,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     double saveBestWall = 0, saveBestCpu = 0, publishWall = 0, publishCpu = 0,
            resultPrepWall = 0, resultPrepCpu = 0;
     size_t saveBestCalls = 0;
+    size_t publishSkipped = 0;
     Counters counters;
     size_t mazeExpansions = 0;
 
@@ -2409,13 +2410,28 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
 
     if (!best.empty()) {
         // Publish the best complete zero-overflow snapshot as one transaction.
-        Accumulator timer(publishWall);
-        CpuAccumulator cpu(publishCpu);
-        for (int net = 0; net < int(state.size()); ++net)
-            if (state[net].prepared) graph->release(net);
-        for (int net = 0; net < int(best.size()); ++net) {
-            state[net] = best[net];
-            if (state[net].prepared) graph->commitPrepared(net, state[net].prepared);
+        // If every committed route is already the same shared PreparedRoute
+        // object as the snapshot, the ledger already holds exactly that
+        // solution and the release/re-commit is a pure no-op; skip it.  This
+        // does not change the published routes or resource state.
+        bool sameAsBest = best.size() == state.size();
+        if (sameAsBest)
+            for (size_t net = 0; net < state.size(); ++net)
+                if (state[net].prepared != best[net].prepared) {
+                    sameAsBest = false;
+                    break;
+                }
+        if (sameAsBest) {
+            ++publishSkipped;
+        } else {
+            Accumulator timer(publishWall);
+            CpuAccumulator cpu(publishCpu);
+            for (int net = 0; net < int(state.size()); ++net)
+                if (state[net].prepared) graph->release(net);
+            for (int net = 0; net < int(best.size()); ++net) {
+                state[net] = best[net];
+                if (state[net].prepared) graph->commitPrepared(net, state[net].prepared);
+            }
         }
     }
 
@@ -2733,7 +2749,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                      {"attempts", patternAttempts}}},
         {"save_best", {{"wall", saveBestWall}, {"cpu", saveBestCpu},
                        {"calls", saveBestCalls}}},
-        {"publish", {{"wall", publishWall}, {"cpu", publishCpu}}},
+        {"publish", {{"wall", publishWall}, {"cpu", publishCpu},
+                     {"skipped", publishSkipped}}},
         {"result_prep", {{"wall", resultPrepWall}, {"cpu", resultPrepCpu}}},
         {"output", {{"wall", outputSeconds}, {"cpu", outputCpu}}},
         {"total", {{"wall", processWall}, {"cpu", cpuSeconds()},
