@@ -8,6 +8,7 @@ tags
 results-2
 results-3
 results_h3d
+# H3D 重跑结果
 results_zyx_h3d
 detail-routing-2
 detail-routing-3
@@ -27,9 +28,12 @@ tests/paper4/generated
 tests/paper4/__pycache__
 # local probe and generated artifacts (not source)
 .claude_probe
+# 测试生成数据
 tests/v4meeting/generated/
+# 剖析原始输出（rerun 1.3G、bp 560M…）
 profiling/*/
+# 旧中间表
 profiling/phase_idle.csv
-# GPU probe binaries (keep the .cu sources)
+# GPU probe binaries (keep the .cu sources) GPU probe 二进制（约 800K×9）
 experiments/gpu_maze_probe/gpu_*
 !experiments/gpu_maze_probe/*.cu
