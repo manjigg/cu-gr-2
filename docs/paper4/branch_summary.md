@@ -683,3 +683,35 @@ python3 scripts/paper4/verify_final_provenance.py <global_root> <detail_root>
 结论：seed=0.5 是当前最优且已完整验证的候选；在用户确认前不覆盖已
 发布的 B0 数据。`v4time-stage3` 的 publish skip + dense line membership
 完整配置尚未空载重跑并做配套详细验证，暂不进入候选。
+
+## 13. `v4time-par`（2026-12-11）：159.860 s 的完整验证（追加）
+
+- 代码：`v4time-par` @ `dc6a564`（在 §12 的 seed=0.5 + publish skip +
+  dense lines 之上，消除串行提交路径的重复可用性/连通性检查）。
+- 数据：GR `result-3/v4time/root_opt2/`；detailed
+  `result-3/v4time/detail_opt2/`。
+- 条件：空载 clean run，7 case，单线程；RT 为 router 入口到最终提交。
+
+| 案例 | RT (s) | detailed WL (µm) | vias | HBT | 详细验证 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| aes | 2.542 | 151,604 | 122,150 | 408 | DRC 0 |
+| tinyRocket | 4.617 | 327,978 | 202,296 | 1,968 | DRC 0 |
+| ethmac | 5.728 | 393,347 | 210,166 | 3,824 | DRC 0 |
+| mor1kx | 15.161 | 1,331,165 | 520,859 | 4,707 | DRC 0 |
+| jpegencode | 26.281 | 2,485,671 | 1,386,743 | 17,446 | DRC 0 |
+| ariane | 37.779 | 3,080,589 | 1,330,705 | 15,826 | DRC 0 |
+| bp | 67.751 | 4,399,621 | 1,872,392 | 17,648 | DRC 0 |
+| **合计** | **159.860** | **12,169,975** | **5,645,311** | **61,827** | **7/7** |
+
+对比：
+
+- vs §12 的 164.406 组：RT **−4.546 s（−2.8%）**，WL +0.0056%、
+  vias −0.015%、HBT 相同（质量等价）；
+- vs H3D 空载（86.39 s / 12,590,358 / 5,895,784 / 78,649）：
+  RT **1.850×**，WL **−3.33%**、vias **−4.25%**、HBT **−21.39%**。
+
+**进行中的 HBT 结构实验（`v4hbt_cross`，目标 WL/vias，不是减 HBT）：**
+`hbt_first` 网序（零额外时间）、`wire_via` 目标的多穿 adaptive、
+crossing-frontier 候选（die0/die1 最近引脚对 → HBT site 候选）。
+只有 WL/vias 有收益且时间不增加才进入候选；否则记录负结果。
+在用户确认前，不覆盖已发布的 164.406/195.83 论文数据。
