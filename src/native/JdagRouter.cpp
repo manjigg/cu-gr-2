@@ -696,18 +696,27 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     // Pin bounding boxes feed the spatially disjoint parallel Stage-3 batch
     // selector; they are only read, never mutated.
     std::vector<XY> netLow(model.nets.size()), netHigh(model.nets.size());
+    // Pins per die: a cross-die net (both counts positive) must consume at
+    // least one exclusive HBT site.  The hbt_first order routes those nets
+    // before small local nets so the scarce sites are not taken first.
+    std::vector<std::array<int, 2>> netDiePins(model.nets.size());
     for (int net : order) {
         const auto& pins = graph->terminals(net);
         netPins[net] = int64_t(pins.size());
         XY low = graph->center(pins.front().front());
         XY high = low;
+        std::array<int, 2> byDie{0, 0};
         for (const auto& group : pins) {
+            if (!group.empty() && group.front().dieIdx >= 0 &&
+                group.front().dieIdx < 2)
+                ++byDie[group.front().dieIdx];
             const XY xy = graph->center(group.front());
             for (int axis : {0, 1}) {
                 low[axis] = std::min(low[axis], xy[axis]);
                 high[axis] = std::max(high[axis], xy[axis]);
             }
         }
+        netDiePins[net] = byDie;
         hpwl[net] = (high[0] - low[0]) + (high[1] - low[1]);
         netLow[net] = low;
         netHigh[net] = high;
@@ -723,6 +732,24 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         // leave the nets that Stage 3 maze cannot recover at the tail.
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
             return std::tie(netPins[a], hpwl[a], a) >
+                   std::tie(netPins[b], hpwl[b], b);
+        });
+    } else if (netOrder == "hbt_first") {
+        // HBT-site contention order: cross-die nets first, highest HBT demand
+        // first.  Sites are exclusive (capacity 1), so letting small local
+        // nets take them before the multi-crossing giants only creates
+        // fallback/retry pressure; this order is a sort, not extra routing.
+        auto crossDie = [&](int n) {
+            return netDiePins[n][0] > 0 && netDiePins[n][1] > 0;
+        };
+        auto demand = [&](int n) {
+            return std::min(netDiePins[n][0], netDiePins[n][1]);
+        };
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            const bool ca = crossDie(a), cb = crossDie(b);
+            if (ca != cb) return ca;
+            if (ca && demand(a) != demand(b)) return demand(a) > demand(b);
+            return std::tie(netPins[a], hpwl[a], a) <
                    std::tie(netPins[b], hpwl[b], b);
         });
     } else if (netOrder == "random") {
