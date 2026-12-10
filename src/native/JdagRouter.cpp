@@ -1960,6 +1960,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             for (int net : order) workPins[net] = int(graph->terminals(net).size());
         size_t processed = 0;
         size_t stage3BatchConflicts = 0;
+        size_t stage3Batches = 0, stage3BatchedNets = 0;
         struct SlowAttempt { double seconds; int net; int pins; };
         std::vector<SlowAttempt> slowest;
         for (unsigned round = 0; round < config.stage3Rounds && !deadline.expired(); ++round) {
@@ -2018,6 +2019,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                         pending.erase(pending.begin() + k);
                     }
                     if (nets.empty()) break;
+                    ++stage3Batches;
+                    stage3BatchedNets += nets.size();
                     std::vector<MazeCandidate> batch(nets.size());
                     parallelFor(int(nets.size()), threadCount, [&](int i) {
                         batch[i] = computeMaze(nets[i], deadline);
@@ -2106,6 +2109,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                                   {"seconds", bucketSeconds[b]}});
         report["stage3_pin_buckets"] = pinBuckets;
         report["stage3_batch_conflicts"] = stage3BatchConflicts;
+        report["stage3_parallel_batches"] = stage3Batches;
+        report["stage3_parallel_batched_nets"] = stage3BatchedNets;
         stage3Wall = secondsSince(start);
         stage3Cpu += cpuSeconds() - stage3CpuStart;
         report["stages"].push_back({{"stage", 3}, {"seconds", secondsSince(start)},
