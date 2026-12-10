@@ -110,7 +110,7 @@ public:
     PreparedRoute prepareRoute(int net,const Route& route,bool connectivityChecked=false) const;
     bool available(const RouteResourceSummary& prepared,const ResourceReadView* view=nullptr) const;
     void commitPrepared(int net,const PreparedRoute& prepared,bool availabilityChecked=false);
-    bool replacePrepared(int net,const PreparedRoute& prepared);
+    bool replacePrepared(int net,const PreparedRoute& prepared,bool availabilityChecked=false);
     bool replaceGroup(const std::vector<int>& nets,const std::vector<PreparedRoute>& routes);
     ResourceReadView groupView(int net,const std::vector<int>& group,const std::vector<PreparedRoute>& provisional={}) const;
     const std::vector<int>& users(Resource) const;

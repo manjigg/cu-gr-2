@@ -797,8 +797,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 if (!normalizeRoute(*graph, net, route)) { ++failed; continue; }
                 const auto view = graph->readView(net);
                 graph->validate(net, route, &view);
-                PreparedRoute prepared = graph->prepareRoute(net, route);
-                graph->commitPrepared(net, prepared);
+                PreparedRoute prepared = graph->prepareRoute(net, route, true);
+                graph->commitPrepared(net, prepared, true);
                 state[net].route = std::move(route);
                 state[net].prepared = prepared;
                 state[net].method = "local_pattern";
@@ -877,7 +877,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 ++validateCalls;
                 ++prepareCalls;
                 graph->validate(net, solution.route, &view);
-                prepared = graph->prepareRoute(net, solution.route);
+                prepared = graph->prepareRoute(net, solution.route, true);
             }
             if (current.prepared) {
                 if (!allowReplace) return false;
@@ -892,8 +892,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 CpuAccumulator cpu(commitCpu);
                 ++commitCalls;
                 bool committed = false;
-                if (current.prepared) committed = graph->replacePrepared(net, prepared);
-                else committed = (graph->commitPrepared(net, prepared), true);
+                if (current.prepared) committed = graph->replacePrepared(net, prepared, true);
+                else committed = (graph->commitPrepared(net, prepared, true), true);
                 if (!committed) {
                     ++counters.validationFailures;
                     current.reason = "RESOURCE_COMMIT_REJECTED";
@@ -970,7 +970,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 Accumulator timer(commitSeconds);
                 CpuAccumulator cpu(commitCpu);
                 ++commitCalls;
-                if (!graph->replacePrepared(net, prepared)) return false;
+                if (!graph->replacePrepared(net, prepared, true)) return false;
             } else {
                 Accumulator timer(commitSeconds);
                 CpuAccumulator cpu(commitCpu);
@@ -1299,8 +1299,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                     return false;
                 }
                 graph->validate(net, route, &view);
-                PreparedRoute prepared = graph->prepareRoute(net, route);
-                graph->commitPrepared(net, prepared);
+                PreparedRoute prepared = graph->prepareRoute(net, route, true);
+                graph->commitPrepared(net, prepared, true);
                 state[net].route = std::move(route);
                 state[net].prepared = prepared;
                 state[net].method = "single_die_pattern_fallback";
@@ -1438,8 +1438,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             bool committed = false;
             try {
                 graph->validate(net, route, &view);
-                prepared = graph->prepareRoute(net, route);
-                graph->commitPrepared(net, prepared);
+                prepared = graph->prepareRoute(net, route, true);
+                graph->commitPrepared(net, prepared, true);
                 committed = true;
             } catch (const std::exception& error) {
                 failReason = std::string("COMMIT: ") + error.what();
@@ -1741,8 +1741,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 if (normalizeRoute(*graph, net, route)) {
                     try {
                         graph->validate(net, route, &view);
-                        PreparedRoute prepared = graph->prepareRoute(net, route);
-                        graph->commitPrepared(net, prepared);
+                        PreparedRoute prepared = graph->prepareRoute(net, route, true);
+                        graph->commitPrepared(net, prepared, true);
                         state[net].route = std::move(route);
                         state[net].prepared = prepared;
                         state[net].method = "multiportal_backbone";
@@ -1866,8 +1866,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         }
         try {
             graph->validate(net, route, &view);
-            PreparedRoute prepared = graph->prepareRoute(net, route);
-            graph->commitPrepared(net, prepared);
+            PreparedRoute prepared = graph->prepareRoute(net, route, true);
+            graph->commitPrepared(net, prepared, true);
             state[net].route = std::move(route);
             state[net].prepared = prepared;
             state[net].method = "multiportal_pattern";

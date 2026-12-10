@@ -980,12 +980,12 @@ void RoutingGraph::commitPrepared(int net,const PreparedRoute& prepared,bool ava
     owner=prepared;
     ++ledgerVersion;
 }
-bool RoutingGraph::replacePrepared(int net,const PreparedRoute& prepared) {
+bool RoutingGraph::replacePrepared(int net,const PreparedRoute& prepared,bool availabilityChecked) {
     auto& owner=owned.at(net);
     if(!owner) throw std::logic_error("Replacement by non-owner");
     if(!prepared || prepared->graph!=this || prepared->net!=net)
         throw std::invalid_argument("Invalid route summary for replacement");
-    if(jdag && policyMode==CapacityPolicy::JDAGFinalStrict) {
+    if(!availabilityChecked && jdag && policyMode==CapacityPolicy::JDAGFinalStrict) {
         const auto view=readView(net);
         if(!available(*prepared,&view)) return false;
     }
