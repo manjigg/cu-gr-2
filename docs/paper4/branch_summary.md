@@ -715,3 +715,24 @@ python3 scripts/paper4/verify_final_provenance.py <global_root> <detail_root>
 crossing-frontier 候选（die0/die1 最近引脚对 → HBT site 候选）。
 只有 WL/vias 有收益且时间不增加才进入候选；否则记录负结果。
 在用户确认前，不覆盖已发布的 164.406/195.83 论文数据。
+
+## 14. HBT 结构实验（2026-12-11，负结果，追加）
+
+在 `v4hbt_cross` 上测试了三类“利用双 die 结构改善 WL/vias”的改动，
+基线为 §13 的 159.860 s GR：
+
+| 实验 | 内容 | 结果 |
+| --- | --- | --- |
+| `wire_via` adaptive（bbox） | 多穿网删/加/换 site，接受 WL+vias 下降（HBT 不设限） | bp/ariane/jpeg **0 次接受**；每个 case 只增加 120 s 预算，WL/vias/HBT 不变 |
+| crossing-frontier adaptive | die0/die1 最近引脚对中点 → HBT site 候选，再联合 DP | 同样 **0 次接受**；+120 s/case |
+| `hbt_first` 网序 | 跨 die/HBT 需求大的网先布（纯排序） | 总 RT 159.86→**154.52 s（−3.3%）**，但 WL **+0.23%**、vias **+0.40%**、HBT **+1.8%** |
+
+结论：
+
+- 多穿网的局部 site 重优化（无论是 bbox 还是 crossing-frontier 候选）
+  在严格合法性和当前 DP 下**找不到 WL/vias 改进**；只增加时间。
+  这从实验上支持“3D 候选空间已饱和、剩余是 realization premium”的判断。
+- `hbt_first` 是一个**时间/质量旋钮**：约 −5.3 s，但 WL/vias/HBT
+  都略差；不作为质量优先的最终配置。
+- 最终保留 §13 的 **159.860 s + 12,169,975 / 5,645,311 / 61,827
+  （7/7，DRC 0）**；`v4hbt_cross` 的实验标志默认关闭，不影响主配置。
