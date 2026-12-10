@@ -791,12 +791,12 @@ void RoutingGraph::validateConnectivity(int net,const Route& route) const {
         if(std::none_of(route.edges.begin(),route.edges.end(),[&](const Edge& e){return e.type==GREdgeType::HBT && e.site==id;}))
             throw std::invalid_argument("Fixed site missing");
 }
-PreparedRoute RoutingGraph::prepareRoute(int net,const Route& route) const {
+PreparedRoute RoutingGraph::prepareRoute(int net,const Route& route,bool connectivityChecked) const {
     Measured measured(Timing::Validate);
     std::shared_ptr<RouteResourceSummary> summary(new RouteResourceSummary(this,net));
     if(!validPoint(route.root) || !collectHbtSites(net,route.edges,summary->sites))
         throw std::invalid_argument("Infeasible route resources");
-    validateConnectivity(net,route);
+    if(!connectivityChecked) validateConnectivity(net,route);
     const auto demand=resources(route.edges);
     summary->demand.assign(demand.begin(),demand.end());
     summary->baseCost=baseCost(route.edges,demand);
@@ -951,11 +951,12 @@ bool RoutingGraph::replaceGroup(const std::vector<int>& ids,const std::vector<Pr
     ++ledgerVersion;
     return true;
 }
-void RoutingGraph::commitPrepared(int net,const PreparedRoute& prepared) {
+void RoutingGraph::commitPrepared(int net,const PreparedRoute& prepared,bool availabilityChecked) {
     Measured measured(Timing::Commit);
     auto& owner=owned.at(net);
     if(owner) throw std::logic_error("Double commit");
-    if(!prepared || net!=prepared->net || !available(*prepared)) throw std::invalid_argument("Infeasible route resources");
+    if(!prepared || net!=prepared->net || (!availabilityChecked && !available(*prepared)))
+        throw std::invalid_argument("Infeasible route resources");
     OwnerEdit index(*this);index.change(net,nullptr,prepared);index.reserve();
     // 预分配全部键。提交期间没有新的内存分配，异常时只清理本次新增键。
     std::vector<Resource> inserted;

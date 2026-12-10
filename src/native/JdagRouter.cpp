@@ -959,7 +959,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 ++validateCalls;
                 ++prepareCalls;
                 graph->validate(net, candidate, &view);
-                prepared = graph->prepareRoute(net, candidate);
+                prepared = graph->prepareRoute(net, candidate, true);
             }
             if (current.prepared) {
                 const double deltaOverflow = graph->overflowSquaredDelta(current.prepared, prepared);
@@ -975,7 +975,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 Accumulator timer(commitSeconds);
                 CpuAccumulator cpu(commitCpu);
                 ++commitCalls;
-                graph->commitPrepared(net, prepared);
+                graph->commitPrepared(net, prepared, true);
             }
             current.route = std::move(candidate);
             current.prepared = prepared;
@@ -1112,7 +1112,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             {
                 const auto start = Clock::now();
                 graph->validate(net, route, &view);
-                candidate.prepared = graph->prepareRoute(net, route);
+                candidate.prepared = graph->prepareRoute(net, route, true);
                 candidate.validationSeconds = secondsSince(start);
             }
             candidate.route = std::move(route);
@@ -2062,7 +2062,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                                     state[net].reason = "RESOURCE_CONFLICT";
                                 continue;
                             }
-                            graph->commitPrepared(net, candidate.prepared);
+                            graph->commitPrepared(net, candidate.prepared, true);
                         }
                         state[net].route = std::move(candidate.route);
                         state[net].prepared = candidate.prepared;

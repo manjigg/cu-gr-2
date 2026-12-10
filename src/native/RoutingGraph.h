@@ -107,9 +107,9 @@ public:
     Resource nodeId(GRPoint point) const {return pointId(point);}
     Resource nodeCount() const {return volume;}
     bool extendPath(int net,const Edges& path,Edges& tree,Demand& demand,std::vector<int>& hbt,const ResourceReadView* view=nullptr) const;
-    PreparedRoute prepareRoute(int net,const Route& route) const;
+    PreparedRoute prepareRoute(int net,const Route& route,bool connectivityChecked=false) const;
     bool available(const RouteResourceSummary& prepared,const ResourceReadView* view=nullptr) const;
-    void commitPrepared(int net,const PreparedRoute& prepared);
+    void commitPrepared(int net,const PreparedRoute& prepared,bool availabilityChecked=false);
     bool replacePrepared(int net,const PreparedRoute& prepared);
     bool replaceGroup(const std::vector<int>& nets,const std::vector<PreparedRoute>& routes);
     ResourceReadView groupView(int net,const std::vector<int>& group,const std::vector<PreparedRoute>& provisional={}) const;
