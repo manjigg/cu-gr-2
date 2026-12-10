@@ -133,3 +133,11 @@ jpegencode 34.42、ariane 44.81、bp 80.83。
 WL/vias/HBT 各低约 0.01%。在用户确认采用之前，B0 仍是冻结基线；候选
 数据与逐案例表见 `docs/v4meeting/runtime_v4time.md` §4 与
 `docs/paper4/branch_summary.md` §11。
+
+**2026-12-11 更新（已验证，追加）：** `v4time-par` @ `dc6a564` 在
+164.406 s 组之上消除提交路径冗余检查，空载 GR **159.860 s**；配套
+详细验证 7/7、DRC 0，detailed **12,169,975 / 5,645,311 / 61,827**。
+相对 164.406 组时间 −2.8%，WL/vias 在 0.02% 噪声内，HBT 相同；
+相对 H3D 空载为 RT 1.850×、WL −3.33%、vias −4.25%、HBT −21.39%。
+数据：`result-3/v4time/root_opt2/` + `detail_opt2/`。在用户确认前
+不覆盖已发布的 164.406/195.83 数据。
