@@ -190,6 +190,11 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     // Only high-fanout nets amortise the scan; small nets keep the exact
     // per-pin greedy order (batching them cost up to 1.9% WL on aes).
     const int pinBatchMinPins=std::max<int>(3,graph.model.config.value("jdag_maze_pin_batch_min_pins",Json(128)).get<int>());
+    // Multi-target tree growth: one A* phase connects up to K nearest pins,
+    // continuing from the newly grown tree instead of re-selecting, re-seeding
+    // and re-running the search for every pin.
+    const int multiTarget=std::max<int>(1,graph.model.config.value(
+        "jdag_maze_multi_target",Json(1)).get<int>());
     // A queued pin keeps an exact score against the tree: the scan covers
     // the tree at scan time and every later connection only adds its path,
     // so comparing the new path vertices is sufficient.  Pins outside the
@@ -206,6 +211,9 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         time.check();
         const auto sectionStart=std::chrono::steady_clock::now();
         std::vector<GRPoint> targets;
+        // Pins selected for this multi-target phase; the A* keeps growing the
+        // tree until all of them are connected.
+        std::vector<int> multiTargetPins;
         auto isTarget=[&](GRPoint p) {
             return std::find(targets.begin(),targets.end(),p)!=targets.end();
         };
@@ -329,6 +337,37 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 pendingPins.erase(pendingPins.begin());
                 targets.insert(targets.end(),pins[chosen.pin].begin(),pins[chosen.pin].end());
                 nearestL1=chosen.l1;
+            }
+        } else if(multiTarget>1 && pins.size()>2) {
+            // Rank every unconnected pin by its exact nearest-tree score and
+            // take the K nearest.  The A* below grows the tree to all of them
+            // in one phase, so the select/seed/setup cost is paid once per K
+            // connections rather than once per pin.
+            std::vector<std::tuple<double,int,int64_t>> ranked;
+            for(int pi=0;pi<int(pins.size());++pi) {
+                const auto& pin=pins[pi];
+                if(std::any_of(pin.begin(),pin.end(),isConnected)) continue;
+                double score=std::numeric_limits<double>::infinity();
+                int64_t l1best=0;
+                for(auto p:pin) {
+                    auto xy=graph.center(p);
+                    auto it=vertexIndex.qbegin(bgi::nearest(boostPoint(xy[0],xy[1]),1));
+                    auto q=indexPoints[it->second];const auto& loc=indexCenters[it->second];
+                    const int64_t l1=std::abs(loc[0]-xy[0])+std::abs(loc[1]-xy[1]);
+                    const double s=l1*graph.minimumCostPerBondDbu()+
+                        graph.layerDistance(graph.stateIndex(q),graph.stateIndex(p));
+                    if(s<score) {score=s;l1best=l1;}
+                }
+                ranked.emplace_back(score,pi,l1best);
+            }
+            const int take=std::min<int>(multiTarget,int(ranked.size()));
+            if(take>0) std::partial_sort(ranked.begin(),ranked.begin()+take,ranked.end());
+            for(int i=0;i<take;++i) {
+                const int pi=std::get<1>(ranked[i]);
+                multiTargetPins.push_back(pi);
+                targets.insert(targets.end(),pins[pi].begin(),pins[pi].end());
+                if(i==0 || std::get<2>(ranked[i])<nearestL1)
+                    nearestL1=std::get<2>(ranked[i]);
             }
         } else {
             for(const auto& pin:pins) {
@@ -495,8 +534,10 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                     if(!restart) throw std::logic_error("Missing conflicting edge");
                     break;
                 }
+                std::vector<GRPoint> newPoints;
                 for(const auto& e:path) for(auto p:{e.a,e.b})
                     if(addConnected(p)) {
+                        newPoints.push_back(p);
                         indexVertex(p);
                         const auto xy=graph.center(p);
                         for(unsigned axis:{0,1}) {
@@ -523,6 +564,24 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                     }
                     std::sort(pendingPins.begin(),pendingPins.end(),
                               [](const PendingPin& a,const PendingPin& b){return a.score<b.score;});
+                }
+                if(multiTarget>1 && !multiTargetPins.empty()) {
+                    bool hasRemaining=false;
+                    for(int pi:multiTargetPins)
+                        if(!std::any_of(pins[pi].begin(),pins[pi].end(),isConnected)) {
+                            hasRemaining=true;break;
+                        }
+                    if(hasRemaining) {
+                        // The accepted path is part of the tree now.  Seed its
+                        // new vertices at distance zero and keep the same A*
+                        // alive for the remaining target pins.
+                        for(const GRPoint& p:newPoints) {
+                            const auto id=graph.nodeId(p);
+                            workspace.write(id,0,p);
+                            queue.emplace(remaining(p),0,p);
+                        }
+                        continue;
+                    }
                 }
                 reached=true;break;
             }
