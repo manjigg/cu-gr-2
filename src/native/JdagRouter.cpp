@@ -2313,6 +2313,18 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             const bool doRemove = cfg.value("jdag_hbt_adaptive_remove", true);
             const bool doAdd = cfg.value("jdag_hbt_adaptive_add", true);
             const bool doMove = cfg.value("jdag_hbt_adaptive_move", true);
+            // "cost" (default) keeps the weighted router objective; "wire_via"
+            // lets the local search add/move HBT sites whenever the resulting
+            // route has a smaller wirelength+via cost, i.e. it uses the dual-die
+            // freedom to improve WL/vias even at more HBT crossings.
+            const std::string adaptiveObjective = cfg.value(
+                "jdag_hbt_adaptive_objective", std::string("cost"));
+            const double adaptiveViaWeight = cfg.at("weights").value("via", 1.0);
+            auto adaptiveValue = [&](const PreparedRoute& p) {
+                if (adaptiveObjective == "wire_via")
+                    return p->wirelength() + adaptiveViaWeight * double(p->vias());
+                return p->cost();
+            };
             Deadline deadline(budget);
             std::vector<int> work;
             for (int net : order) {
@@ -2355,7 +2367,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 for (const Site* site : nearby)
                     if (!std::binary_search(sites.begin(), sites.end(), site->id))
                         extra.push_back(site->id);
-                double bestCost = current.prepared->cost();
+                double bestCost = adaptiveValue(current.prepared);
                 JointCandidate bestCandidate;
                 bool haveBest = false;
                 auto evaluate = [&](std::set<int> forced) {
@@ -2364,8 +2376,9 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                     JointCandidate candidate = computeJoint(
                         net, 0, config.portalWidth, deadline, &forced, true);
                     if (!candidate.solved || !candidate.prepared) return;
-                    if (!(candidate.prepared->cost() + 1e-9 < bestCost)) return;
-                    bestCost = candidate.prepared->cost();
+                    const double value = adaptiveValue(candidate.prepared);
+                    if (!(value + 1e-9 < bestCost)) return;
+                    bestCost = value;
                     bestCandidate = std::move(candidate);
                     haveBest = true;
                 };
@@ -2400,6 +2413,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 }
             }
             report["hbt_adaptive_seconds"] = secondsSince(start);
+            report["hbt_adaptive_objective"] = adaptiveObjective;
             report["hbt_adaptive_nets_considered"] = work.size();
             report["hbt_adaptive_attempts"] = attempts;
             report["hbt_adaptive_accepted"] = accepted;
