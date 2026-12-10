@@ -667,6 +667,14 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     // parallel Stage 3 is opt-in; Stage 1 uses the negotiable policy and is
     // safely batch-parallel by default.
     const bool parallelStage3 = cfg.value("jdag_parallel_stage3", false);
+    // Spatial batching: only put nets whose expanded pin bounding boxes are
+    // pairwise disjoint into the same speculative batch.  Disjoint boxes make
+    // shared-track and HBT-site collisions between batch mates unlikely, so
+    // the serial commit stops falling back and the parallel search survives.
+    const bool spatialParallelStage3 =
+        cfg.value("jdag_parallel_stage3_spatial", false);
+    const int64_t parallelStage3Margin = std::max<int64_t>(0,
+        cfg.value("jdag_parallel_stage3_margin", Json(4000)).get<int64_t>());
 
     report["inventory"] = model.inventory();
     report["algorithm"] = "F2F-JDAG";
@@ -674,6 +682,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     report["thread_count"] = threadCount;
     report["batch_size"] = batchSize;
     report["parallel_stage3"] = parallelStage3;
+    report["parallel_stage3_spatial"] = spatialParallelStage3;
+    report["parallel_stage3_margin"] = parallelStage3Margin;
     report["dp_solver"] = solverName;
     report["capacity_policy"] = "wire/via negotiable in stages 1/2; strict in stage 3; HBT always exclusive";
     report["weights"] = cfg.at("weights");
@@ -683,6 +693,9 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     std::iota(order.begin(), order.end(), 0);
     std::vector<int64_t> hpwl(model.nets.size());
     std::vector<int64_t> netPins(model.nets.size());
+    // Pin bounding boxes feed the spatially disjoint parallel Stage-3 batch
+    // selector; they are only read, never mutated.
+    std::vector<XY> netLow(model.nets.size()), netHigh(model.nets.size());
     for (int net : order) {
         const auto& pins = graph->terminals(net);
         netPins[net] = int64_t(pins.size());
@@ -696,6 +709,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             }
         }
         hpwl[net] = (high[0] - low[0]) + (high[1] - low[1]);
+        netLow[net] = low;
+        netHigh[net] = high;
     }
     const std::string netOrder = cfg.value("jdag_order", std::string("hpwl"));
     if (netOrder == "pin_hpwl") {
@@ -1944,6 +1959,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         if (stage3Order == "hard_first")
             for (int net : order) workPins[net] = int(graph->terminals(net).size());
         size_t processed = 0;
+        size_t stage3BatchConflicts = 0;
         struct SlowAttempt { double seconds; int net; int pins; };
         std::vector<SlowAttempt> slowest;
         for (unsigned round = 0; round < config.stage3Rounds && !deadline.expired(); ++round) {
@@ -1971,14 +1987,37 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                                        int(graph->terminals(net).size())});
                 }
             } else {
-                size_t cursor = 0;
-                while (cursor < work.size() && !deadline.expired()) {
+                std::vector<int> pending = work;
+                while (!pending.empty() && !deadline.expired()) {
                     std::vector<int> nets;
-                    while (cursor < work.size() && int(nets.size()) < stage3Batch) {
-                        const int net = work[cursor++];
-                        if (pressured(*graph, state[net])) nets.push_back(net);
+                    std::vector<std::array<int64_t, 4>> boxes;
+                    for (size_t k = 0; k < pending.size() &&
+                                       int(nets.size()) < stage3Batch; ) {
+                        const int net = pending[k];
+                        if (!pressured(*graph, state[net])) {
+                            pending.erase(pending.begin() + k);
+                            continue;
+                        }
+                        if (spatialParallelStage3) {
+                            const int64_t lx = netLow[net][0] - parallelStage3Margin;
+                            const int64_t ly = netLow[net][1] - parallelStage3Margin;
+                            const int64_t hx = netHigh[net][0] + parallelStage3Margin;
+                            const int64_t hy = netHigh[net][1] + parallelStage3Margin;
+                            bool overlap = false;
+                            for (const auto& box : boxes) {
+                                if (lx <= box[2] && box[0] <= hx &&
+                                    ly <= box[3] && box[1] <= hy) {
+                                    overlap = true;
+                                    break;
+                                }
+                            }
+                            if (overlap) { ++k; continue; }
+                            boxes.push_back({lx, ly, hx, hy});
+                        }
+                        nets.push_back(net);
+                        pending.erase(pending.begin() + k);
                     }
-                    if (nets.empty()) continue;
+                    if (nets.empty()) break;
                     std::vector<MazeCandidate> batch(nets.size());
                     parallelFor(int(nets.size()), threadCount, [&](int i) {
                         batch[i] = computeMaze(nets[i], deadline);
@@ -2014,6 +2053,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                                 // (typically an HBT site taken by an earlier
                                 // commit).  Re-run the maze against the live
                                 // ledger before giving up on the net.
+                                ++stage3BatchConflicts;
                                 if (mazeAttempt(net, deadline)) changed = true;
                                 else if (!state[net].prepared)
                                     state[net].reason = "RESOURCE_CONFLICT";
@@ -2065,6 +2105,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                                   {"attempts", bucketAttempts[b]},
                                   {"seconds", bucketSeconds[b]}});
         report["stage3_pin_buckets"] = pinBuckets;
+        report["stage3_batch_conflicts"] = stage3BatchConflicts;
         stage3Wall = secondsSince(start);
         stage3Cpu += cpuSeconds() - stage3CpuStart;
         report["stages"].push_back({{"stage", 3}, {"seconds", secondsSince(start)},
