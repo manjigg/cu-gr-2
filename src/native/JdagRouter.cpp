@@ -2367,6 +2367,53 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 for (const Site* site : nearby)
                     if (!std::binary_search(sites.begin(), sites.end(), site->id))
                         extra.push_back(site->id);
+                // 3D crossing frontier: the closest die0/die1 pin pairs are the
+                // natural places to cross.  Add the HBT sites around those
+                // midpoints instead of relying on the net bounding box alone.
+                const int crossPairs = cfg.value(
+                    "jdag_hbt_adaptive_cross_pairs", Json(0)).get<int>();
+                if (crossPairs > 0) {
+                    std::vector<XY> diePins[2];
+                    for (const auto& group : graph->terminals(net)) {
+                        if (group.empty()) continue;
+                        const GRPoint& point = group.front();
+                        if (point.dieIdx >= 0 && point.dieIdx < 2)
+                            diePins[point.dieIdx].push_back(graph->center(point));
+                    }
+                    std::vector<std::tuple<int64_t, int, int>> pairs;
+                    pairs.reserve(diePins[0].size() * diePins[1].size());
+                    for (size_t i = 0; i < diePins[0].size(); ++i) {
+                        if (deadline.expired()) break;
+                        for (size_t j = 0; j < diePins[1].size(); ++j) {
+                            const int64_t distance =
+                                std::abs(diePins[0][i][0] - diePins[1][j][0]) +
+                                std::abs(diePins[0][i][1] - diePins[1][j][1]);
+                            pairs.emplace_back(distance, int(i), int(j));
+                        }
+                    }
+                    const size_t take = std::min<size_t>(size_t(crossPairs), pairs.size());
+                    if (take) std::partial_sort(pairs.begin(), pairs.begin() + take, pairs.end());
+                    const double crossWindowUm = positive(
+                        cfg, "jdag_hbt_adaptive_cross_window_um", 20.0);
+                    const int64_t crossWindow = int64_t(crossWindowUm * graph->model.units);
+                    const int crossSites = std::max(1, cfg.value(
+                        "jdag_hbt_adaptive_cross_sites", Json(3)).get<int>());
+                    for (size_t k = 0; k < take && !deadline.expired(); ++k) {
+                        const int i = std::get<1>(pairs[k]);
+                        const int j = std::get<2>(pairs[k]);
+                        const XY middle{{(diePins[0][i][0] + diePins[1][j][0]) / 2,
+                                         (diePins[0][i][1] + diePins[1][j][1]) / 2}};
+                        XY lo{middle[0] - crossWindow, middle[1] - crossWindow};
+                        XY hi{middle[0] + crossWindow, middle[1] + crossWindow};
+                        for (const Site* site : graph->sitesNearRegion(lo, hi, size_t(crossSites))) {
+                            if (std::binary_search(sites.begin(), sites.end(), site->id))
+                                continue;
+                            if (std::find(extra.begin(), extra.end(), site->id) != extra.end())
+                                continue;
+                            extra.push_back(site->id);
+                        }
+                    }
+                }
                 double bestCost = adaptiveValue(current.prepared);
                 JointCandidate bestCandidate;
                 bool haveBest = false;
