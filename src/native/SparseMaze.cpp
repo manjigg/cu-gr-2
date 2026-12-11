@@ -370,6 +370,11 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                     nearestL1=std::get<2>(ranked[i]);
             }
         } else {
+            auto treeBoxL1=[&](const XY& xy) {
+                int64_t d=0;
+                for(int a:{0,1}) d+=std::max<int64_t>({0,treeLow[a]-xy[a],xy[a]-treeHigh[a]});
+                return d;
+            };
             for(const auto& pin:pins) {
                 if(std::any_of(pin.begin(),pin.end(),isConnected)) continue;
                 if(pins.size()<=2) {targets.insert(targets.end(),pin.begin(),pin.end());continue;}
@@ -377,6 +382,12 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 // 避免高扇出网的巨大目标包围盒将 A* 退化为全芯片洪泛。
                 for(auto p:pin) {
                     auto xy=graph.center(p);
+                    // Exact lower bound: the true score is at least the L1
+                    // distance to the tree bounding box times the bond price.
+                    // If that bound cannot beat the current best, skip the
+                    // R-tree query; the chosen pin is unchanged.
+                    if(nextPin && double(treeBoxL1(xy))*graph.minimumCostPerBondDbu()>=nearest)
+                        continue;
                     auto it=vertexIndex.qbegin(bgi::nearest(boostPoint(xy[0],xy[1]),1));
                     auto q=indexPoints[it->second];const auto& loc=indexCenters[it->second];
                     const int64_t l1=std::abs(loc[0]-xy[0])+std::abs(loc[1]-xy[1]);
