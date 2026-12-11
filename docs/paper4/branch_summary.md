@@ -824,3 +824,82 @@ SHA-256 全部匹配。
 详细质量在 10 次 GR 之间几乎不变（HBT/vias 逐 case 一致，WL 抖动
 ≤6 µm），但严格来说详细验证只覆盖了本样本的 guides。论文若用
 中位数口径，应报 147.582 s；137.329 s 作为最好样本单列。
+
+## 18. 全分支最好数据索引（2026-12-11，补录）
+
+本表覆盖 paper4 主线截至 2026-12-11 的 14 个分支，给出每个分支定位下
+最好的数据。§0 的速览止于 2026-12-08，v4time 及之后的分支以本表为准。
+RT 为 `routing_total_seconds` 的 7 案例合计（除注明线程数外均为单线程）；
+不跨分支拼接数字。
+
+| 分支 | 代码点 | 最好数据：RT (s) / detailed WL / vias / HBT | 详细验证 | 数据 |
+| --- | --- | --- | --- | --- |
+| `paperV4` | `6353f7d` | v2 单线程 **373.65** / 12,262,593 / 5,925,643 / 61,910 | 7/7 | `result-3/paper4/singlefast_v2` + `result-3/paper4detail/singlefast_v2` |
+| `paperV4try` | `c8bd029` | cap10 单线程 **313.44** / 12,169,321 / 5,647,241 / 61,908；mt8（8 线程）**297.1** / 12,169,245 / 5,647,156 / 61,907 | 7/7 | `result-3/paper4/singlefast_cap10`、`mt8_best` + 对应 `paper4detail` |
+| `paperV4tryTwo` | `14399d4` | 无候选（MST 拓扑平均差 5–11%，负结果） | — | — |
+| `paperV4Teatry` | `29b6b9a` | multiportal **221.2** / 12,472,296 / **5,582,966** / **50,712** | 7/7 | `result-3/paper4/multiportal/fast_final` + `result-3/paper4detail/multiportal_fast` |
+| `v4try` | `81e8534` + 工作区 | **262.59** / 12,169,543 / 5,648,147 / 61,908 | 7/7 | `result-3/paper4/lazy_quality` + `result-3/paper4detail/lazy_quality` |
+| `v4trysoon` | `95ff5bd` + 工作区 | 加速质量 **206.33** / 12,170,653 / 5,647,160 / 61,834（空载重测见 `v4meeting`） | 7/7 | `result-3/paper4soon/gpu_final_half` + `result-3/paper4detail/gpu_final_half` |
+| `v4trynext` | `5aa4b0b` + WIP | q **227.7** / 12,179,906 / 5,661,343 / 61,795（detailed 变差，否决）；无优于 206.3 的候选 | q 7/7，但否决 | `result-3/paper4next/q` + `result-3/paper4next/detail_q` |
+| `v4meeting` | `fa49fc1` | B0 run2 **195.83** / 12,170,909 / 5,647,110 / 61,835（3 次中位 196.69） | 7/7 | `result-3/v4meeting/baseline/run2_*`、`root_run2` + `result-3/v4meetingdetail/b0_idle_run2` |
+| `v4time` | `81cba1b` | **175.394** / 12,170,094 / 5,646,320 / 61,827 | 7/7 | `result-3/v4time/root_seed05` + `detail_seed05` |
+| `v4time-stage3` | `29a57fd` | **164.406** / 12,169,294 / 5,646,159 / 61,827 | 7/7 | `result-3/v4time/root_stage3_clean` + `detail_stage3_clean` |
+| `v4hbt_quanzhong` | `5f039ec` | **164.406** 对（同 `v4time-stage3`；HBT 电学研究未改权重） | 7/7 | 同上；研究数据 `result-3/hbtTimingStudy/` |
+| `v4time-par` | `dc6a564` | **159.860** / 12,169,975 / 5,645,311 / 61,827 | 7/7 | `result-3/v4time/root_opt2` + `detail_opt2` |
+| `v4hbt_cross` | `546dbe5` | **137.329**（10 次最小，中位 147.582）/ 12,170,289 / 5,646,519 / 61,827 | 7/7 | `result-3/v4time/prune10_r10` + `detail_prune10_r10` |
+| `v4big` | `7298c7a` | 论文计划/文档分支，无独立七案例候选 | — | — |
+
+### 18.1 补录：`v4time-stage3` / `v4hbt_quanzhong` 的 164.406 s 已验证对（原 §12）
+
+本分支文档从 `v4time-par` 继承时缺少 §12（该节只存在于
+`v4hbt_quanzhong`），现按原记录补录，数字已与数据目录复核一致。
+代码：seed=0.5 + publish skip + dense line membership；并行 Stage-3
+原型默认关闭。GR `result-3/v4time/root_stage3_clean/`，detailed
+`result-3/v4time/detail_stage3_clean/`；空载 clean run、7 case、单线程。
+
+| 案例 | RT (s) | detailed WL (µm) | vias | HBT | 详细验证 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| aes | 2.778 | 151,604 | 122,150 | 408 | DRC 0 |
+| tinyRocket | 5.126 | 327,942 | 202,343 | 1,968 | DRC 0 |
+| ethmac | 4.907 | 393,347 | 210,166 | 3,824 | DRC 0 |
+| mor1kx | 15.074 | 1,331,274 | 521,735 | 4,707 | DRC 0 |
+| jpegencode | 27.340 | 2,485,671 | 1,386,743 | 17,446 | DRC 0 |
+| ariane | 38.053 | 3,079,835 | 1,330,630 | 15,826 | DRC 0 |
+| bp | 71.128 | 4,399,621 | 1,872,392 | 17,648 | DRC 0 |
+| **合计** | **164.406** | **12,169,294** | **5,646,159** | **61,827** | **7/7** |
+
+7/7 全部 `geometry=passed`、`joint_connectivity=passed`。对比：
+- vs seed=0.5（175.394 s / 12,170,094 / 5,646,320 / 61,827）：
+  RT **−6.3%**，WL −0.0066%、vias −0.0029%、HBT 相同；
+- vs B0（195.83 s / 12,170,909 / 5,647,110 / 61,835）：
+  RT **−16.05%**，WL −0.0133%、vias −0.0168%、HBT −8；
+- vs H3D 空载（86.39 s / 12,590,358 / 5,895,784 / 78,649）：
+  RT **1.903×**，WL **−3.34%**、vias **−4.23%**、HBT **−21.39%**。
+
+并行 Stage-3 负结果：6/7 `PARTIAL_ROUTE`，总 RT 322.3 s（串行 164.4 s），
+瓶颈是共享 ledger 的内存/读取吞吐，不是批内冲突；不作为候选（详见
+`docs/v4meeting/parallel_stage3.md` §5）。HBT 电学研究（阶段 1–3）：
+Open3DBench 没有标定的 HBT RC，按 LEF 几何 proxy 等效线长约
+0.2–4.5 µm；当前 `hbtWeight=4.0` 落在区间上端，**未改权重**；报告在
+`result-3/hbtTimingStudy/`。
+
+### 18.2 口径与说明
+
+- `v4hbt_cross` 的 137.329 s 是 10 次重复的最小值，10 次中位
+  147.582 s；详细质量在 10 次之间几乎不变，但详细验证只覆盖了该样本的
+  guides。论文若用中位数口径，应报 147.582 s。
+- `v4trysoon` 的 206.33 s 是 2026-12-08 的单次运行；同配置空载 3 次
+  重测在 `v4meeting` 为 198.15 / 195.83 / 196.69 s（中位 196.69），
+  其中 run2 的 195.83 s 已有配套 detailed（12,170,909 / 5,647,110 /
+  61,835，7/7）。
+- **Provenance 注意**：`routing_statistics.json` 的 `git_commit` 是 CMake
+  configure 时用 `git rev-parse HEAD` 固化的。`build-gpu` 在 95ff5bd
+  时配置、之后只做增量编译，因此多个数据根（`root_seed05`、
+  `root_stage3_clean`、`root_opt2`、`prune10_r10` 等）都显示
+  `95ff5bd`，不能据此判断分支；本表按各节记录的数据来源/构建时间映射，
+  其中 `v4hbt_cross` 的源码已与 `546dbe5` 逐位一致（`git diff` 为空，
+  二进制构建于 08:35，提交于 08:40）。
+- 范围：本表只覆盖 paper4 主线（`paperV4*` 与 `v4*`）。更早的
+  `2d-baseline`、`3d-*`、`h3d-*`、`cugr-*`、`native-3d-f2f`、
+  `timeopt_native-3d-f2f`、`f2f-pareto-v1`、`main` 等 18 个历史分支
+  不属于本 paper4 七案例口径，未列；其结论以各自分支为准。
