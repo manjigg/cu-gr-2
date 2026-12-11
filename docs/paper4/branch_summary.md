@@ -1054,3 +1054,78 @@ guide 与 §16 不同（索引 tie-breaking 与预算路径共同导致）；详
 
 说明：`finaltry` 分支上的两处改动目前仍在工作区、**未提交**；本节只记录
 实测数据与条件，不做 git 操作。
+
+### 20.4 `finaltry2_r10` 的完整详细验证（2026-12-11，追加）
+
+§20.3 的 pending 说明已被本节取代。输入
+`result-3/v4time/finaltry2_r10/`（GR 126.850 s），详细根
+`result-3/v4time/detail_finaltry2_r10/`；流程同 §17
+（`detailroute-3dchange`，`--jobs 4 --threads 8`，7 case × top/bottom）。
+代码为 `finaltry` @ `f77c232`（quadratic 索引 + 精确热路径）。
+
+| 案例 | GR RT (s) | detailed WL (µm) | vias | HBT | DRC | 验证 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| aes | 2.124 | 151,765 | 122,315 | 406 | 0 | PASSED |
+| tinyRocket | 3.818 | 328,221 | 202,208 | 1,966 | 0 | PASSED |
+| ethmac | 4.449 | 392,883 | 209,832 | 3,820 | 0 | PASSED |
+| mor1kx | 11.474 | 1,331,668 | 521,787 | 4,699 | 0 | PASSED |
+| jpegencode | 23.101 | 2,486,601 | 1,387,542 | 17,439 | 0 | PASSED |
+| ariane | 27.620 | 3,080,400 | 1,330,892 | 15,824 | 0 | PASSED |
+| bp | 54.264 | 4,401,225 | 1,872,732 | 17,616 | 0 | PASSED |
+| **合计** | **126.850** | **12,172,763** | **5,647,308** | **61,770** | **0** | **7/7** |
+
+7/7 全部 `geometry=passed`、`joint_connectivity=passed`、
+`hbt_validation=passed`；provenance 的 top/bottom guide、
+components.jsonl、hbt_assignment.tsv SHA-256 全部匹配。
+
+对比：
+
+- vs §13 已验证对（159.860 s / 12,169,975 / 5,645,311 / 61,827）：
+  RT **−20.65%**，WL +2,788 µm（+0.023%）、vias +1,997（+0.035%）、
+  HBT −57（−0.092%）——质量在噪声内等价；
+- vs §17 的 137.329 s 对（12,170,289 / 5,646,519 / 61,827）：
+  RT **−7.63%**，WL +2,474 µm（+0.020%）、vias +789（+0.014%）、
+  HBT −57；
+- vs H3D 空载（86.39 s / 12,590,358 / 5,895,784 / 78,649）：
+  RT **1.468×**，WL **−3.32%**、vias **−4.21%**、HBT **−21.46%**；
+  `compare_h3d_files.py` 的 7-case 均值：WL 0.972、vias 0.959、
+  HBT 0.789、Q_norm 0.880。
+
+说明：126.850 s 是 10 次最小值（10 次中位 137.543 s）；详细验证覆盖
+该样本的 guides。至此 `finaltry2_r10` 是一套 7/7、DRC 0、provenance
+通过的完整 GR+detailed 自洽数据。
+
+### 20.4 `finaltry2_r10` 详细验证（2026-12-11，已完成）
+
+输入 `result-3/v4time/finaltry2_r10/`，输出
+`result-3/v4time/detail_finaltry2_r10/`；标准流程（`detailroute-3dchange`，
+`--jobs 4 --threads 8`，7 case × top/bottom）。
+
+| 案例 | detailed WL (µm) | vias | HBT | DRC | 验证 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| aes | 151,765 | 122,315 | 406 | 0 | PASSED |
+| tinyRocket | 328,221 | 202,208 | 1,966 | 0 | PASSED |
+| ethmac | 392,883 | 209,832 | 3,820 | 0 | PASSED |
+| mor1kx | 1,331,668 | 521,787 | 4,699 | 0 | PASSED |
+| jpegencode | 2,486,601 | 1,387,542 | 17,439 | 0 | PASSED |
+| ariane | 3,080,400 | 1,330,892 | 15,824 | 0 | PASSED |
+| bp | 4,401,225 | 1,872,732 | 17,616 | 0 | PASSED |
+| **合计** | **12,172,763** | **5,647,308** | **61,770** | **0** | **7/7** |
+
+7/7 全部 `passed=True`、`geometry=passed`、`joint_connectivity=passed`、
+`hbt_validation=passed`；`final_provenance_check.json` 状态 PASSED、
+0 errors，所有 case 的 top/bottom guide、components、HBT assignment
+SHA-256 全部匹配。
+
+对比：
+- vs §13 的 159.860 s 已验证对（12,169,975 / 5,645,311 / 61,827）：
+  WL **+2,788 µm（+0.0229%）**、vias **+1,997（+0.0354%）**、
+  HBT **−57（−0.092%）**——质量在噪声内等价；
+- vs `prune10_r10` 的详细对（12,170,289 / 5,646,519 / 61,827）：
+  WL +2,474（+0.0203%）、vias +789（+0.0140%）、HBT −57；
+- vs H3D 空载（12,590,358 / 5,895,784 / 78,649）：
+  WL **−3.32%**、vias **−4.22%**、HBT **−21.46%**。
+
+至此 **126.850 s + 12,172,763 / 5,647,308 / 61,770（7/7，DRC 0）**
+是一套完整的 GR+detailed 自洽数据；RT 相对 H3D 空载 86.39 s 为
+**1.468×**（10 次中位 137.543 s 对应 1.592×）。
