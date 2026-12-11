@@ -695,10 +695,10 @@ void RoutingGraph::priceBlockedRequests(const std::map<Resource,unsigned>& reque
         value=std::min(ceiling,decay*value+step*std::log1p(item.second));
     }
 }
-double RoutingGraph::stepCost(int net,const Edge& edge,const ResourceReadView* view) const {
+double RoutingGraph::stepCost(int net,const Edge& edge,const ResourceReadView* view,bool allowChecked) const {
     if(jdag) {
         checkView(net,view);
-        if(!allowed(net,edge)) return std::numeric_limits<double>::infinity();
+        if(!allowChecked && !allowed(net,edge)) return std::numeric_limits<double>::infinity();
         // HBT exclusivity is a hard constraint; it has no negotiable congestion price.
         if(edge.type==GREdgeType::HBT) {
             if(!available(net,{edge},view)) return std::numeric_limits<double>::infinity();
@@ -711,10 +711,17 @@ double RoutingGraph::stepCost(int net,const Edge& edge,const ResourceReadView* v
         // so constructing a std::map per edge is not acceptable.
         auto add=[&](Resource id,double amount)->bool {
             const double current=externalDemand(id,view);
-            if(!capacityAllows(id,current+amount)) return false;
+            const double total=current+amount;
             const double cap=capacity(id);
+            // Inlined equivalent of capacityAllows() with the capacity already
+            // loaded; HBT ids are exactly those >= 2*volume, so no location()
+            // division is needed for the type test.
+            if(!std::isfinite(total) || total < -1e-12) return false;
+            if(total>1e-12 && cap<=0) return false;
+            if(!(policyMode==CapacityPolicy::JDAGIntermediate && id<2*volume) &&
+               total>cap+1e-12) return false;
             const double before=std::max(0.,current-cap);
-            const double after=std::max(0.,current+amount-cap);
+            const double after=std::max(0.,total-cap);
             value+=congestionWeight*(after*after-before*before);
             return true;
         };
@@ -1102,7 +1109,9 @@ bool RoutingGraph::capacityAllows(Resource id,double amount) const {
     const double cap=capacity(id);
     if(!std::isfinite(amount) || amount < -1e-12) return false;
     if(jdag && amount>1e-12 && cap<=0) return false;
-    return jdag && policyMode==CapacityPolicy::JDAGIntermediate && location(id).type!=GREdgeType::HBT
+    // HBT site ids start at 2*volume, so this is the same type test as
+    // location(id).type != HBT without the division-heavy location() call.
+    return jdag && policyMode==CapacityPolicy::JDAGIntermediate && id<2*volume
         ? true : amount<=cap+1e-12;
 }
 bool RoutingGraph::strictAvailable(const RouteResourceSummary& summary,const ResourceReadView* view) const {

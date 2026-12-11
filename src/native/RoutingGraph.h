@@ -98,7 +98,7 @@ public:
         const std::vector<Edge>& combined,Demand& result,PathQuality& quality) const;
     double cost(const Edges& edges) const;
     // 对已由 neighbors() 给出的合法单位边，直接查询余量和静态价格。
-    double stepCost(int net,const Edge&,const ResourceReadView* view=nullptr) const;
+    double stepCost(int net,const Edge&,const ResourceReadView* view=nullptr,bool allowChecked=false) const;
     double wireUm(const Edge& edge) const;
     Demand resources(const Edges& edges) const;
     double capacity(Resource id) const;

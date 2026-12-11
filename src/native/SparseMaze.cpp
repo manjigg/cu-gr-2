@@ -8,6 +8,11 @@
 #endif
 
 namespace native3d {
+// Per-net tree-vertex index.  The maze only inserts points and runs point/box
+// queries; the quadratic R-tree avoids the R* insertion cost (overlap-diff
+// search plus forced reinsertion) that dominates index maintenance in the
+// A* inner loop.
+using MazeRTree = bgi::rtree<std::pair<boostBox,int>, bgi::quadratic<16>>;
 namespace {
 // Debug-only export of one real maze search task (the target die's cost
 // surface, tree sources, target pin access points and heuristic parameters).
@@ -154,7 +159,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
 #endif
     // 同一轮接树遭遇组合占用冲突时，重新搜索另一条回溯分支。
     Edges excluded;
-    RTree vertexIndex;
+    MazeRTree vertexIndex;
     std::vector<GRPoint> indexPoints;
     std::vector<XY> indexCenters;
     auto indexVertex=[&](GRPoint p) {
@@ -607,8 +612,10 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 } else if(e.type==GREdgeType::VIA &&
                     (!onLine(u.dieIdx,0,u.x)||!onLine(u.dieIdx,1,u.y))) continue;
                 auto v=(u==e.a?e.b:e.a);
-                if(isConnected(v) || excluded.count(e) || !inside(v)) continue;
-                double step=graph.stepCost(net,e,view);
+                if(isConnected(v) || (!excluded.empty() && excluded.count(e)) || !inside(v)) continue;
+                // neighbors() already filtered these edges through allowed(),
+                // so stepCost() need not repeat that legality check.
+                double step=graph.stepCost(net,e,view,true);
                 if(!std::isfinite(step)) {
                     if(effort && effort->recordBlockers) effort->observe(graph.blockingResources(net,e,view));
                     continue;
