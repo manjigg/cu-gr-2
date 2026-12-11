@@ -903,3 +903,85 @@ Open3DBench 没有标定的 HBT RC，按 LEF 几何 proxy 等效线长约
   `2d-baseline`、`3d-*`、`h3d-*`、`cugr-*`、`native-3d-f2f`、
   `timeopt_native-3d-f2f`、`f2f-pareto-v1`、`main` 等 18 个历史分支
   不属于本 paper4 七案例口径，未列；其结论以各自分支为准。
+
+## 19. 与 `paperV4` 的差异评估（2026-12-11，追加）
+
+问题：当前 `v4hbt_cross` 相对最初的 `paperV4` 改了多少？是不是只是小
+修补、主算法思路没变？
+
+结论：**主算法没变，但改动不是小修补**——同一个 F2F-JDAG 主算法，
+累计约 8× 的工程化提速，外加一个 guide 层面的质量改进；没有换算法。
+
+### 19.1 主算法：没变
+
+`paperV4`（`6353f7d`）→ `v4hbt_cross`（`546dbe5`）的源码差异中，
+联合 DP 求解器 `src/native/UnifiedLayerDP.cpp/h` **0 行变化、0 个提交**。
+没变的还有：统一 bonded 坐标、portal 嵌入 DAG、Die-Layer-HBT 联合 DP
+（Naive/Interval/BS-JDP/Adaptive）、严格 wire/via/HBT 容量账本、
+合法构造、maze fallback；权重仍为 wire 1 / via 1 / hbt 4 /
+congestion 1 / overflow 1；portal width 仍为 32（大设计 16）。
+
+### 19.2 代码改动量
+
+`paperV4..v4hbt_cross` 的 `src/`：**31 个源码提交、16 个文件、
++2,379/−172 行**（native 代码当前 7,434 行）。
+
+| 文件 | 变化 | 性质 |
+| --- | ---: | --- |
+| `JdagRouter.cpp` | +1,178 | 编排、预算、选项、并行/实验开关 |
+| `SparseMaze.cpp` | +499 | A* fallback 运行时优化 + 实验 |
+| `GuideOutput.cpp` | +342 | guide 并行输出、landing patch、expansion |
+| `GpuSelect.cu/h` | +339 | 新增可选 GPU 最近点选择（精确） |
+| `FluteTopology.cpp` | +53 | 巨型网 FLUTE 缩放（可选） |
+| `RoutingGraph/PortalDAG/HBTCandidate` | +82 | 预检查/快速路径等小改 |
+
+### 19.3 时间变化
+
+| 版本 | 七案例 RT (s) | 主要来源 |
+| --- | ---: | --- |
+| `paperV4` final | 1,096.43 | 发布配置（长预算） |
+| `paperV4` v2 | 373.65 | 预算收紧、dense maze |
+| `paperV4try` cap10 | 313.44 | Stage-1 预算 cap |
+| `v4try` | 262.59 | 代码级：lazy seeding、路径校验查询 |
+| `v4trysoon` | 206.33 | GPU 选点 + guide 并行（加速模式） |
+| `v4meeting` B0 | 195.83 | 空载重测 |
+| `v4time` | 175.39 | seed 预算 5→0.5 s |
+| `v4time-stage3` | 164.41 | publish skip + dense line membership |
+| `v4time-par` | 159.86 | 消除串行提交的冗余检查 |
+| `v4hbt_cross` | **137.33**（10 次最小；中位 147.58） | 精确 select 下界剪枝 |
+
+- 相对 `paperV4` final：约 **8×**；
+- 其中 1,096→373 s 主要来自预算/配置收紧，不是算法变化；
+- 按 v2 的同质量口径，代码级优化约 **2.3–2.7×**
+  （373.65 → 159.86 / 137.33）。
+
+### 19.4 质量变化
+
+| 版本 | detailed WL | detailed vias | HBT |
+| --- | ---: | ---: | ---: |
+| `paperV4` final | 12,265,493 | 5,939,460 | 61,963 |
+| `paperV4` v2 | 12,262,593 | 5,925,643 | 61,910 |
+| `paperV4try` cap10 | 12,169,321 | 5,647,241 | 61,908 |
+| `v4hbt_cross` | 12,170,289 | 5,646,519 | 61,827 |
+
+- v2 → cap10：detailed WL **−0.76%**、vias **−4.70%**，而 GR WL 几乎
+  不变（11,606,172.5 → 11,605,943.6）。差别来自
+  `guide_expand_gcells=1`（guide 后处理给 landing 层多留 1 个 gcell），
+  不是路由算法变化；
+- cap10 → 当前：WL +0.008%、vias −0.013%、HBT −81，噪声级。
+  2026-12-08 之后质量基本持平，后续全是提速。
+
+### 19.5 默认关闭/负结果的“算法像改动”
+
+multiportal / portal backbone / FLUTE 缩放只在快速 multiportal 模式
+使用，当前质量配置没有这些键；parallel Stage-3 为负结果（6/7
+`PARTIAL_ROUTE`），HBT adaptive / crossing-frontier / `hbt_first` 为
+0 接受或质量变差，multi-target A* 默认 K=1，HBT 权重最终未动（4.0）。
+这些都没有进入当前有效算法。
+
+### 19.6 一句话
+
+**主算法没变，仍是 paperV4 的 F2F-JDAG；但这一版不是小修补：同一算法
+的实现提速约 8×（同质量口径 2.3–2.7×），并用 guide expansion 把
+detailed vias 降了约 4.7%。** 论文中算法主贡献仍是 F2F-JDAG；
+137/159 s 这一层属于系统实现/精确剪枝/GPU 选点的工程贡献。
