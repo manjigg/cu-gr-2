@@ -905,8 +905,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 Route route{root, edges};
                 if (!normalizeRoute(*graph, net, route)) { ++failed; continue; }
                 const auto view = graph->readView(net);
-                graph->validate(net, route, &view, true);
                 PreparedRoute prepared = graph->prepareRoute(net, route, true);
+                graph->validatePrepared(net, route, prepared, &view);
                 graph->commitPrepared(net, prepared, true);
                 state[net].route = std::move(route);
                 state[net].prepared = prepared;
@@ -1067,8 +1067,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 CpuAccumulator cpu(validationCpu);
                 ++validateCalls;
                 ++prepareCalls;
-                graph->validate(net, candidate, &view, true);
                 prepared = graph->prepareRoute(net, candidate, true);
+                graph->validatePrepared(net, candidate, prepared, &view);
             }
             if (current.prepared) {
                 const double deltaOverflow = graph->overflowSquaredDelta(current.prepared, prepared);
@@ -1220,8 +1220,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             }
             {
                 const auto start = Clock::now();
-                graph->validate(net, route, &view, true);
                 candidate.prepared = graph->prepareRoute(net, route, true);
+                graph->validatePrepared(net, route, candidate.prepared, &view);
                 candidate.validationSeconds = secondsSince(start);
             }
             candidate.route = std::move(route);

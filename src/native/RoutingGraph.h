@@ -1,6 +1,9 @@
 #pragma once
 #include "MultiDieDesign.h"
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 
@@ -97,16 +100,61 @@ public:
     const MultiDieDesign& model;
     std::map<int,Site> sites;
     int cell(int d,int axis,int64_t local) const;
-    XY center(GRPoint p) const;
+    XY center(GRPoint p) const {
+        const auto& d=*model.dies.at(p.dieIdx);
+        const int64_t local[2]={centerLocalX[p.dieIdx][p.x],centerLocalY[p.dieIdx][p.y]};
+        XY q;
+        for(int i=0;i<2;++i)
+            q[i]=d.transform.offset[i]+
+                 int64_t(d.transform.signs[i])*d.transform.scale*local[d.transform.axes[i]];
+        return q;
+    }
     std::vector<Edge> seedLanding(int net,XY target,const Edges& chosen,const std::set<int>& excluded = {}) const;
     std::vector<const Site*> sitesNearRegion(XY low,XY high,size_t count) const;
     std::vector<const Site*> sitesNearRegionFiltered(XY low,XY high,XY boxLow,XY boxHigh,size_t count) const;
     double singleHbtLowerBound(GRPoint a,GRPoint b,const Edge& landing) const;
     double landingRisk(const Edge&,const ResourceReadView* view=nullptr) const;
     std::vector<Edge> neighbors(GRPoint p,int net) const;
-    void neighbors(GRPoint p,int net,std::vector<Edge>& out) const;
+    void neighbors(GRPoint p,int net,std::vector<Edge>& out) const {
+        if(!validPoint(p)) throw std::out_of_range("Invalid search state");
+        out.clear();
+        const auto& die=*model.dies[p.dieIdx];
+        const auto& grid=die.grid;
+        const int dir=grid.getLayerDirection(p.layerIdx);
+        const int nx=int(grid.getSize(0)),ny=int(grid.getSize(1)),nl=int(grid.getNumLayers());
+        for(int k:{-1,1}) {
+            const int coord=p[dir]+k;
+            if(p.layerIdx>=1 && coord>=0 && coord<(dir==0?nx:ny)) {
+                GRPoint q=p; q[dir]=coord;
+                out.push_back(Edge(p,q,GREdgeType::WIRE));
+            }
+            const int layer=p.layerIdx+k;
+            if(layer>=0 && layer<nl) {
+                const int low=std::min(p.layerIdx,layer);
+                const bool exists=cacheStatic?layerPairs[p.dieIdx][low]:
+                    die.design->viaTypes().count({low,low+1});
+                if(exists) {
+                    GRPoint q=p; q.layerIdx=layer;
+                    out.emplace_back(p,q,GREdgeType::VIA);
+                }
+            }
+        }
+        const int32_t slot=landingSlot[pointId(p)];
+        if(slot>=0) {
+            const auto allow=hbtAllow.find(net);
+            for(const auto& e:landingLists[slot]) {
+                if(e.type==GREdgeType::HBT && allow!=hbtAllow.end() &&
+                   !allow->second.count(e.site)) continue;
+                if(allowed(net,e)) out.push_back(e);
+            }
+        }
+    }
     void validate(int net,const Route& route,const ResourceReadView* view=nullptr,
                   bool connectivityChecked=false) const;
+    // Same checks as validate(..., connectivityChecked=true) but reuses an
+    // already-built summary instead of rebuilding its resource demand map.
+    void validatePrepared(int net,const Route& route,const PreparedRoute& prepared,
+                          const ResourceReadView* view) const;
     bool available(int net,const Edges& edges,const ResourceReadView* view=nullptr) const;
     bool evaluateCompact(int net,const std::vector<Edge>& edges,PathQuality& quality,const ResourceReadView* view=nullptr) const;
     bool evaluateIncrement(int net,const std::vector<Edge>& parent,const Demand& parentDemand,
@@ -114,14 +162,67 @@ public:
     double cost(const Edges& edges) const;
     // 对已由 neighbors() 给出的合法单位边，直接查询余量和静态价格。
     double stepCost(int net,const Edge&,const ResourceReadView* view=nullptr,bool allowChecked=false) const;
-    double wireUm(const Edge& edge) const;
+    // Stage-3 inlined fast path: identical to stepCost(net, edge, view, true)
+    // under JDAGFinalStrict.  Capacity reads use the dense table when present
+    // (values verified equal to capacity(id)); otherwise fall back to capacity.
+    double stepCostStage3(int net,const Edge& edge,const ResourceReadView* view) const {
+        checkView(net,view);
+        const double inf=std::numeric_limits<double>::infinity();
+        if(edge.type==GREdgeType::HBT) {
+            if(!available(net,{edge},view)) return inf;
+            return hbtWeight;
+        }
+        double value=edge.type==GREdgeType::WIRE?wireWeight*wireUm(edge):viaWeight;
+        auto capacityFast=[&](Resource id) {
+            return id<staticCapacity.size()?staticCapacity[id]:capacity(id);
+        };
+        auto add=[&](Resource id,double amount,double cap)->bool {
+            const double current=externalDemand(id,view);
+            const double total=current+amount;
+            if(!std::isfinite(total) || total < -1e-12) return false;
+            if(total>1e-12 && cap<=0) return false;
+            if(!(policyMode==CapacityPolicy::JDAGIntermediate && id<2*volume) &&
+               total>cap+1e-12) return false;
+            const double before=std::max(0.,current-cap);
+            const double after=std::max(0.,total-cap);
+            value+=congestionWeight*(after*after-before*before);
+            return true;
+        };
+        if(edge.type==GREdgeType::WIRE) {
+            const Resource id=resourceId(edge);
+            if(!add(id,1.,capacityFast(id))) return inf;
+            return value;
+        }
+        const Resource viaId=resourceId(edge);
+        if(!add(viaId,1.,capacityFast(viaId))) return inf;
+        for(auto p:{edge.a,edge.b}) {
+            const auto footprint=landingFootprint(p);
+            if(!footprint.low && !footprint.high) return inf;
+            if(footprint.demand<=0) continue;
+            if(footprint.high && !add(pointId(p),footprint.demand,capacityFast(pointId(p)))) return inf;
+            if(footprint.low) {
+                --p[model.dies[p.dieIdx]->grid.getLayerDirection(p.layerIdx)];
+                if(!add(pointId(p),footprint.demand,capacityFast(pointId(p)))) return inf;
+            }
+        }
+        return value;
+    }
+    double wireUm(const Edge& edge) const {
+        const auto& g=model.dies[edge.a.dieIdx]->grid;
+        const auto dir=g.getLayerDirection(edge.a.layerIdx);
+        if(cacheStatic) {
+            const auto& values=wireUmTable[edge.a.dieIdx][edge.a.layerIdx];
+            if(edge.a[dir]>=0 && edge.a[dir]<int(values.size())) return values[edge.a[dir]];
+        }
+        return double(g.getEdgeLength(dir,edge.a[dir]))/g.getLibDBU();
+    }
     Demand resources(const Edges& edges) const;
     double capacity(Resource id) const;
     ResourceLocation location(Resource id) const;
     Resource resourceId(const Edge& edge) const;
     Resource nodeId(GRPoint point) const {return pointId(point);}
     Resource nodeCount() const {return volume;}
-    bool extendPath(int net,const Edges& path,Edges& tree,Demand& demand,std::vector<int>& hbt,const ResourceReadView* view=nullptr) const;
+    bool extendPath(int net,const Edges& path,Edges& tree,Demand& demand,std::vector<int>& hbt,const ResourceReadView* view=nullptr,bool checked=false) const;
     PreparedRoute prepareRoute(int net,const Route& route,bool connectivityChecked=false) const;
     bool available(const RouteResourceSummary& prepared,const ResourceReadView* view=nullptr) const;
     void commitPrepared(int net,const PreparedRoute& prepared,bool availabilityChecked=false);
@@ -219,7 +320,30 @@ private:
         if(view && (view->graph!=this || view->net!=net || view->epoch!=ledgerVersion))
             throw std::logic_error("Stale resource view or incorrect net owner");
     }
-    double externalDemand(Resource id,const ResourceReadView* view) const;
+    double externalDemand(Resource id,const ResourceReadView* view) const {
+        double total=usedValue(id);
+        if(view && view->provisional) {
+            const auto& added=view->provisional->demand;
+            const auto row=std::lower_bound(added.begin(),added.end(),id,
+                [](const std::pair<Resource,double>& r,Resource key){return r.first<key;});
+            if(row!=added.end() && row->first==id) total+=row->second;
+        }
+        if(!view || !view->old) return total;
+        if(view->oldLookup) {
+            const auto old=view->oldLookup->find(id);
+            if(old==view->oldLookup->end()) return total;
+            const double remainder=total-old->second;
+            if(remainder < -1e-12) throw std::logic_error("Released demand exceeds snapshot");
+            return std::abs(remainder)<1e-12?0.:remainder;
+        }
+        const auto& demand=view->old->resources();
+        const auto old=std::lower_bound(demand.begin(),demand.end(),id,
+            [](const std::pair<Resource,double>& item,Resource key){return item.first<key;});
+        if(old==demand.end() || old->first!=id) return total;
+        const double remainder=total-old->second;
+        if(remainder < -1e-12) throw std::logic_error("Released demand exceeds snapshot");
+        return std::abs(remainder)<1e-12?0.:remainder;
+    }
     double usedValue(Resource id) const {
         return id<usedDense.size()?usedDense[id]:(used.count(id)?used.at(id):0.);
     }
@@ -256,6 +380,7 @@ private:
     Footprint landingFootprint(GRPoint p) const;
     unsigned countTracks(int die,int layer,int position) const;
     template<class Range> Demand computeDemand(const Range&) const;
+    template<class Range> std::vector<std::pair<Resource,double>> computeDemandVector(const Range&) const;
     template<class Range> bool collectHbtSites(int net,const Range& edges,std::vector<int>& out) const;
     bool availableSites(const std::vector<int>& sites,const std::vector<int>* released=nullptr,const ResourceReadView* view=nullptr) const;
     double resourcePrice(Resource,double cap,double demand) const;

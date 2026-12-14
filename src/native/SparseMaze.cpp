@@ -348,6 +348,11 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     Demand treeDemand;
     std::vector<int> chosenSites;
     XY treeLow=graph.center(tree.root),treeHigh=treeLow;
+    const bool astarActive=!(graph.jdagMode() &&
+        !graph.model.config.value("jdag_maze_astar",false));
+    const double bondDistancePrice=graph.minimumCostPerBondDbu();
+    const int die0Layers=int(graph.model.dies[0]->grid.getNumLayers());
+    const int64_t mazeMargin=int64_t(graph.model.units)*12;
     while(true) {
         time.check();
         const auto sectionStart=std::chrono::steady_clock::now();
@@ -578,18 +583,25 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         // 任何边的代价至少是其 bonded L1 位移乘 distancePrice，
         // 包含两侧网格错位导致的 HBT 格中心跳跃。到目标包围盒的距离是一致下界。
         auto remainingXY=[&](GRPoint p,const XY& xy) {
-            if(graph.jdagMode() && !graph.model.config.value("jdag_maze_astar",false)) return 0.;
+            if(!astarActive) return 0.;
             int64_t distance=0;
             for(int a:{0,1}) distance+=std::max<int64_t>({0,lo[a]-xy[a],xy[a]-hi[a]});
-            return distance*graph.minimumCostPerBondDbu()+layerBound[graph.stateIndex(p)];
+            return distance*bondDistancePrice+
+                   layerBound[p.layerIdx+(p.dieIdx?die0Layers:0)];
         };
         auto remaining=[&](GRPoint p) { return remainingXY(p,graph.center(p)); };
+        int64_t insideLow[2],insideHigh[2];
+        auto refreshInsideBounds=[&]() {
+            for(unsigned a:{0,1}) {
+                insideLow[a]=std::min(lo[a],treeLow[a])-mazeMargin;
+                insideHigh[a]=std::max(hi[a],treeHigh[a])+mazeMargin;
+            }
+        };
+        refreshInsideBounds();
         auto insideXY=[&](const XY& xy) {
             if(!bounded) return true;
-            const auto margin=int64_t(graph.model.units)*12;
-            for(unsigned a:{0,1})
-                if(xy[a]<std::min(lo[a],treeLow[a])-margin || xy[a]>std::max(hi[a],treeHigh[a])+margin) return false;
-            return true;
+            return xy[0]>=insideLow[0] && xy[0]<=insideHigh[0] &&
+                   xy[1]>=insideLow[1] && xy[1]<=insideHigh[1];
         };
         auto inside=[&](GRPoint p) { return insideXY(graph.center(p)); };
         // Debug-only: export this search task (the production result is not
@@ -685,7 +697,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 }
                 // 单条边合法不保证整段路径的 Via 金属需求可容纳。
                 const auto validStart=std::chrono::steady_clock::now();
-                const bool valid=cached?graph.extendPath(net,path,tree.edges,treeDemand,chosenSites,view):
+                const bool valid=cached?graph.extendPath(net,path,tree.edges,treeDemand,chosenSites,view,true):
                                         graph.available(net,combined,view);
                 mazeSections.validate+=elapsed(validStart,std::chrono::steady_clock::now());
                 if(!valid) {
@@ -713,6 +725,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                             treeHigh[axis]=std::max(treeHigh[axis],xy[axis]);
                         }
                     }
+                if(!newPoints.empty()) refreshInsideBounds();
                 excluded.clear();
                 if(!cached) tree.edges.swap(combined);
                 if(queued) {
@@ -770,7 +783,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 if(!insideXY(vxy)) continue;
                 // neighbors() already filtered these edges through allowed(),
                 // so stepCost() need not repeat that legality check.
-                double step=graph.stepCost(net,e,view,true);
+                double step=graph.stepCostStage3(net,e,view);
                 if(!std::isfinite(step)) {
                     if(effort && effort->recordBlockers) effort->observe(graph.blockingResources(net,e,view));
                     continue;

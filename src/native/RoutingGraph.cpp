@@ -15,15 +15,6 @@ int RoutingGraph::cell(int d,int axis,int64_t local) const {
     if(local<lines.front() || local>lines.back()) throw std::out_of_range("Landing outside die");
     return std::min<int>(lines.size()-2,std::upper_bound(lines.begin(),lines.end(),local)-lines.begin()-1);
 }
-XY RoutingGraph::center(GRPoint p) const {
-    const auto& d=*model.dies.at(p.dieIdx);
-    const int64_t local[2]={centerLocalX[p.dieIdx][p.x],centerLocalY[p.dieIdx][p.y]};
-    XY q;
-    for(int i=0;i<2;++i)
-        q[i]=d.transform.offset[i]+
-             int64_t(d.transform.signs[i])*d.transform.scale*local[d.transform.axes[i]];
-    return q;
-}
 RoutingGraph::RoutingGraph(const MultiDieDesign& m):model(m) {
     const auto& j=m.config;
     jdag=j.value("routing_mode",std::string("exact"))=="f2f_jdag";
@@ -415,52 +406,6 @@ std::vector<Edge> RoutingGraph::neighbors(GRPoint p,int net) const {
     neighbors(p,net,out);
     return out;
 }
-void RoutingGraph::neighbors(GRPoint p,int net,std::vector<Edge>& out) const {
-    if(!validPoint(p)) throw std::out_of_range("Invalid search state");
-    out.clear();
-    // Inline the WIRE/VIA legality checks of allowed(); they are pure grid
-    // bounds + direction/layer-pair tests and dominate the maze expansion loop.
-    // Edge order is identical to the generic path (WIRE then VIA for k=-1, +1).
-    const auto& die=*model.dies[p.dieIdx];
-    const auto& grid=die.grid;
-    const int dir=grid.getLayerDirection(p.layerIdx);
-    const int nx=int(grid.getSize(0)),ny=int(grid.getSize(1)),nl=int(grid.getNumLayers());
-    for(int k:{-1,1}) {
-        const int coord=p[dir]+k;
-        if(p.layerIdx>=1 && coord>=0 && coord<(dir==0?nx:ny)) {
-            GRPoint q=p; q[dir]=coord;
-            out.push_back(Edge(p,q,GREdgeType::WIRE));
-        }
-        const int layer=p.layerIdx+k;
-        if(layer>=0 && layer<nl) {
-            const int low=std::min(p.layerIdx,layer);
-            const bool exists=cacheStatic?layerPairs[p.dieIdx][low]:
-                die.design->viaTypes().count({low,low+1});
-            if(exists) {
-                GRPoint q=p; q.layerIdx=layer;
-                out.emplace_back(p,q,GREdgeType::VIA);
-            }
-        }
-    }
-    const int32_t slot=landingSlot[pointId(p)];
-    if(slot>=0) {
-        const auto allow=hbtAllow.find(net);
-        for(const auto& e:landingLists[slot]) {
-            if(e.type==GREdgeType::HBT && allow!=hbtAllow.end() &&
-               !allow->second.count(e.site)) continue;
-            if(allowed(net,e)) out.push_back(e);
-        }
-    }
-}
-double RoutingGraph::wireUm(const Edge& e) const {
-    const auto& g=model.dies[e.a.dieIdx]->grid;
-    const auto dir=g.getLayerDirection(e.a.layerIdx);
-    if(cacheStatic) {
-        const auto& values=wireUmTable[e.a.dieIdx][e.a.layerIdx];
-        if(e.a[dir]>=0 && e.a[dir]<int(values.size())) return values[e.a[dir]];
-    }
-    return double(g.getEdgeLength(dir,e.a[dir]))/g.getLibDBU();
-}
 Resource RoutingGraph::pointId(GRPoint p) const {
     const auto& grid=model.dies[p.dieIdx]->grid;
     return offsets[p.dieIdx]+(Resource(p.layerIdx)*grid.getSize(0)+p.x)*grid.getSize(1)+p.y;
@@ -514,6 +459,43 @@ Demand RoutingGraph::computeDemand(const Range& edges) const {
     return res;
 }
 Demand RoutingGraph::resources(const Edges& edges) const {return computeDemand(edges);}
+template<class Range>
+std::vector<std::pair<Resource,double>> RoutingGraph::computeDemandVector(const Range& edges) const {
+    std::vector<std::pair<Resource,double>> items;
+    items.reserve(edges.size()*2+1);
+    for(const auto& edge:edges) {
+        items.emplace_back(resourceId(edge),1.);
+        if(coupled && edge.type==GREdgeType::HBT)
+            for(const auto& item:hbtFootprints.at(edge)) items.emplace_back(item.first,item.second);
+        if(edge.type!=GREdgeType::VIA) continue;
+        for(auto p:{edge.a,edge.b}) {
+            const auto footprint=landingFootprint(p);
+            if(!footprint.low && !footprint.high)
+                throw std::invalid_argument("Via has no adjacent landing segment");
+            if(footprint.demand<=0) continue;
+            if(footprint.high) items.emplace_back(pointId(p),footprint.demand);
+            if(footprint.low) {
+                --p[model.dies[p.dieIdx]->grid.getLayerDirection(p.layerIdx)];
+                items.emplace_back(pointId(p),footprint.demand);
+            }
+        }
+    }
+    std::stable_sort(items.begin(),items.end(),
+        [](const std::pair<Resource,double>& a,const std::pair<Resource,double>& b){
+            return a.first<b.first;
+        });
+    std::vector<std::pair<Resource,double>> result;
+    result.reserve(items.size());
+    for(size_t i=0;i<items.size();) {
+        const Resource id=items[i].first;
+        double sum=0.;
+        size_t j=i;
+        for(;j<items.size() && items[j].first==id;++j) sum+=items[j].second;
+        result.emplace_back(id,sum);
+        i=j;
+    }
+    return result;
+}
 unsigned RoutingGraph::countTracks(int d,int l,int pos) const {
     const auto& die=*model.dies[d];
     const auto& layer=die.design->getLayer(l);
@@ -647,30 +629,6 @@ size_t RoutingGraph::usedMirrorMismatches() const {
     }
     return mismatches;
 }
-double RoutingGraph::externalDemand(Resource id,const ResourceReadView* view) const {
-    double total=usedValue(id);
-    if(view && view->provisional) {
-        const auto& added=view->provisional->demand;
-        const auto row=std::lower_bound(added.begin(),added.end(),id,
-            [](const std::pair<Resource,double>& r,Resource key){return r.first<key;});
-        if(row!=added.end() && row->first==id) total+=row->second;
-    }
-    if(!view || !view->old) return total;
-    if(view->oldLookup) {
-        const auto old=view->oldLookup->find(id);
-        if(old==view->oldLookup->end()) return total;
-        const double remainder=total-old->second;
-        if(remainder < -1e-12) throw std::logic_error("Released demand exceeds snapshot");
-        return std::abs(remainder)<1e-12?0.:remainder;
-    }
-    const auto& demand=view->old->resources();
-    const auto old=std::lower_bound(demand.begin(),demand.end(),id,
-        [](const std::pair<Resource,double>& item,Resource key){return item.first<key;});
-    if(old==demand.end() || old->first!=id) return total;
-    const double remainder=total-old->second;
-    if(remainder < -1e-12) throw std::logic_error("Released demand exceeds snapshot");
-    return std::abs(remainder)<1e-12?0.:remainder;
-}
 bool RoutingGraph::available(int net,const Edges& edges,const ResourceReadView* view) const {
     checkView(net,view);
     Measured measured(Timing::Available);
@@ -727,17 +685,24 @@ bool RoutingGraph::scoreCompact(const std::vector<Edge>& edges,const Demand& dem
     }
     return true;
 }
-bool RoutingGraph::extendPath(int net,const Edges& path,Edges& tree,Demand& demand,std::vector<int>& hbt,const ResourceReadView* view) const {
+bool RoutingGraph::extendPath(int net,const Edges& path,Edges& tree,Demand& demand,std::vector<int>& hbt,const ResourceReadView* view,bool checked) const {
     checkView(net,view);
     Measured measured(Timing::Available);
-    Edges added;
-    // The path is tiny and the tree can hold hundreds of thousands of edges.
-    // set_difference walks both ranges, so this was O(tree) per accepted pin;
-    // membership tests keep the same (sorted) added set in O(path log tree).
-    for(const auto& edge:path) if(!tree.count(edge)) added.insert(edge);
+    // path is already sorted; filtering keeps the same order as the old set
+    // difference.  A vector avoids one std::set allocation per accepted pin.
+    std::vector<Edge> added;
+    added.reserve(path.size());
+    for(const auto& edge:path) if(!tree.count(edge)) added.push_back(edge);
     auto nextHbt=hbt;
-    if(!collectHbtSites(net,added,nextHbt) || !availableSites(nextHbt,releasedSites(view),view)) return false;
-    const auto increase=computeDemand(added);
+    if(checked) {
+        for(const auto& edge:added) if(edge.type==GREdgeType::HBT) nextHbt.push_back(edge.site);
+        std::sort(nextHbt.begin(),nextHbt.end());
+        if(std::adjacent_find(nextHbt.begin(),nextHbt.end())!=nextHbt.end()) return false;
+        if(!availableSites(nextHbt,releasedSites(view),view)) return false;
+    } else {
+        if(!collectHbtSites(net,added,nextHbt) || !availableSites(nextHbt,releasedSites(view),view)) return false;
+    }
+    const auto increase=computeDemandVector(added);
     for(const auto& r:increase) {
         const auto local=demand.find(r.first);
         const double total=r.second+(local==demand.end()?0.:local->second)+externalDemand(r.first,view);
@@ -935,20 +900,36 @@ void RoutingGraph::validate(int net,const Route& route,const ResourceReadView* v
                         [&](const Edge& e){return e.type==GREdgeType::HBT && e.site==id;}))
             throw std::invalid_argument("Fixed site missing");
 }
+void RoutingGraph::validatePrepared(int net,const Route& route,
+                                    const PreparedRoute& prepared,
+                                    const ResourceReadView* view) const {
+    checkView(net,view);
+    Measured measured(Timing::Validate);
+    if(!validPoint(route.root) || !prepared || prepared->graph!=this ||
+       prepared->net!=net || !available(*prepared,view))
+        throw std::invalid_argument("Infeasible route resources");
+    const auto fixed=fixedByNet.find(net);
+    if(fixed!=fixedByNet.end()) for(int id:fixed->second)
+        if(std::none_of(route.edges.begin(),route.edges.end(),
+                        [&](const Edge& e){return e.type==GREdgeType::HBT && e.site==id;}))
+            throw std::invalid_argument("Fixed site missing");
+}
 void RoutingGraph::commit(int net,const Route& route) {
     if(owned.at(net)) throw std::logic_error("Double commit");
     commitPrepared(net,prepareRoute(net,route));
 }
 // 先在私有副本中更新受影响资源的所有者。预留空键后，真正发布时只交换向量。
+// Single-change commits (the hot path) emit keys in ascending order, so an
+// append-only vector replaces node-allocating map staging.  Multiple changes
+// (replaceGroup) migrate to the map path to preserve staging semantics.
 class RoutingGraph::OwnerEdit {
     OwnerMap& index;
     bool enabled;
-    std::map<Resource,std::vector<int>> staged;
+    bool useMap=false;
+    std::vector<std::pair<Resource,std::vector<int>>> stagedVec;
+    std::unordered_map<Resource,std::vector<int>> stagedMap;
     std::vector<Resource> inserted;
-public:
-    explicit OwnerEdit(RoutingGraph& g):index(g.reverseOwners),enabled(g.indexOwners) {}
-    void change(int net,const PreparedRoute& old,const PreparedRoute& next) {
-        if(!enabled) return;
+    void changeMap(int net,const PreparedRoute& old,const PreparedRoute& next) {
         static const std::vector<std::pair<Resource,double>> none;
         const auto& a=old?old->resources():none;
         const auto& b=next?next->resources():none;
@@ -957,8 +938,11 @@ public:
             if(i<a.size() && j<b.size() && a[i].first==b[j].first) {++i;++j;continue;}
             const bool remove=j==b.size() || (i<a.size() && a[i].first<b[j].first);
             const auto key=remove?a[i++].first:b[j++].first;
-            auto dest=staged.emplace(key,std::vector<int>{});
-            if(dest.second && index.count(key)) dest.first->second=index.at(key);
+            auto dest=stagedMap.emplace(key,std::vector<int>{});
+            if(dest.second) {
+                const auto at=index.find(key);
+                if(at!=index.end()) dest.first->second=at->second;
+            }
             auto& owners=dest.first->second;
             auto pos=std::lower_bound(owners.begin(),owners.end(),net);
             if(remove) {
@@ -970,14 +954,65 @@ public:
             }
         }
     }
+public:
+    explicit OwnerEdit(RoutingGraph& g):index(g.reverseOwners),enabled(g.indexOwners) {}
+    void change(int net,const PreparedRoute& old,const PreparedRoute& next) {
+        if(!enabled) return;
+        if(useMap || !stagedVec.empty()) {
+            if(!useMap) {
+                for(auto& entry:stagedVec) stagedMap.emplace(entry.first,std::move(entry.second));
+                stagedVec.clear();
+                useMap=true;
+            }
+            changeMap(net,old,next);
+            return;
+        }
+        static const std::vector<std::pair<Resource,double>> none;
+        const auto& a=old?old->resources():none;
+        const auto& b=next?next->resources():none;
+        stagedVec.reserve(a.size()+b.size()+1);
+        size_t i=0,j=0;
+        while(i<a.size() || j<b.size()) {
+            if(i<a.size() && j<b.size() && a[i].first==b[j].first) {++i;++j;continue;}
+            const bool remove=j==b.size() || (i<a.size() && a[i].first<b[j].first);
+            const Resource key=remove?a[i++].first:b[j++].first;
+            std::vector<int> owners;
+            const auto at=index.find(key);
+            if(at!=index.end()) owners=at->second;
+            const auto pos=std::lower_bound(owners.begin(),owners.end(),net);
+            if(remove) {
+                if(pos==owners.end() || *pos!=net) throw std::logic_error("Missing resource owner");
+                owners.erase(pos);
+            } else {
+                if(pos!=owners.end() && *pos==net) throw std::logic_error("Duplicate resource owner");
+                owners.insert(pos,net);
+            }
+            stagedVec.emplace_back(key,std::move(owners));
+        }
+    }
     void reserve() {
-        inserted.reserve(staged.size());
-        for(const auto& entry:staged) if(!entry.second.empty() && index.emplace(entry.first,std::vector<int>{}).second)
-            inserted.push_back(entry.first);
+        if(useMap) {
+            inserted.reserve(stagedMap.size());
+            for(const auto& entry:stagedMap)
+                if(!entry.second.empty() && index.emplace(entry.first,std::vector<int>{}).second)
+                    inserted.push_back(entry.first);
+        } else {
+            inserted.reserve(stagedVec.size());
+            for(const auto& entry:stagedVec)
+                if(!entry.second.empty() && index.emplace(entry.first,std::vector<int>{}).second)
+                    inserted.push_back(entry.first);
+        }
     }
     void publish() {
-        for(auto& entry:staged)
-            if(entry.second.empty()) index.erase(entry.first);else index.at(entry.first).swap(entry.second);
+        if(useMap) {
+            for(auto& entry:stagedMap)
+                if(entry.second.empty()) index.erase(entry.first);
+                else index.at(entry.first).swap(entry.second);
+        } else {
+            for(auto& entry:stagedVec)
+                if(entry.second.empty()) index.erase(entry.first);
+                else index.at(entry.first).swap(entry.second);
+        }
         inserted.clear();
     }
     ~OwnerEdit() {for(auto id:inserted) index.erase(id);}
@@ -1085,20 +1120,26 @@ void RoutingGraph::commitPrepared(int net,const PreparedRoute& prepared,bool ava
     std::vector<Resource> inserted;
     inserted.reserve(prepared->demand.size());
     try {
-        for(const auto& r:prepared->demand) if(!used.count(r.first)) {
-            used.emplace(r.first,0.);
-            if(r.first<usedDense.size()) usedDense[r.first]=0.;
-            inserted.push_back(r.first);
+        for(const auto& r:prepared->demand) {
+            const auto result=used.emplace(r.first,0.);
+            if(result.second) {
+                if(r.first<usedDense.size()) usedDense[r.first]=0.;
+                inserted.push_back(r.first);
+            }
         }
     } catch(...) {
         for(auto id:inserted) {used.erase(id);if(id<usedDense.size()) usedDense[id]=0.;}
         throw;
     }
     for(const auto& r:prepared->demand) {
-        used.at(r.first)+=r.second;
+        const auto it=used.find(r.first);
+        it->second+=r.second;
         if(r.first<usedDense.size()) usedDense[r.first]+=r.second;
+        if(r.first<volume) {
+            const auto loc=location(r.first);
+            model.dies[loc.die]->grid.setWireDemand(loc.layer,loc.x,loc.y,it->second);
+        }
     }
-    publishDemand(*prepared);
     index.publish();
     owner=prepared;
     ++ledgerVersion;
@@ -1133,8 +1174,7 @@ bool RoutingGraph::replacePrepared(int net,const PreparedRoute& prepared,bool av
     std::vector<Resource> inserted;
     inserted.reserve(updates.size());
     try {
-        for(const auto& item:updates) if(item.second>0 && !used.count(item.first)) {
-            used.emplace(item.first,0.);
+        for(const auto& item:updates) if(item.second>0 && used.emplace(item.first,0.).second) {
             if(item.first<usedDense.size()) usedDense[item.first]=0.;
             inserted.push_back(item.first);
         }
