@@ -11,9 +11,19 @@ public:
     int layerIdx;
     GRPoint(int d, int l, int col, int row): utils::PointT<int>(col,row), dieIdx(d), layerIdx(l) {}
     auto key() const { return std::make_tuple(dieIdx,layerIdx,x,y); }
-    bool operator==(const GRPoint& p) const { return key()==p.key(); }
+    // Direct lexicographic comparison in the same (die, layer, x, y) order as
+    // key().  Blueprint maps, sets and the maze heap compare points millions of
+    // times; constructing a tuple per comparison is measurable overhead.
+    bool operator==(const GRPoint& p) const {
+        return dieIdx==p.dieIdx && layerIdx==p.layerIdx && x==p.x && y==p.y;
+    }
     bool operator!=(const GRPoint& p) const { return !(*this==p); }
-    bool operator<(const GRPoint& p) const { return key()<p.key(); }
+    bool operator<(const GRPoint& p) const {
+        if(dieIdx!=p.dieIdx) return dieIdx<p.dieIdx;
+        if(layerIdx!=p.layerIdx) return layerIdx<p.layerIdx;
+        if(x!=p.x) return x<p.x;
+        return y<p.y;
+    }
     GRPoint(int l, int _x, int _y): layerIdx(l), utils::PointT<int>(_x, _y) {}
     friend inline std::ostream& operator<<(std::ostream& os, const GRPoint& pt) {
         os << "(" << pt.layerIdx << ", " << pt.x << ", " << pt.y << ")";

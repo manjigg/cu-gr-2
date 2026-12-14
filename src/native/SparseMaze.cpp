@@ -125,17 +125,21 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     };
     thread_local std::vector<uint32_t> connectedFlags;
     thread_local uint32_t connectedGeneration=0;
+    thread_local std::vector<uint32_t> targetFlags;
+    thread_local uint32_t targetGeneration=0;
     const Resource nodeCount=graph.nodeCount();
     if(connectedFlags.size()<nodeCount) connectedFlags.resize(nodeCount,0);
+    if(targetFlags.size()<nodeCount) targetFlags.resize(nodeCount,0);
     if(++connectedGeneration==0) {
         std::fill(connectedFlags.begin(),connectedFlags.end(),0);
         ++connectedGeneration;
     }
     std::vector<GRPoint> connected;
-    auto isConnected=[&](GRPoint p) {
-        const Resource id=graph.nodeId(p);
+    connected.reserve(1024);
+    auto isConnectedId=[&](Resource id) {
         return id<connectedFlags.size() && connectedFlags[id]==connectedGeneration;
     };
+    auto isConnected=[&](GRPoint p) { return isConnectedId(graph.nodeId(p)); };
     auto addConnected=[&](GRPoint p) {
         const Resource id=graph.nodeId(p);
         if(id>=connectedFlags.size()) return false;
@@ -162,6 +166,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     MazeRTree vertexIndex;
     std::vector<GRPoint> indexPoints;
     std::vector<XY> indexCenters;
+    indexPoints.reserve(1024);
+    indexCenters.reserve(1024);
     auto indexVertex=[&](GRPoint p) {
         auto xy=graph.center(p);boostPoint q(xy[0],xy[1]);
         vertexIndex.insert({boostBox(q,q),int(indexPoints.size())});indexPoints.push_back(p);
@@ -220,7 +226,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         // tree until all of them are connected.
         std::vector<int> multiTargetPins;
         auto isTarget=[&](GRPoint p) {
-            return std::find(targets.begin(),targets.end(),p)!=targets.end();
+            const Resource id=graph.nodeId(p);
+            return id<targetFlags.size() && targetFlags[id]==targetGeneration;
         };
         const std::vector<GRPoint>* nextPin=nullptr;
         double nearest=std::numeric_limits<double>::infinity();
@@ -406,6 +413,16 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         const auto selectEnd=std::chrono::steady_clock::now();
         mazeSections.select+=elapsed(sectionStart,selectEnd);
         if(targets.empty()) break;
+        // O(1) target membership for the A* pop check.  The target set is
+        // fixed for this growth pass; generation stamps avoid clearing.
+        if(++targetGeneration==0) {
+            std::fill(targetFlags.begin(),targetFlags.end(),0);
+            ++targetGeneration;
+        }
+        for(const auto& t:targets) {
+            const Resource id=graph.nodeId(t);
+            if(id<targetFlags.size()) targetFlags[id]=targetGeneration;
+        }
         bool accessible=false;
         for(const auto& p:targets) {
             graph.neighbors(p,net,neighborBuffer);
@@ -430,20 +447,21 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
             layerBound[from]=std::min(layerBound[from],graph.layerDistance(from,to));
         // 任何边的代价至少是其 bonded L1 位移乘 distancePrice，
         // 包含两侧网格错位导致的 HBT 格中心跳跃。到目标包围盒的距离是一致下界。
-        auto remaining=[&](GRPoint p) {
+        auto remainingXY=[&](GRPoint p,const XY& xy) {
             if(graph.jdagMode() && !graph.model.config.value("jdag_maze_astar",false)) return 0.;
-            auto xy=graph.center(p);int64_t distance=0;
+            int64_t distance=0;
             for(int a:{0,1}) distance+=std::max<int64_t>({0,lo[a]-xy[a],xy[a]-hi[a]});
             return distance*graph.minimumCostPerBondDbu()+layerBound[graph.stateIndex(p)];
         };
-        auto inside=[&](GRPoint p) {
+        auto remaining=[&](GRPoint p) { return remainingXY(p,graph.center(p)); };
+        auto insideXY=[&](const XY& xy) {
             if(!bounded) return true;
-            const auto xy=graph.center(p);
             const auto margin=int64_t(graph.model.units)*12;
             for(unsigned a:{0,1})
                 if(xy[a]<std::min(lo[a],treeLow[a])-margin || xy[a]>std::max(hi[a],treeHigh[a])+margin) return false;
             return true;
         };
+        auto inside=[&](GRPoint p) { return insideXY(graph.center(p)); };
         // Debug-only: export this search task (the production result is not
         // changed; the export is off by default and limited by a budget).
         exportMazeTask(graph,net,view,connected,targets,lo,hi,treeLow,treeHigh,bounded,nearestL1);
@@ -498,8 +516,12 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
             mazeSections.seeds+=added;
         };
         bool reached=false,restart=false;
+        uint64_t deadlineChecks=0;
         while(true) {
-            time.check();
+            // The cooperative deadline is a millisecond-scale budget; polling
+            // steady_clock once per 64 pops keeps the overrun below ~64 us on
+            // this loop while removing a clock read from every expansion.
+            if((deadlineChecks++ & 63u)==0) time.check();
             if(lazyPending) {
                 // Unseeded tree vertices lie at L1 > seededRadius, so their
                 // f exceeds radius*distancePrice.  While the heap minimum is
@@ -612,7 +634,10 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 } else if(e.type==GREdgeType::VIA &&
                     (!onLine(u.dieIdx,0,u.x)||!onLine(u.dieIdx,1,u.y))) continue;
                 auto v=(u==e.a?e.b:e.a);
-                if(isConnected(v) || (!excluded.empty() && excluded.count(e)) || !inside(v)) continue;
+                const Resource vn=graph.nodeId(v);
+                if(isConnectedId(vn) || (!excluded.empty() && excluded.count(e))) continue;
+                const XY vxy=graph.center(v);
+                if(!insideXY(vxy)) continue;
                 // neighbors() already filtered these edges through allowed(),
                 // so stepCost() need not repeat that legality check.
                 double step=graph.stepCost(net,e,view,true);
@@ -621,10 +646,9 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                     continue;
                 }
                 double next=from+step;
-                const auto id=graph.nodeId(v);
-                if(workspace.distance(id)<=next) continue;
-                workspace.write(id,next,u,e.type,e.site);
-                queue.emplace(next+remaining(v),-next,v);
+                if(workspace.distance(vn)<=next) continue;
+                workspace.write(vn,next,u,e.type,e.site);
+                queue.emplace(next+remainingXY(v,vxy),-next,v);
             }
         }
         mazeSections.search+=elapsed(seedEnd,std::chrono::steady_clock::now());

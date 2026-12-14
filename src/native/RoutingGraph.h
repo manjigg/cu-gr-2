@@ -1,6 +1,7 @@
 #pragma once
 #include "MultiDieDesign.h"
 #include <atomic>
+#include <memory>
 #include <unordered_map>
 
 namespace native3d {
@@ -9,7 +10,12 @@ struct Edge {
     GREdgeType type;
     int site;
     Edge(GRPoint u, GRPoint v, GREdgeType t, int id=-1): a(std::min(u,v)), b(std::max(u,v)),type(t),site(id) {}
-    bool operator<(const Edge& e) const { return std::tie(a,b,type,site)<std::tie(e.a,e.b,e.type,e.site); }
+    bool operator<(const Edge& e) const {
+        if(a!=e.a) return a<e.a;
+        if(b!=e.b) return b<e.b;
+        if(type!=e.type) return type<e.type;
+        return site<e.site;
+    }
 };
 using Edges=std::set<Edge>;
 using Resource=uint64_t;
@@ -64,6 +70,10 @@ class ResourceReadView {
     uint64_t epoch;
     PreparedRoute old;
     PreparedRoute provisional;
+    // O(1) released-demand lookup for reroutes.  Built when the view owns an
+    // old route so the per-edge demand query does not binary-search the whole
+    // summary on every maze expansion.
+    std::shared_ptr<const std::unordered_map<Resource,double>> oldLookup;
 };
 enum class CapacityPolicy { LegacyStrict, JDAGIntermediate, JDAGFinalStrict };
 class RoutingGraph {
@@ -91,7 +101,8 @@ public:
     double landingRisk(const Edge&,const ResourceReadView* view=nullptr) const;
     std::vector<Edge> neighbors(GRPoint p,int net) const;
     void neighbors(GRPoint p,int net,std::vector<Edge>& out) const;
-    void validate(int net,const Route& route,const ResourceReadView* view=nullptr) const;
+    void validate(int net,const Route& route,const ResourceReadView* view=nullptr,
+                  bool connectivityChecked=false) const;
     bool available(int net,const Edges& edges,const ResourceReadView* view=nullptr) const;
     bool evaluateCompact(int net,const std::vector<Edge>& edges,PathQuality& quality,const ResourceReadView* view=nullptr) const;
     bool evaluateIncrement(int net,const std::vector<Edge>& parent,const Demand& parentDemand,
@@ -118,8 +129,22 @@ public:
     void commit(int net,const Route& route);
     void release(int net);
     const Occupancy& demand() const {return used;}
+    // O(1) ledger query used by the per-round pressure scan.  `usedDense` is the
+    // exact dense mirror of `used` (verified by usedMirrorMismatches()).
+    double usage(Resource id) const {return usedValue(id);}
     size_t usedMirrorMismatches() const;
-    ResourceReadView readView(int net) const {return ResourceReadView(this,net,ledgerVersion,owned.at(net));}
+    ResourceReadView readView(int net) const {
+        PreparedRoute old=owned.at(net);
+        ResourceReadView view(this,net,ledgerVersion,std::move(old));
+        if(view.old) {
+            auto lookup=std::make_shared<std::unordered_map<Resource,double>>();
+            const auto& resources=view.old->resources();
+            lookup->reserve(resources.size()*2+1);
+            for(const auto& r:resources) lookup->emplace(r.first,r.second);
+            view.oldLookup=std::move(lookup);
+        }
+        return view;
+    }
     // Optional per-net whitelist of HBT sites for die-local maze experiments.
     void restrictHbt(int net, std::set<int> sites) { hbtAllow[net] = std::move(sites); }
     void clearHbtRestriction(int net) { hbtAllow.erase(net); }
@@ -200,6 +225,10 @@ private:
     std::array<Resource,2> offsets{};
     Resource volume;
     std::array<std::vector<std::vector<unsigned>>,2> trackCounts;
+    // Precomputed cell centers and wire lengths.  Both are pure functions of
+    // the grid and are queried millions of times by the maze.
+    std::array<std::vector<int64_t>,2> centerLocalX,centerLocalY;
+    std::array<std::vector<std::vector<double>>,2> wireUmTable;
     std::array<std::vector<std::vector<Footprint>>,2> footprints;
     std::array<std::vector<bool>,2> layerPairs;
     std::vector<double> staticCapacity;

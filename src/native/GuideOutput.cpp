@@ -205,9 +205,12 @@ void renderNet(const RoutingGraph& g,const Route& tree,int netId,const GuidePara
     if(gp.edgeLog) out.edges=edgeStream.str();
 }
 }
-Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const std::string& dir,const std::vector<bool>* selected,int hbtLandingOverride) {
+Json writeSolution(const RoutingGraph& g,const std::vector<Route>& routes,const std::string& dir,
+                   const std::vector<bool>* selected,int hbtLandingOverride,
+                   int guideExpandOverride) {
     GuideParams gp;
-    gp.expand=g.model.config.value("guide_expand_gcells", 0);
+    gp.expand=guideExpandOverride>=0?guideExpandOverride:
+        g.model.config.value("guide_expand_gcells", 0);
     gp.along=g.model.config.value("guide_expand_along", false);
     gp.strict=g.model.config.value("guide_expand_strict", false);
     gp.spare=g.model.config.value("guide_expand_spare_fraction", 0.0);

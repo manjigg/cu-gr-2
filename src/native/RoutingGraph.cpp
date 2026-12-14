@@ -16,8 +16,12 @@ int RoutingGraph::cell(int d,int axis,int64_t local) const {
 }
 XY RoutingGraph::center(GRPoint p) const {
     const auto& d=*model.dies.at(p.dieIdx);
-    auto box=d.grid.getCellBox(p);
-    return d.transform.bonded({{box.cx(),box.cy()}});
+    const int64_t local[2]={centerLocalX[p.dieIdx][p.x],centerLocalY[p.dieIdx][p.y]};
+    XY q;
+    for(int i=0;i<2;++i)
+        q[i]=d.transform.offset[i]+
+             int64_t(d.transform.signs[i])*d.transform.scale*local[d.transform.axes[i]];
+    return q;
 }
 RoutingGraph::RoutingGraph(const MultiDieDesign& m):model(m) {
     const auto& j=m.config;
@@ -77,6 +81,27 @@ RoutingGraph::RoutingGraph(const MultiDieDesign& m):model(m) {
         }
     }
     cacheStatic=j.value("enable_resource_cache",true);
+    for(int d=0;d<2;++d) {
+        const auto& grid=m.dies[d]->grid;
+        centerLocalX[d].resize(grid.getSize(0));
+        for(unsigned x=0;x<grid.getSize(0);++x)
+            centerLocalX[d][x]=(grid.getGridline(0,x)+grid.getGridline(0,x+1))/2;
+        centerLocalY[d].resize(grid.getSize(1));
+        for(unsigned y=0;y<grid.getSize(1);++y)
+            centerLocalY[d][y]=(grid.getGridline(1,y)+grid.getGridline(1,y+1))/2;
+        if(cacheStatic) {
+            const unsigned layers=grid.getNumLayers();
+            wireUmTable[d].resize(layers);
+            for(unsigned l=0;l<layers;++l) {
+                const int dir=grid.getLayerDirection(l);
+                const unsigned n=grid.getSize(dir);
+                auto& values=wireUmTable[d][l];
+                values.resize(n,0.);
+                for(unsigned pos=0;pos+1<n;++pos)
+                    values[pos]=double(grid.getEdgeLength(dir,pos))/grid.getLibDBU();
+            }
+        }
+    }
     volume=0;
     for(int d:{0,1}) {
         const auto& die=*m.dies[d];
@@ -409,7 +434,11 @@ void RoutingGraph::neighbors(GRPoint p,int net,std::vector<Edge>& out) const {
 }
 double RoutingGraph::wireUm(const Edge& e) const {
     const auto& g=model.dies[e.a.dieIdx]->grid;
-    auto dir=g.getLayerDirection(e.a.layerIdx);
+    const auto dir=g.getLayerDirection(e.a.layerIdx);
+    if(cacheStatic) {
+        const auto& values=wireUmTable[e.a.dieIdx][e.a.layerIdx];
+        if(e.a[dir]>=0 && e.a[dir]<int(values.size())) return values[e.a[dir]];
+    }
     return double(g.getEdgeLength(dir,e.a[dir]))/g.getLibDBU();
 }
 Resource RoutingGraph::pointId(GRPoint p) const {
@@ -570,6 +599,13 @@ double RoutingGraph::externalDemand(Resource id,const ResourceReadView* view) co
         if(row!=added.end() && row->first==id) total+=row->second;
     }
     if(!view || !view->old) return total;
+    if(view->oldLookup) {
+        const auto old=view->oldLookup->find(id);
+        if(old==view->oldLookup->end()) return total;
+        const double remainder=total-old->second;
+        if(remainder < -1e-12) throw std::logic_error("Released demand exceeds snapshot");
+        return std::abs(remainder)<1e-12?0.:remainder;
+    }
     const auto& demand=view->old->resources();
     const auto old=std::lower_bound(demand.begin(),demand.end(),id,
         [](const std::pair<Resource,double>& item,Resource key){return item.first<key;});
@@ -813,11 +849,21 @@ PreparedRoute RoutingGraph::prepareRoute(int net,const Route& route,bool connect
     }
     return summary;
 }
-void RoutingGraph::validate(int net,const Route& route,const ResourceReadView* view) const {
+void RoutingGraph::validate(int net,const Route& route,const ResourceReadView* view,
+                            bool connectivityChecked) const {
     checkView(net,view);
     Measured measured(Timing::Validate);
     if(!validPoint(route.root)||!available(net,route.edges,view)) throw std::invalid_argument("Infeasible route resources");
-    validateConnectivity(net,route);
+    if(!connectivityChecked) {validateConnectivity(net,route);return;}
+    // The caller's normalizeRoute() already proved the route is a tree that
+    // attaches every terminal access point.  Only the fixed-site contract is
+    // not covered there, so check it directly instead of rebuilding the whole
+    // adjacency again.
+    const auto fixed=fixedByNet.find(net);
+    if(fixed!=fixedByNet.end()) for(int id:fixed->second)
+        if(std::none_of(route.edges.begin(),route.edges.end(),
+                        [&](const Edge& e){return e.type==GREdgeType::HBT && e.site==id;}))
+            throw std::invalid_argument("Fixed site missing");
 }
 void RoutingGraph::commit(int net,const Route& route) {
     if(owned.at(net)) throw std::logic_error("Double commit");
@@ -1006,8 +1052,7 @@ bool RoutingGraph::replacePrepared(int net,const PreparedRoute& prepared,bool av
         const double old=a!=owner->demand.end() && a->first==id?(a++)->second:0;
         const double next=b!=prepared->demand.end() && b->first==id?(b++)->second:0;
         if(old==next) continue;
-        const auto occupied=used.find(id);
-        double total=occupied==used.end()?0:occupied->second;
+        double total=usedValue(id);
         if(total+1e-12<old) throw std::logic_error("Invalid replacement ledger");
         total=total-old+next;
         if(!capacityAllows(id,total) &&
@@ -1036,6 +1081,9 @@ bool RoutingGraph::replacePrepared(int net,const PreparedRoute& prepared,bool av
             model.dies[loc.die]->grid.setWireDemand(loc.layer,loc.x,loc.y,item.second);
         }
     }
+    // The loop above already publishes every changed wire resource.  Unchanged
+    // resources already carry the same grid demand from their own commit, so a
+    // full publishDemand(*prepared) pass would only repeat work.
     index.publish();
     owner=prepared;
     ++ledgerVersion;
@@ -1066,8 +1114,7 @@ void RoutingGraph::publishDemand(const RouteResourceSummary& changed) {
     for(const auto& r:changed.demand) {
         if(r.first>=volume) break;
         const auto loc=location(r.first);
-        auto it=used.find(r.first);
-        model.dies[loc.die]->grid.setWireDemand(loc.layer,loc.x,loc.y,it==used.end()?0:it->second);
+        model.dies[loc.die]->grid.setWireDemand(loc.layer,loc.x,loc.y,usedValue(r.first));
     }
 }
 void RoutingGraph::restoreCheckpointDemand(const Occupancy& recorded) {

@@ -14,6 +14,7 @@
 #include <sys/resource.h>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <boost/filesystem.hpp>
 
 namespace native3d {
@@ -441,7 +442,10 @@ private:
     Edges* lineBuffer = nullptr;
 };
 
-bool normalizeRoute(const RoutingGraph& graph, int net, Route& route) {
+// General path: cycle elimination in input edge order, then leaf pruning around
+// the required access points.  Used only when the fast tree path cannot prove
+// the route is an acyclic tree.
+bool normalizeRouteSlow(const RoutingGraph& graph, int net, Route& route) {
     std::map<GRPoint, GRPoint> parent;
     std::function<GRPoint(GRPoint)> find = [&](GRPoint p) {
         auto it = parent.emplace(p, p).first;
@@ -508,14 +512,92 @@ bool normalizeRoute(const RoutingGraph& graph, int net, Route& route) {
     return true;
 }
 
+// Committed maze and pattern routes are acyclic trees.  For that common case
+// the union-find cycle pass is unnecessary: connectivity is checked once, then
+// every non-required leaf is peeled off.  The resulting edge set is exactly the
+// minimal subtree spanning the required access points, which is the same tree
+// the general path produces.  Routes whose edge count cannot belong to a tree
+// fall back to normalizeRouteSlow().
+bool normalizeRoute(const RoutingGraph& graph, int net, Route& route) {
+    using Adjacency = std::unordered_map<Resource, std::vector<Edge>>;
+    Adjacency adj;
+    adj.reserve(route.edges.size() * 2 + 2);
+    const Resource rootId = graph.nodeId(route.root);
+    adj[rootId];
+    for (const auto& edge : route.edges) {
+        adj[graph.nodeId(edge.a)].push_back(edge);
+        adj[graph.nodeId(edge.b)].push_back(edge);
+    }
+    if (route.edges.size() + 1 != adj.size())
+        return normalizeRouteSlow(graph, net, route);
+    std::vector<GRPoint> required;
+    required.reserve(graph.terminals(net).size() + 1);
+    required.push_back(route.root);
+    std::unordered_set<Resource> requiredIds;
+    requiredIds.reserve(required.capacity() * 2 + 1);
+    requiredIds.insert(rootId);
+    for (const auto& terminal : graph.terminals(net)) {
+        const auto hit = std::find_if(terminal.begin(), terminal.end(),
+            [&](GRPoint p) { return adj.count(graph.nodeId(p)) != 0; });
+        if (hit == terminal.end()) return false;
+        required.push_back(*hit);
+        requiredIds.insert(graph.nodeId(*hit));
+    }
+    {
+        std::unordered_set<Resource> seen;
+        seen.reserve(adj.size() * 2 + 1);
+        std::vector<Resource> todo{rootId};
+        seen.insert(rootId);
+        while (!todo.empty()) {
+            const Resource p = todo.back();
+            todo.pop_back();
+            for (const auto& edge : adj[p]) {
+                const Resource q = graph.nodeId(edge.a) == p ? graph.nodeId(edge.b)
+                                                             : graph.nodeId(edge.a);
+                if (seen.insert(q).second) todo.push_back(q);
+            }
+        }
+        if (seen.size() != adj.size()) return false;
+    }
+    std::vector<Resource> leaves;
+    leaves.reserve(adj.size());
+    for (const auto& item : adj)
+        if (item.second.size() == 1 && !requiredIds.count(item.first))
+            leaves.push_back(item.first);
+    const auto sameEdge = [](const Edge& a, const Edge& b) {
+        return a.type == b.type && a.site == b.site && a.a == b.a && a.b == b.b;
+    };
+    while (!leaves.empty()) {
+        const Resource p = leaves.back();
+        leaves.pop_back();
+        const auto at = adj.find(p);
+        if (at == adj.end() || at->second.size() != 1 || requiredIds.count(p)) continue;
+        const Edge edge = at->second.front();
+        const Resource other = graph.nodeId(edge.a) == p ? graph.nodeId(edge.b)
+                                                         : graph.nodeId(edge.a);
+        route.edges.erase(edge);
+        adj.erase(at);
+        const auto otherIt = adj.find(other);
+        if (otherIt != adj.end()) {
+            auto& edges = otherIt->second;
+            const auto pos = std::find_if(edges.begin(), edges.end(),
+                [&](const Edge& e) { return sameEdge(e, edge); });
+            if (pos != edges.end()) edges.erase(pos);
+            if (edges.size() == 1 && !requiredIds.count(other)) leaves.push_back(other);
+        }
+    }
+    if (!required.empty()) route.root = *std::min_element(required.begin(), required.end());
+    return true;
+}
+
 bool pressured(const RoutingGraph& graph, const NetState& state) {
     if (!state.prepared) return true;
-    const auto& demand = graph.demand();
-    for (const auto& item : state.prepared->resources()) {
-        const auto at = demand.find(item.first);
-        if (at != demand.end() && at->second > graph.capacity(item.first) + 1e-12)
+    // This scan runs for every net in every Stage 3 round.  The dense ledger
+    // mirror turns each query into one array load instead of a std::map find;
+    // the predicate itself is unchanged (total > capacity + epsilon).
+    for (const auto& item : state.prepared->resources())
+        if (graph.usage(item.first) > graph.capacity(item.first) + 1e-12)
             return true;
-    }
     return false;
 }
 
@@ -823,7 +905,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 Route route{root, edges};
                 if (!normalizeRoute(*graph, net, route)) { ++failed; continue; }
                 const auto view = graph->readView(net);
-                graph->validate(net, route, &view);
+                graph->validate(net, route, &view, true);
                 PreparedRoute prepared = graph->prepareRoute(net, route, true);
                 graph->commitPrepared(net, prepared, true);
                 state[net].route = std::move(route);
@@ -903,7 +985,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 CpuAccumulator cpu(validationCpu);
                 ++validateCalls;
                 ++prepareCalls;
-                graph->validate(net, solution.route, &view);
+                graph->validate(net, solution.route, &view, true);
                 prepared = graph->prepareRoute(net, solution.route, true);
             }
             if (current.prepared) {
@@ -985,7 +1067,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 CpuAccumulator cpu(validationCpu);
                 ++validateCalls;
                 ++prepareCalls;
-                graph->validate(net, candidate, &view);
+                graph->validate(net, candidate, &view, true);
                 prepared = graph->prepareRoute(net, candidate, true);
             }
             if (current.prepared) {
@@ -1138,7 +1220,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             }
             {
                 const auto start = Clock::now();
-                graph->validate(net, route, &view);
+                graph->validate(net, route, &view, true);
                 candidate.prepared = graph->prepareRoute(net, route, true);
                 candidate.validationSeconds = secondsSince(start);
             }
@@ -1227,7 +1309,18 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         ++saveBestCalls;
         const auto q = qualityOf(*graph, state);
         if (q.unrouted || q.overflow > 1e-20) return;
-        best = state;
+        // Snapshot only the nets whose committed route changed since the last
+        // snapshot.  A PreparedRoute is the immutable identity of one commit,
+        // so an equal shared pointer pair means the stored route and metadata
+        // are still the committed ones.  This avoids deep-copying every route
+        // set once per Stage 3 round.
+        if (best.size() != state.size()) {
+            best = state;
+            return;
+        }
+        for (size_t net = 0; net < state.size(); ++net)
+            if (best[net].prepared != state[net].prepared)
+                best[net] = state[net];
     };
     saveBest();
 
@@ -2611,6 +2704,16 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         Accumulator timer(outputSeconds);
         CpuAccumulator cpu(outputCpu);
         metrics = writeSolution(*graph, routes, output, &routed);
+        // Experiment-only paired guide control: render a second guide set with
+        // a different gcell expansion from the identical route, so the
+        // detailed A/B isolates guide shape from run-to-run variation.
+        const int dualExpand = graph->model.config.value("guide_expand_dual_gcells", Json(0)).get<int>();
+        if (graph->model.config.value("guide_expand_dual", false) && dualExpand > 0 &&
+            dualExpand != graph->model.config.value("guide_expand_gcells", 0)) {
+            const std::string dualDir = output + "/expand" + std::to_string(dualExpand);
+            boost::filesystem::create_directories(dualDir);
+            writeSolution(*graph, routes, dualDir, &routed, -1, dualExpand);
+        }
         // Same-route control for the HBT landing patch: render the unpatched
         // guides from the identical route into output/nopatch, so the
         // detailed A/B isolates the guide shape from run-to-run variation.
