@@ -1097,3 +1097,143 @@ hbt_assignment.tsv SHA-256 全部匹配。
 `finaltry2_r10` 是一套 7/7、DRC 0、provenance 通过的完整 GR+detailed
 自洽数据。
 
+## 21. `finaltry-time`：精确热路径再优化与 E_r6 完整详细验证（2026-12-14，追加）
+
+分支 `finaltry-time` 从 `finaltry` @`5ee1838` 创建；最终源码提交
+`47adc14`（7 个文件，中文提交信息 `perf: 优化三维稀疏迷宫与资源账本热路径`）。
+重建后的 `build-gpu/route` md5 为
+`c43f9d8170948e0e96c22de6f05417d7`，与产生 106.948 s 的 opt6 二进制
+完全一致；快照见 `result-3/finaltry_time/opt6_synced_source.diff` 与
+`opt6_synced_binary.md5`。
+
+改动（全部保持路由判定精确等价，另有默认关闭的配对 guide 输出实验选项）：
+
+1. `SparseMaze` 热路径：O(1) target/connected 标记、复用 `nodeId`/`center`、
+   deadline 每 64 次扩展检查一次；reserve 复用容器；
+2. Stage 3 `pressured()` 改用 `usedDense` 精确镜像；`saveBest()` 只对
+   `prepared` 指针变化的 net 做增量快照；`replacePrepared()` 去掉重复的
+   全量 grid demand 发布；`publishDemand()` 用 dense 查询；
+3. `normalizeRoute()` 增加无环树快速路径：单次连通性检查 + 非 required
+   叶子剥离，输出与旧 union-find/剪枝算法相同的最小 Steiner 子树；异常
+   route 回退原实现；
+4. `GRPoint`/`Edge` 比较改为直接字段比较（与 tuple 顺序一致）；reroute
+   旧路由 demand 用 O(1) 哈希查询；`normalizeRoute` 已验证连通性后
+   `validate` 跳过重复邻接表构建；预计算 cell center 与 wire 长度表。
+
+实验过程中还试过 opt7（OwnerEdit 改 unordered_map、overflow 差量双指针、
+prepare/validate 顺序合并），C 阵列 10 次 min/median/max 为
+110.876 / 112.656 / 115.279 s，未超过 opt6，已撤回，不包含在 `47adc14`。
+
+### 21.1 C 阵列 10 次总体布线（最终配置，7 case × 单线程）
+
+| 版本 | min | median | mean | max | 备注 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| finaltry2 基线（§20） | 126.850 | 137.543 | 135.748 | 143.712 | 已发布 final 的 10 次 |
+| D（opt4：快速 normalizeRoute 等） | 116.709 | 118.430 | 118.507 | 121.027 | 10/10 合法 |
+| **E（opt6，提交 47adc14）** | **106.948** | **111.621** | **111.600** | **115.914** | 10/10 合法 |
+| F（opt7，已撤回） | 110.876 | 112.656 | 112.879 | 115.279 | 10/10 合法 |
+
+E 组 10 轮总时间（s）：115.914 / 107.126 / 110.109 / 113.979 / 112.137 /
+106.948 / 114.102 / 115.386 / 109.188 / 111.105。
+
+E_r6（106.948 s）逐 case：
+
+| 案例 | RT (s) |
+| --- | ---: |
+| aes | 1.948 |
+| tinyRocket | 3.264 |
+| ethmac | 3.960 |
+| mor1kx | 8.631 |
+| jpegencode | 19.015 |
+| ariane | 24.098 |
+| bp | 46.031 |
+| **合计** | **106.948** |
+
+质量：70 份报告全部 SUCCESS、0 unrouted、0 wire/via/HBT overflow。
+aes / tinyRocket / ethmac / mor1kx / jpegencode 与基线一致；ariane 为基线
+已有的两种 WL 值之一；bp 因代码变快后 Stage-1 wall-clock 预算落点变化，
+WL 4,241,115.620008（基线 4,241,119.820008，−4.2 µm）、via 1,214,819
+（+5）、HBT 17,616 不变——不是逻辑回归。E 中位 111.621 s 对应 H3D 空载
+86.39 s 为 **1.292×**（最好 1.238×）。
+
+数据：`result-3/finaltry_time/E_r1..r10/`，汇总
+`E_10run_summary.md`；D/F 汇总分别为 `D_10run_summary.md`、
+`F_10run_summary.md`。
+
+### 21.2 公平 H3D 阵列（B 组）3 次
+
+`result-3/finaltry_time/B_opt4_r1..r3/`，同一最终配置改为 H3D 阵列：
+
+| 轮次 | 总时间 (s) |
+| --- | ---: |
+| r1 | 119.125 |
+| r2 | 124.036 |
+| r3 | 121.706 |
+
+min / median / max = **119.125 / 121.706 / 124.036 s**；旧 B 组 3 次
+中位 132.587 s → 中位 **−8.2%**，对应 H3D 为 1.409×（最好 1.379×）。
+GR 质量与旧 B 组基本一致（差异 ≤0.02% WL、≤0.008% via、≤0.07% HBT，
+同样来自 Stage-1 预算落点）。注意本次未对 B 阵列重跑 detailed；论文主
+对比仍使用 §2 已验证的 B 组 detailed 数据。
+
+### 21.3 质量变体（B 阵列，单次，相对新 B 基线）
+
+| 变体 | WL | via | HBT | 总时间 (s) | 结论 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| via12 | +0.459% | −0.564% | −2.328% | 116.854 | via↓ 但 WL↑ |
+| via15 | +0.470% | −1.197% | −4.729% | 117.444 | via/HBT↓ 但 WL↑ |
+| guide2 | +0.001% | 0.000% | +0.002% | 114.770 | GR 不变（噪声） |
+| hard_first | +0.449% | +0.333% | +2.274% | 114.079 | 质量全面变差，否决 |
+
+`guide_expand_gcells` 0/1 的旧消融（ethmac G0→G1：detailed WL −0.86%、
+via −3.53%）继续支持 guide1；G2 与 G1 的配对 detailed 实验见 21.4。
+
+### 21.4 ethmac 同路由 G1/G2 配对详细布线（负结果）
+
+同一份 ethmac GR 路由同时写出 G1（expand=1）与 G2（expand=2）两套 guide，
+分别跑相同 TritonRoute 流程：
+
+| 指标 | G1 | G2 | 变化 |
+| --- | ---: | ---: | ---: |
+| detailed WL (µm) | 396,183 | 396,434 | +251（+0.063%） |
+| detailed vias | 209,983 | 208,819 | −1,164（−0.554%） |
+| DRC | 0 | 0 | 持平 |
+| joint connectivity | passed | passed | 持平 |
+| detailed 运行时间 | 1,895 s | 7,916 s | 4.18× |
+
+结论：G2 收益极小且 detailed 时间暴涨，**保留 guide1，不推广 guide2**。
+数据：`result-3/finaltry_time/guidepair/`。
+
+### 21.5 E_r6（106.948 s）完整详细布线验证（2026-12-14）
+
+输入 `result-3/finaltry_time/E_r6/`（106.948 s），详细输出
+`result-3/finaltry_time/detail_E_r6/`；流程同 §17
+（`detailroute-3dchange`，`--jobs 4 --threads 8`，7 case × top/bottom）。
+
+| 案例 | detailed WL (µm) | detailed vias | HBT | DRC | 验证 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| aes | 151,765 | 122,315 | 406 | 0 | PASSED |
+| tinyRocket | 328,282 | 202,112 | 1,966 | 0 | PASSED |
+| ethmac | 392,883 | 209,832 | 3,820 | 0 | PASSED |
+| mor1kx | 1,331,664 | 521,562 | 4,699 | 0 | PASSED |
+| jpegencode | 2,486,661 | 1,387,658 | 17,439 | 0 | PASSED |
+| ariane | 3,080,142 | 1,330,940 | 15,824 | 0 | PASSED |
+| bp | 4,401,029 | 1,871,409 | 17,616 | 0 | PASSED |
+| **合计** | **12,172,426** | **5,645,828** | **61,770** | **0** | **7/7** |
+
+7/7 全部 geometry passed、joint connectivity passed、DRC 0；
+`verify_final_provenance.py` status **PASSED**、0 errors，guides、
+components.jsonl、hbt_assignment.tsv 哈希全部与 E_r6 匹配。
+
+对比旧 C 阵列详细验证 `finaltry2_r10`（§20.4）：
+
+- detailed WL 12,172,763 → **12,172,426 µm**（−337，−0.0028%）；
+- detailed vias 5,647,308 → **5,645,828**（−1,480，−0.0262%）；
+- HBT 61,770 持平；DRC 均 0；aes/ethmac 完全相同，其余 case 差异在
+  ±258 µm / ±1,323 via 以内（Stage-1 预算落点导致的既有微小差异）。
+
+数据：`result-3/finaltry_time/detail_E_r6/`（含
+`final_provenance_check.json`），汇总 `detail_E_r6_summary.md`。
+未修改或覆盖已发布的 final / 旧结果目录；E_r6 为 C 阵列最快样本，
+论文的 H3D 公平主对比仍以 §2 的 B 组数据为准。
+
