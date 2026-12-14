@@ -2072,6 +2072,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         const double stage3CpuStart = cpuSeconds();
         Deadline deadline(stage3Seconds);
         graph->capacityPolicy(CapacityPolicy::JDAGFinalStrict);
+        graph->enableStage3CapacityCache();
         const std::string stage3Order = cfg.value("jdag_stage3_order", std::string("default"));
         if (stage3Order != "default" && stage3Order != "hard_first")
             throw std::invalid_argument("Unknown jdag_stage3_order");
@@ -2083,6 +2084,36 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         size_t stage3Batches = 0, stage3BatchedNets = 0;
         struct SlowAttempt { double seconds; int net; int pins; };
         std::vector<SlowAttempt> slowest;
+        // Stage-3 pressure flags: a committed route can only reduce ledger
+        // usage (validation proves the post-replace total fits capacity), so
+        // the set of over-capacity resources only shrinks during Stage 3.
+        // Start from one exact scan and refresh only nets touched by a route
+        // that released an over-capacity resource; the predicate is identical
+        // to calling pressured() for every net in every round.
+        const bool usePressureFlags = (threadCount == 1 || !parallelStage3);
+        std::vector<uint8_t> pressuredNet;
+        std::unordered_set<Resource> overCapacity;
+        if (usePressureFlags) {
+            pressuredNet.resize(state.size());
+            for (int net = 0; net < int(state.size()); ++net)
+                pressuredNet[net] = pressured(*graph, state[net]) ? 1 : 0;
+            for (const auto& item : graph->demand())
+                if (item.second > graph->capacity(item.first) + 1e-12)
+                    overCapacity.insert(item.first);
+        }
+        auto refreshPressure = [&](int net, const PreparedRoute& oldRoute) {
+            if (!usePressureFlags) return;
+            if (oldRoute) for (const auto& r : oldRoute->resources()) {
+                const auto at = overCapacity.find(r.first);
+                if (at == overCapacity.end()) continue;
+                if (graph->usage(r.first) <= graph->capacity(r.first) + 1e-12) {
+                    overCapacity.erase(at);
+                    for (int owner : graph->users(r.first))
+                        pressuredNet[owner] = pressured(*graph, state[owner]) ? 1 : 0;
+                }
+            }
+            pressuredNet[net] = pressured(*graph, state[net]) ? 1 : 0;
+        };
         for (unsigned round = 0; round < config.stage3Rounds && !deadline.expired(); ++round) {
             bool changed = false;
             std::vector<int> work = order;
@@ -2100,10 +2131,14 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             if (threadCount == 1 || !parallelStage3) {
                 for (int net : work) {
                     if (deadline.expired()) break;
-                    if (!pressured(*graph, state[net])) continue;
+                    if (!pressuredNet[net]) continue;
                     ++processed;
                     const auto attemptStart = Clock::now();
-                    if (mazeAttempt(net, deadline)) changed = true;
+                    const PreparedRoute oldRoute = state[net].prepared;
+                    if (mazeAttempt(net, deadline)) {
+                        changed = true;
+                        refreshPressure(net, oldRoute);
+                    }
                     slowest.push_back({secondsSince(attemptStart), net,
                                        int(graph->terminals(net).size())});
                 }

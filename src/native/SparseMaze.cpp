@@ -45,43 +45,173 @@ thread_local MazeSections mazeSections;
 double elapsed(std::chrono::steady_clock::time_point a,std::chrono::steady_clock::time_point b) {
     return std::chrono::duration<double>(b-a).count();
 }
+// Compact A* label (16 bytes vs 40): predecessor is encoded as a unit move
+// direction for WIRE/VIA, or (site, transition index) for HBT, and recovered
+// during path backtrace.  Layout of Label::meta:
+//   bits 0..23  generation (24-bit stamp; dense is cleared on wrap)
+//   bits 24..25 edge type (0 WIRE, 1 VIA, 2 HBT)
+//   bits 26..28 move code (0..5 unit deltas, 6 seed/self)
+//   bits 29..33 HBT transition index
+//   bits 34..63 HBT site id
 class MazeWorkspace {
     struct Label {
-        uint64_t generation=0;
         double price=0;
-        GRPoint parent{0,0,0};
-        GREdgeType type=GREdgeType::WIRE;
-        int site=-1;
+        uint64_t meta=0;
     };
+    static constexpr uint64_t GEN_MASK=(1ull<<24)-1;
+    static uint64_t encode(GREdgeType type,int dir,int transition=0,int site=0) {
+        return (uint64_t(type)<<24) | (uint64_t(dir)<<26) |
+               (uint64_t(transition)<<29) | (uint64_t(uint32_t(site))<<34);
+    }
     std::vector<Label> dense;
     std::unordered_map<Resource,Label> sparse;
     uint64_t generation=0;
+    uint32_t currentGen=0;
     bool direct=false;
+    Label& slot(Resource id) {return direct?dense[id]:sparse[id];}
 public:
     void next(Resource gridSize,bool useDense) {
         direct=useDense;
         ++generation;
-        if(!generation) {dense.clear();++generation;}
+        currentGen=uint32_t(generation & GEN_MASK);
+        if(!currentGen) {
+            ++generation;
+            currentGen=uint32_t(generation & GEN_MASK);
+            dense.clear();
+        }
         if(direct && dense.size()<gridSize) dense.resize(gridSize);
         if(!direct) sparse.clear();
     }
     double distance(Resource id) const {
         if(direct) {
             const auto& label=dense[id];
-            if(label.generation==generation) return label.price;
+            if((label.meta & GEN_MASK)==currentGen) return label.price;
         } else {
             const auto at=sparse.find(id);
-            if(at!=sparse.end()) return at->second.price;
+            if(at!=sparse.end() && (at->second.meta & GEN_MASK)==currentGen)
+                return at->second.price;
         }
         return std::numeric_limits<double>::infinity();
     }
-    void write(Resource id,double price,GRPoint parent,GREdgeType type=GREdgeType::WIRE,int site=-1) {
-        (direct?dense[id]:sparse[id])={generation,price,parent,type,site};
+    void writeSeed(Resource id,double price) {
+        Label& label=slot(id);
+        label.price=price;
+        label.meta=uint64_t(currentGen) | encode(GREdgeType::WIRE,6);
     }
-    Edge back(Resource id,GRPoint point) const {
+    void writeEdge(Resource id,double price,GRPoint child,GRPoint parent,
+                   const Edge& edge,const RoutingGraph& graph) {
+        int dir=0,transition=0,site=0;
+        GREdgeType type=edge.type;
+        if(type==GREdgeType::HBT) {
+            site=edge.site;
+            const auto at=graph.sites.find(site);
+            if(at!=graph.sites.end()) {
+                const auto& transitions=at->second.transitions;
+                for(size_t k=0;k<transitions.size() && k<32;++k) {
+                    const auto& t=transitions[k];
+                    if(t.type==edge.type && t.site==edge.site &&
+                       t.a==edge.a && t.b==edge.b) {transition=int(k);break;}
+                }
+            }
+            dir=0;
+        } else {
+            const int dx=parent.x-child.x,dy=parent.y-child.y;
+            const int dl=parent.layerIdx-child.layerIdx;
+            if(dx==1) dir=0; else if(dx==-1) dir=1;
+            else if(dy==1) dir=2; else if(dy==-1) dir=3;
+            else if(dl==1) dir=4; else if(dl==-1) dir=5;
+        }
+        Label& label=slot(id);
+        label.price=price;
+        label.meta=uint64_t(currentGen) | encode(type,dir,transition,site);
+    }
+    Edge back(Resource id,GRPoint point,const RoutingGraph& graph) const {
         const auto& label=direct?dense[id]:sparse.at(id);
-        if(label.generation!=generation) throw std::logic_error("Stale maze predecessor");
-        return Edge(point,label.parent,label.type,label.site);
+        if((label.meta & GEN_MASK)!=currentGen) throw std::logic_error("Stale maze predecessor");
+        const auto type=GREdgeType((label.meta>>24)&3);
+        const int dir=int((label.meta>>26)&7);
+        if(type==GREdgeType::HBT) {
+            const int transition=int((label.meta>>29)&31);
+            const int site=int(label.meta>>34);
+            const auto& transitions=graph.sites.at(site).transitions;
+            if(transition>=int(transitions.size()))
+                throw std::logic_error("Invalid HBT predecessor");
+            const Edge& edge=transitions[transition];
+            GRPoint parent(0,0,0,0);
+            if(edge.a==point) parent=edge.b;
+            else if(edge.b==point) parent=edge.a;
+            else throw std::logic_error("Stale HBT predecessor");
+            return Edge(point,parent,GREdgeType::HBT,site);
+        }
+        GRPoint parent=point;
+        if(dir==0) parent.x+=1; else if(dir==1) parent.x-=1;
+        else if(dir==2) parent.y+=1; else if(dir==3) parent.y-=1;
+        else if(dir==4) parent.layerIdx+=1; else if(dir==5) parent.layerIdx-=1;
+        else if(dir!=6) throw std::logic_error("Invalid maze predecessor direction");
+        return Edge(point,parent,type,-1);
+    }
+};
+// Pack a grid point into 64 bits preserving the exact GRPoint order
+// (dieIdx, layerIdx, x, y) used by the old tuple heap tie-breaker.
+inline uint64_t packPoint(GRPoint p) {
+    return (uint64_t(p.dieIdx)<<62) |
+           (uint64_t(p.layerIdx)<<54) |
+           (uint64_t(uint32_t(p.x)&((1u<<27)-1))<<27) |
+           uint64_t(uint32_t(p.y)&((1u<<27)-1));
+}
+inline GRPoint unpackPoint(uint64_t key) {
+    return GRPoint(int(key>>62),int((key>>54)&0xFF),
+                   int((key>>27)&((1ull<<27)-1)),int(key&((1ull<<27)-1)));
+}
+struct MazeItem {
+    double f;
+    double negG;
+    uint64_t point;
+};
+// 4-ary min-heap on (f, -g, point).  All queue keys are unique (a point is
+// only rewritten for a strictly smaller g), so the pop sequence is exactly the
+// sorted key order of std::priority_queue regardless of heap branching factor.
+class MazeHeap {
+    std::vector<MazeItem> data;
+    static bool before(const MazeItem& a,const MazeItem& b) {
+        if(a.f!=b.f) return a.f<b.f;
+        if(a.negG!=b.negG) return a.negG<b.negG;
+        return a.point<b.point;
+    }
+    void up(size_t i) {
+        while(i>0) {
+            const size_t parent=(i-1)/4;
+            if(!before(data[i],data[parent])) break;
+            std::swap(data[i],data[parent]);
+            i=parent;
+        }
+    }
+    void down(size_t i) {
+        const size_t n=data.size();
+        while(true) {
+            const size_t first=4*i+1;
+            if(first>=n) break;
+            size_t best=first;
+            const size_t last=std::min(first+4,n);
+            for(size_t c=first+1;c<last;++c)
+                if(before(data[c],data[best])) best=c;
+            if(!before(data[best],data[i])) break;
+            std::swap(data[i],data[best]);
+            i=best;
+        }
+    }
+public:
+    bool empty() const {return data.empty();}
+    const MazeItem& top() const {return data.front();}
+    void push(const MazeItem& item) {
+        data.push_back(item);
+        up(data.size()-1);
+    }
+    void pop() {
+        if(data.size()==1) {data.pop_back();return;}
+        data.front()=data.back();
+        data.pop_back();
+        down(0);
     }
 };
 }
@@ -467,8 +597,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         exportMazeTask(graph,net,view,connected,targets,lo,hi,treeLow,treeHigh,bounded,nearestL1);
         const auto setupEnd=std::chrono::steady_clock::now();
         mazeSections.setup+=elapsed(selectEnd,setupEnd);
-        using Item=std::tuple<double,double,GRPoint>;
-        std::priority_queue<Item,std::vector<Item>,std::greater<Item>> queue;
+        using Item=MazeItem;
+        MazeHeap queue;
         const auto seedStart=std::chrono::steady_clock::now();
         workspace.next(graph.nodeCount(),denseWorkspace);
         bool lazyPending=lazySeed;
@@ -485,8 +615,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
             for(auto p:connected) {
                 const auto id=graph.nodeId(p);
                 if(workspace.distance(id)==0) continue;
-                workspace.write(id,0,p);
-                queue.emplace(remaining(p),0,p);
+                workspace.writeSeed(id,0.);
+                queue.push(MazeItem{remaining(p),0.,packPoint(p)});
             }
             lazyPending=false;
         };
@@ -508,8 +638,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 const auto p=indexPoints[it->second];
                 const auto id=graph.nodeId(p);
                 if(workspace.distance(id)==0 || boxDistance(p)>radius) continue;
-                workspace.write(id,0,p);
-                queue.emplace(remaining(p),0,p);
+                workspace.writeSeed(id,0.);
+                queue.push(MazeItem{remaining(p),0.,packPoint(p)});
                 ++added;
             }
             mazeSections.seed+=elapsed(shellStart,std::chrono::steady_clock::now());
@@ -526,7 +656,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 // Unseeded tree vertices lie at L1 > seededRadius, so their
                 // f exceeds radius*distancePrice.  While the heap minimum is
                 // below that bound the pop order is the fully-seeded one.
-                if(queue.empty() || std::get<0>(queue.top())>double(seededRadius)*graph.minimumCostPerBondDbu()) {
+                if(queue.empty() || queue.top().f>double(seededRadius)*graph.minimumCostPerBondDbu()) {
                     if(seededRadius>=farRadius) seedAll();
                     else {
                         seededRadius=seededRadius==0?1:std::min<int64_t>(farRadius,seededRadius*2);
@@ -537,14 +667,14 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
             } else if(queue.empty()) break;
             Item current=queue.top();
             queue.pop();
-            const auto u=std::get<2>(current);
-            const auto from=-std::get<1>(current);
+            const auto u=unpackPoint(current.point);
+            const auto from=-current.negG;
             if(from!=workspace.distance(graph.nodeId(u))) continue;
             if(isTarget(u)) {
                 Edges path;
                 GRPoint v=u;
                 while(!isConnected(v)) {
-                    const auto e=workspace.back(graph.nodeId(v),v);
+                    const auto e=workspace.back(graph.nodeId(v),v,graph);
                     path.insert(e);
                     v=(v==e.a?e.b:e.a);
                 }
@@ -615,8 +745,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                         // alive for the remaining target pins.
                         for(const GRPoint& p:newPoints) {
                             const auto id=graph.nodeId(p);
-                            workspace.write(id,0,p);
-                            queue.emplace(remaining(p),0,p);
+                            workspace.writeSeed(id,0.);
+                            queue.push(MazeItem{remaining(p),0.,packPoint(p)});
                         }
                         continue;
                     }
@@ -647,8 +777,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 }
                 double next=from+step;
                 if(workspace.distance(vn)<=next) continue;
-                workspace.write(vn,next,u,e.type,e.site);
-                queue.emplace(next+remainingXY(v,vxy),-next,v);
+                workspace.writeEdge(vn,next,v,u,e,graph);
+                queue.push(MazeItem{next+remainingXY(v,vxy),-next,packPoint(v)});
             }
         }
         mazeSections.search+=elapsed(seedEnd,std::chrono::steady_clock::now());

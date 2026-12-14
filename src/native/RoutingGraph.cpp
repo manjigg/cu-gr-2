@@ -1,6 +1,7 @@
 #include "RoutingGraph.h"
 #include "Profile.h"
 #include <cmath>
+#include <cstdlib>
 #include <unordered_set>
 
 namespace native3d {
@@ -141,6 +142,7 @@ RoutingGraph::RoutingGraph(const MultiDieDesign& m):model(m) {
         }
         staticCapacity.swap(values);
     }
+    landingSlot.assign(volume,-1);
     owned.resize(m.nets.size());
     std::set<XY> positions;
     std::vector<std::pair<XY,XY>> keepouts;
@@ -200,7 +202,13 @@ RoutingGraph::RoutingGraph(const MultiDieDesign& m):model(m) {
                 }
                 stored.transitions.push_back(edge);
                 for(auto p:pts) {
-                    landings[p].push_back(edge);
+                    const Resource pid=pointId(p);
+                    int32_t& slot=landingSlot[pid];
+                    if(slot<0) {
+                        slot=int32_t(landingLists.size());
+                        landingLists.emplace_back();
+                    }
+                    landingLists[slot].push_back(edge);
                     siteLines[p.dieIdx][0].insert(p.x);siteLines[p.dieIdx][1].insert(p.y);
                 }
                 auto a=center(pts[0]),b=center(pts[1]);
@@ -251,12 +259,6 @@ RoutingGraph::RoutingGraph(const MultiDieDesign& m):model(m) {
         for(int position : siteLines[d][a])
             if(position>=0 && position<size) siteLineFlags[d][a][position]=1;
     }
-}
-bool RoutingGraph::validPoint(GRPoint p) const {
-    if(p.dieIdx<0 || p.dieIdx>1) return false;
-    const auto& g=model.dies[p.dieIdx]->grid;
-    return p.x>=0 && p.y>=0 && p.layerIdx>=0 && p.x<int(g.getSize(0)) &&
-           p.y<int(g.getSize(1)) && p.layerIdx<int(g.getNumLayers());
 }
 bool RoutingGraph::allowed(int net,const Edge& e) const {
     if(!validPoint(e.a)||!validPoint(e.b)) return false;
@@ -416,19 +418,37 @@ std::vector<Edge> RoutingGraph::neighbors(GRPoint p,int net) const {
 void RoutingGraph::neighbors(GRPoint p,int net,std::vector<Edge>& out) const {
     if(!validPoint(p)) throw std::out_of_range("Invalid search state");
     out.clear();
-    auto insert=[&](const Edge& e){if(allowed(net,e)) out.push_back(e);};
-    int dir=model.dies[p.dieIdx]->grid.getLayerDirection(p.layerIdx);
+    // Inline the WIRE/VIA legality checks of allowed(); they are pure grid
+    // bounds + direction/layer-pair tests and dominate the maze expansion loop.
+    // Edge order is identical to the generic path (WIRE then VIA for k=-1, +1).
+    const auto& die=*model.dies[p.dieIdx];
+    const auto& grid=die.grid;
+    const int dir=grid.getLayerDirection(p.layerIdx);
+    const int nx=int(grid.getSize(0)),ny=int(grid.getSize(1)),nl=int(grid.getNumLayers());
     for(int k:{-1,1}) {
-        GRPoint q=p; q[dir]+=k; insert(Edge(p,q,GREdgeType::WIRE));
-        q=p; q.layerIdx+=k; insert(Edge(p,q,GREdgeType::VIA));
+        const int coord=p[dir]+k;
+        if(p.layerIdx>=1 && coord>=0 && coord<(dir==0?nx:ny)) {
+            GRPoint q=p; q[dir]=coord;
+            out.push_back(Edge(p,q,GREdgeType::WIRE));
+        }
+        const int layer=p.layerIdx+k;
+        if(layer>=0 && layer<nl) {
+            const int low=std::min(p.layerIdx,layer);
+            const bool exists=cacheStatic?layerPairs[p.dieIdx][low]:
+                die.design->viaTypes().count({low,low+1});
+            if(exists) {
+                GRPoint q=p; q.layerIdx=layer;
+                out.emplace_back(p,q,GREdgeType::VIA);
+            }
+        }
     }
-    auto it=landings.find(p);
-    if(it!=landings.end()) {
+    const int32_t slot=landingSlot[pointId(p)];
+    if(slot>=0) {
         const auto allow=hbtAllow.find(net);
-        for(const auto& e:it->second) {
+        for(const auto& e:landingLists[slot]) {
             if(e.type==GREdgeType::HBT && allow!=hbtAllow.end() &&
                !allow->second.count(e.site)) continue;
-            insert(e);
+            if(allowed(net,e)) out.push_back(e);
         }
     }
 }
@@ -503,6 +523,47 @@ unsigned RoutingGraph::countTracks(int d,int l,int pos) const {
     auto tracks=layer.rangeSearchTracks(interval);
     return tracks.IsValid()?tracks.range()+1:0;
 }
+void RoutingGraph::enableStage3CapacityCache() {
+    if(!cacheStatic || !staticCapacity.empty() || volume>4000000) return;
+    std::vector<double> values(2*volume,0.);
+    for(int d=0;d<2;++d) {
+        const auto& grid=model.dies[d]->grid;
+        const unsigned layers=grid.getNumLayers();
+        const unsigned W=grid.getSize(0),H=grid.getSize(1);
+        const Resource base=offsets[d];
+        for(unsigned l=0;l<layers;++l) {
+            for(unsigned x=0;x<W;++x) {
+                for(unsigned y=0;y<H;++y) {
+                    const Resource pid=base+(Resource(l)*W+x)*H+y;
+                    values[pid]=grid.getEdge(l,x,y).capacity;
+                    if(l+1<layers && layerPairs[d][l]) {
+                        double count=1.;
+                        if(viaCapacity[d]>=0) count=double(viaCapacity[d]);
+                        else for(int idx:{int(l),int(l+1)}) {
+                            const int pos=grid.getLayerDirection(idx)==0?int(y):int(x);
+                            count*=double(trackCounts[d][idx][pos]);
+                        }
+                        values[volume+pid]=count;
+                    }
+                }
+            }
+        }
+    }
+    if(std::getenv("NATIVE_VERIFY_CAPACITY_CACHE")) {
+        for(Resource id=0;id<2*volume;++id) {
+            double expected=0;
+            if(id<volume) expected=capacity(id);
+            else {
+                const auto loc=location(id);
+                if(loc.type!=GREdgeType::VIA || layerPairs[loc.die][loc.layer])
+                    expected=capacity(id);
+            }
+            if(values[id]!=expected)
+                throw std::logic_error("Stage3 capacity cache mismatch");
+        }
+    }
+    staticCapacity.swap(values);
+}
 double RoutingGraph::capacity(Resource id) const {
     Measured measured(Timing::Capacity);
     if(id<staticCapacity.size()) return staticCapacity[id];
@@ -564,10 +625,6 @@ std::vector<int> RoutingGraph::spacingNeighbors(int id) const {
         if(std::hypot(double(a[0]-b[0]),double(a[1]-b[1]))<spacing) candidates.push_back(q->second);
     }
     return candidates;
-}
-void RoutingGraph::checkView(int net,const ResourceReadView* view) const {
-    if(view && (view->graph!=this || view->net!=net || view->epoch!=ledgerVersion))
-        throw std::logic_error("Stale resource view or incorrect net owner");
 }
 const std::vector<int>* RoutingGraph::releasedSites(const ResourceReadView* view) {
     return view && view->old?&view->old->hbtSites():nullptr;
@@ -745,10 +802,9 @@ double RoutingGraph::stepCost(int net,const Edge& edge,const ResourceReadView* v
         // Allocation-free equivalent of resources({edge}) and its marginal
         // quadratic congestion price.  The DP evaluates millions of unit edges,
         // so constructing a std::map per edge is not acceptable.
-        auto add=[&](Resource id,double amount)->bool {
+        auto add=[&](Resource id,double amount,double cap)->bool {
             const double current=externalDemand(id,view);
             const double total=current+amount;
-            const double cap=capacity(id);
             // Inlined equivalent of capacityAllows() with the capacity already
             // loaded; HBT ids are exactly those >= 2*volume, so no location()
             // division is needed for the type test.
@@ -761,19 +817,33 @@ double RoutingGraph::stepCost(int net,const Edge& edge,const ResourceReadView* v
             value+=congestionWeight*(after*after-before*before);
             return true;
         };
+        // SparseMaze passes allowChecked=true only in Stage 3.  Wire capacity
+        // is then read straight from the edge coordinates instead of decoding
+        // the resource id through location() (two integer divisions per query).
+        // The value is identical to capacity(id); Stage 1 keeps the original
+        // lookup so its wall-clock budget behavior is untouched.
+        auto pointCapacity=[&](GRPoint p) {
+            return model.dies[p.dieIdx]->grid.getEdge(p.layerIdx,p.x,p.y).capacity;
+        };
+        auto wireCapacity=[&](GRPoint p) {
+            return allowChecked?pointCapacity(p):capacity(pointId(p));
+        };
         if(edge.type==GREdgeType::WIRE) {
-            if(!add(resourceId(edge),1.)) return inf;
+            const Resource id=resourceId(edge);
+            const double cap=allowChecked?pointCapacity(edge.a):capacity(id);
+            if(!add(id,1.,cap)) return inf;
             return value;
         }
-        if(!add(resourceId(edge),1.)) return inf;
+        const Resource viaId=resourceId(edge);
+        if(!add(viaId,1.,capacity(viaId))) return inf;
         for(auto p:{edge.a,edge.b}) {
             const auto footprint=landingFootprint(p);
             if(!footprint.low && !footprint.high) return inf;
             if(footprint.demand<=0) continue;
-            if(footprint.high && !add(pointId(p),footprint.demand)) return inf;
+            if(footprint.high && !add(pointId(p),footprint.demand,wireCapacity(p))) return inf;
             if(footprint.low) {
                 --p[model.dies[p.dieIdx]->grid.getLayerDirection(p.layerIdx)];
-                if(!add(pointId(p),footprint.demand)) return inf;
+                if(!add(pointId(p),footprint.demand,wireCapacity(p))) return inf;
             }
         }
         return value;

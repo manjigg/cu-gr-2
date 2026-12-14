@@ -79,6 +79,10 @@ enum class CapacityPolicy { LegacyStrict, JDAGIntermediate, JDAGFinalStrict };
 class RoutingGraph {
 public:
     explicit RoutingGraph(const MultiDieDesign&);
+    // Stage-3-only dense capacity cache for grids above the constructor's
+    // 40 MiB constructor-cache cap (bp: 2*volume = 6.56M doubles, 52.5 MB).
+    // Values are identical to capacity(id); Stage 1 behavior is untouched.
+    void enableStage3CapacityCache();
     void capacityPolicy(CapacityPolicy policy) { policyMode=policy; }
     CapacityPolicy capacityPolicy() const { return policyMode; }
     bool jdagMode() const { return jdag; }
@@ -167,7 +171,12 @@ public:
     const std::array<GridGraphView<bool>,2>& congestion() const { return congestionView; }
     void captureCongestion();
     const Parameters& parameters() const { return model.parameters; }
-    bool validPoint(GRPoint p) const;
+    bool validPoint(GRPoint p) const {
+        if(p.dieIdx<0 || p.dieIdx>1) return false;
+        const auto& g=model.dies[p.dieIdx]->grid;
+        return p.x>=0 && p.y>=0 && p.layerIdx>=0 && p.x<int(g.getSize(0)) &&
+               p.y<int(g.getSize(1)) && p.layerIdx<int(g.getNumLayers());
+    }
     unsigned l1Weight(int d) const {return l1Weights.at(d);}
     int stateIndex(GRPoint p) const {return p.layerIdx+(p.dieIdx?model.dies[0]->grid.getNumLayers():0);}
     double layerDistance(int from,int to) const { return layerLower[from][to]; }
@@ -185,7 +194,10 @@ private:
         double demand;
         bool low,high;
     };
-    std::map<GRPoint,std::vector<Edge>> landings;
+    // Dense landing lookup: pointId -> index in landingLists, or -1.  The maze
+    // asks for landings once per expansion, so a map lookup is too expensive.
+    std::vector<int32_t> landingSlot;
+    std::vector<std::vector<Edge>> landingLists;
     // 工艺表按真实层对指定独立于路径的额外接入预留。相同站点仍共享一个物理 ID。
     std::map<Edge,std::vector<std::pair<Resource,double>>> hbtFootprints;
     bool coupled=false;
@@ -203,7 +215,10 @@ private:
     std::array<GridGraphView<bool>,2> congestionView;
     void publishDemand(const RouteResourceSummary& changed);
     uint64_t ledgerVersion=0;
-    void checkView(int net,const ResourceReadView* view) const;
+    void checkView(int net,const ResourceReadView* view) const {
+        if(view && (view->graph!=this || view->net!=net || view->epoch!=ledgerVersion))
+            throw std::logic_error("Stale resource view or incorrect net owner");
+    }
     double externalDemand(Resource id,const ResourceReadView* view) const;
     double usedValue(Resource id) const {
         return id<usedDense.size()?usedDense[id]:(used.count(id)?used.at(id):0.);
