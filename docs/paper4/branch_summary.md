@@ -1237,3 +1237,73 @@ components.jsonl、hbt_assignment.tsv 哈希全部与 E_r6 匹配。
 未修改或覆盖已发布的 final / 旧结果目录；E_r6 为 C 阵列最快样本，
 论文的 H3D 公平主对比仍以 §2 的 B 组数据为准。
 
+## 22. `finaltry-time2`：90 s 以内优化与 H_r6 完整详细验证（2026-12-15，追加）
+
+分支 `finaltry-time2` 从 `finaltry-time` @`7f74a5a` 创建。两轮优化提交：
+
+- `3d612fc`：A* 工作区标签压缩 40→16 字节、64 位 point key + 4-ary
+  最小堆、dense HBT landing 表、Stage 3 线边容量按坐标读取、内联
+  `validPoint`/`checkView`/neighbors 合法性、bp Stage 3 dense 容量缓存、
+  Stage 3 压力标志增量维护。
+- `4cd2364`：消除 A* 启发式每次扩展的 `jdag_maze_astar` JSON 配置查找
+  与 distancePrice/层数/边界缓存；`stepCostStage3`/`wireUm`/`externalDemand`/
+  `neighbors`/`center` 内联；`OwnerEdit` 单次提交有序 vector 暂存；
+  `commitPrepared`/`replacePrepared` 循环合并；`extendPath` vector 差集 +
+  稳定排序 demand 向量；复用 `PreparedRoute` 做容量校验。
+
+### 22.1 第 1 轮（G 组，opt11 @ `3d612fc`）10 次总体布线
+
+| 轮次 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| RT (s) | **99.502** | 100.784 | 102.153 | 103.790 | 99.944 | 103.092 | 103.173 | 102.633 | 102.423 | 102.049 |
+
+min / median / mean / max = **99.502 / 102.288 / 101.954 / 103.790 s**。
+70/70 SUCCESS、0 overflow；质量与基线一致。G_r1（99.502 s）曾启动
+详细布线，随后按用户要求停止，未记为验证结果。
+
+### 22.2 第 2 轮（H 组，opt16 @ `4cd2364`）10 次总体布线
+
+| 轮次 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| RT (s) | 88.060 | 90.040 | 90.392 | 89.874 | 88.502 | **87.036** | 91.524 | 91.169 | 90.205 | 87.110 |
+
+min / median / mean / max = **87.036 / 89.957 / 89.391 / 91.524 s**。
+70/70 SUCCESS、0 overflow；7 个 case 的 WL/via/HBT 在 10 轮中完全确定
+且与基线一致（ariane 为 2,912,918.400003 值）。H_r6（87.036 s）低于
+G_r1（99.502 s）与 99.944 s，被选为详细布线输入。相对 E_r6（106.948 s）
+−19.912 s（−18.62%）；H3D 空载 86.39 s 口径中位 1.041×、最好 1.007×
+（注意这是 C 阵列结果，论文公平主对比仍以 B 组为准）。
+
+### 22.3 H_r6（87.036 s）完整详细布线验证
+
+输入 `result-3/finaltry_time2/H_r6/`，详细输出
+`result-3/finaltry_time2/detail_H_r6/`，流程同 §17。
+
+| 案例 | GR RT (s) | detailed WL (µm) | detailed vias | HBT | DRC | 验证 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| aes | 1.694 | 151,765 | 122,315 | 406 | 0 | PASSED |
+| tinyRocket | 2.766 | 328,282 | 202,112 | 1,966 | 0 | PASSED |
+| ethmac | 3.090 | 392,883 | 209,832 | 3,820 | 0 | PASSED |
+| mor1kx | 7.619 | 1,331,658 | 521,591 | 4,699 | 0 | PASSED |
+| jpegencode | 16.229 | 2,486,661 | 1,387,658 | 17,439 | 0 | PASSED |
+| ariane | 19.399 | 3,080,142 | 1,330,940 | 15,824 | 0 | PASSED |
+| bp | 36.240 | 4,401,029 | 1,871,409 | 17,616 | 0 | PASSED |
+| **合计** | **87.036** | **12,172,420** | **5,645,857** | **61,770** | **0** | **7/7** |
+
+7/7 全部 geometry passed、joint connectivity passed、DRC 0；
+`verify_final_provenance.py` status **PASSED**、0 errors，guides、
+components.jsonl、hbt_assignment.tsv 哈希全部与 H_r6 匹配。
+
+对比：
+
+- vs E_r6（106.948 s；12,172,426 / 5,645,828 / 61,770）：GR **−18.62%**，
+  detailed WL −6 µm（−0.00005%）、vias +29（+0.0005%）、HBT 相同；
+- vs 旧 finaltry2_r10（126.850 s；12,172,763 / 5,647,308 / 61,770）：
+  GR **−31.39%**，detailed WL −343 µm（−0.0028%）、vias −1,451
+  （−0.0257%）、HBT 相同。
+
+数据：`result-3/finaltry_time2/detail_H_r6/`（含
+`final_provenance_check.json`），汇总 `detail_H_r6_summary.md`。
+未修改或覆盖已发布的 final / 旧结果目录；本次结果仍为 C 阵列，
+论文 H3D 公平主对比仍以 §2 的 B 组 detailed 数据为准。
+
