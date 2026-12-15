@@ -37,3 +37,4 @@ profiling/phase_idle.csv
 # GPU probe binaries (keep the .cu sources) GPU probe 二进制（约 800K×9）
 experiments/gpu_maze_probe/gpu_*
 !experiments/gpu_maze_probe/*.cu
+结果文件.zip
