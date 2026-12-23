@@ -1307,3 +1307,47 @@ components.jsonl、hbt_assignment.tsv 哈希全部与 H_r6 匹配。
 未修改或覆盖已发布的 final / 旧结果目录；本次结果仍为 C 阵列，
 论文 H3D 公平主对比仍以 §2 的 B 组 detailed 数据为准。
 
+
+---
+
+## 23. `finaltry-time2` B 阵列 10 次总体布线与 B_r7（85.816 s）完整详细验证（2026-12-19，追加）
+
+分支 `finaltry-time2` @ `4cd2364`，二进制 `/tmp/route_finaltry_time_opt16`
+（md5 `b610fbf585da895cac03e7074c58a650`）。输入使用
+`result-3/finaltry_experiment/02_fairness/manifests_h3d_array`（公平 B 阵列，
+H3D 同口径 `origin=[0,140]`、`pitch=[6000,6400]`；站点数逐 case 与 H3D 可用数一致）。
+每次 7 case 并行、每 case `--threads 1`。
+
+### 23.1 B 阵列 10 次总体布线
+
+| 轮次 | B_r1 | B_r2 | B_r3 | B_r4 | B_r5 | B_r6 | B_r7 | B_r8 | B_r9 | B_r10 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RT (s) | 92.262 | 88.789 | 88.918 | 90.599 | 90.848 | 86.703 | **85.816** | 91.007 | 87.182 | 85.902 |
+
+min / median / mean / max = **85.816 / 88.854 / 88.803 / 92.262 s**。
+70/70 SUCCESS、0 unrouted、0 overflow；HBT 全部 61,175；GR WL 11,648,715.2–11,648,723.6 µm、
+GR via 3,830,502–3,830,504。详细汇总见 `result-3/finaltry_time2/B_10run_summary.md`。
+
+### 23.2 B_r7（85.816 s）完整详细布线验证
+
+| case | GR RT (s) | detailed WL (µm) | detailed vias | HBT | DRC | 验证 |
+|---|---:|---:|---:|---:|---:|---|
+| aes | 1.636 | 151,788 | 122,275 | 408 | 0 | PASSED |
+| tinyRocket | 2.753 | 331,266 | 202,486 | 1,967 | 0 | PASSED |
+| ethmac | 3.373 | 396,210 | 209,976 | 3,789 | 0 | PASSED |
+| mor1kx | 8.855 | 1,331,246 | 521,611 | 4,671 | 0 | PASSED |
+| jpegencode | 15.776 | 2,488,520 | 1,386,756 | 17,371 | 0 | PASSED |
+| ariane | 19.649 | 3,085,066 | 1,330,470 | 15,757 | 0 | PASSED |
+| bp | 33.774 | 4,408,511 | 1,871,518 | 17,212 | 0 | PASSED |
+| **合计** | **85.816** | **12,192,607** | **5,645,092** | **61,175** | **0** | **7/7** |
+
+7/7 全部 geometry passed、joint connectivity passed、DRC 0；
+`result-3/finaltry_time2/detail_B_r7/final_provenance_check.json` status **PASSED**、0 errors。
+相对 H3D 逐 case 合计（12,590,432 / 5,896,904 / 78,649）：
+detailed WL −3.16%、vias −4.27%、HBT −22.22%。
+
+首次 B 阵列运行 `B_r1`（92.262 s）的详细验证仍保留在 `detail_B_r1/`：
+12,193,203 µm / 5,645,415 / 61,175，7/7 PASSED、provenance PASSED。
+B_r7 相对 B_r1：WL −596 µm、vias −323、HBT 相同。
+详细汇总见 `result-3/finaltry_time2/detail_B_r7_summary.md`。
+未修改或覆盖已有 H_r6/C 阵列、B_r1 及旧结果目录。
