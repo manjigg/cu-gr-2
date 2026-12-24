@@ -281,6 +281,49 @@ Stage 3 每一步要从未连接引脚中选“离当前树最近”的目标引
 
 > **62.657 s 的核心总体布线是 CPU 单线程结果；GPU 只做一次设备检查/门控，没有参与最近点或路径计算；多线程只出现在路由后的 guide 输出（8 线程）和后来独立运行的 detailed 验证中（jobs=7, threads=8）。**
 
+### 0.3.4 GPU 实测结论（10 轮）
+
+为了确认“如果真正把 GPU 近邻查询接回当前 `finaltry-time3` 是否还能更快”，做了一次临时 GPU 实测：
+
+- 环境：4× NVIDIA A800 80GB；`build-gpu` 带 CUDA；临时补丁恢复了 `GpuSelect::query()` / `queryIncremental()` 的实际调用（补丁保存于 `result-3/finaltry_time3_v4/gpu_kernel_test.patch`；测试后源码已恢复，`build-gpu/route` 回到原始 `f9e1c6bb...` 二进制）。
+- 正确性检查：aes 上开启 `jdag_maze_gpu_select_check=true`，GPU 增量查询与 GPU 全量扫描结果逐点一致。
+
+**B 阵列 7-case 单轮对照**（其他 manifest/config 与 W_r6 相同）：
+
+| 配置 | 7 case 总 RT (s) | 相对 W_r6 (62.657 s) | WL (µm) | vias | HBT | 状态 |
+|---|---:|---:|---:|---:|---:|---|
+| CPU 基线（W_r6） | **62.657** | — | 11,648,719.4 | 3,830,503 | 61,175 | 7/7 SUCCESS |
+| GPU 全量查询 `GpuSelect::query` | **70.747** | **+12.9%** | 11,648,723.6 | 3,830,502 | 61,175 | 7/7 SUCCESS |
+| GPU 增量查询 `queryIncremental` | **67.881** | **+8.3%** | 11,648,721.5 | 3,830,502 | 61,175 | 7/7 SUCCESS |
+
+单轮逐 case（GPU 增量 vs CPU 基线）：aes 1.655 vs 1.310 s、tinyRocket 2.439 vs 2.380 s、ethmac 3.214 vs 2.460 s、mor1kx 5.895 vs 5.864 s、jpegencode 11.225 vs 12.129 s、ariane 15.010 vs 14.487 s、bp 28.442 vs 24.028 s。所有 case 均 SUCCESS、0 overflow、0 unrouted，WL/vias/HBT 与 CPU 基线基本一致（WL 差异在 2–4 µm 噪声级）。
+
+**GPU 增量查询 10 轮 B 阵列结果**（`jdag_maze_gpu_select_kernel=true` + `jdag_maze_gpu_select_incremental=true`）：
+
+| 轮次 | WL (µm) | vias | HBT | RT (s) |
+|---|---:|---:|---:|---:|
+| G_r1 | 11,648,708.90 | 3,830,502 | 61,175 | 69.311 |
+| G_r2 | 11,648,708.90 | 3,830,502 | 61,175 | 67.184 |
+| G_r3 | 11,648,652.20 | 3,830,526 | 61,176 | 71.088 |
+| G_r4 | 11,648,721.50 | 3,830,502 | 61,175 | 66.994 |
+| G_r5 | 11,648,721.50 | 3,830,502 | 61,175 | 66.324 |
+| G_r6 | 11,648,721.50 | 3,830,502 | 61,175 | 66.868 |
+| G_r7 | 11,648,721.50 | 3,830,502 | 61,175 | 67.328 |
+| G_r8 | 11,648,719.40 | 3,830,503 | 61,175 | 67.650 |
+| G_r9 | 11,648,717.30 | 3,830,503 | 61,175 | 67.467 |
+| G_r10 | 11,648,721.50 | 3,830,502 | 61,175 | 68.286 |
+
+- RT：min / median / mean / max = **66.324 / 67.397 / 67.850 / 71.088 s**；
+- 70/70 SUCCESS、0 overflow、0 unrouted；HBT 9 轮 61,175，G_r3 为 61,176；
+- 相对 CPU W 组 10 轮均值 64.950 s：**+4.47%**；相对 CPU W_r6 62.657 s：**+8.29%**。
+
+**结论**：
+
+> **当前 `finaltry-time3` 代码用真实 GPU kernel 做近邻查询反而更慢：GPU 增量 10 轮均值 67.850 s，GPU 全量单轮 70.747 s，而 CPU 基线 W_r6 为 62.657 s。**  
+> 原因是 CPU 精确增量缓存只更新新增路径顶点，开销极小；GPU 需要按 pin pass 做 kernel launch/传输/同步，且只在 ≥512-pin 的巨网启用，抵消不了固定开销。因此 **62.657 s 的最优结果仍然是 CPU 单线程版本，不应归功于 GPU**。
+
+数据目录：`result-3/finaltry_time4/gpu_inc_G_r1` ～ `gpu_inc_G_r10`、汇总 `gpu_inc_G_10run_summary.md`；GPU 探针输出 `gpu_kernel_inc_all`、`gpu_kernel_full_all`、`gpu_probe_bp_inc`、`gpu_probe_bp_full`、`gpu_probe_check_aes`。
+
 ---
 
 ## 1. 时间演进总表
