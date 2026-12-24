@@ -1351,3 +1351,92 @@ detailed WL −3.16%、vias −4.27%、HBT −22.22%。
 B_r7 相对 B_r1：WL −596 µm、vias −323、HBT 相同。
 详细汇总见 `result-3/finaltry_time2/detail_B_r7_summary.md`。
 未修改或覆盖已有 H_r6/C 阵列、B_r1 及旧结果目录。
+
+
+---
+
+## 24. `finaltry-time3` B 阵列 10 次总体布线、W_r6 详细验证与三阶段时间占比（2026-12-24，追加）
+
+分支 `finaltry-time3` @ `8769770`（`perf: 优化 JDAG 全局布线热路径并保持解等价`），
+二进制 `/tmp/route_finaltry_time3_v9`（md5 `f9e1c6bb96bdde40aed829096f3a6be6`，
+与 `build-gpu/route` 一致）。输入使用公平 B 阵列
+`result-3/finaltry_experiment/02_fairness/manifests_h3d_array`；每轮 7 case 并行、
+每 case `--threads 1`。本轮优化保持路由/guide 决定确定等价，Stage-1 关闭的
+ariane/bp 确定性对照与优化前 route/guide 哈希一致。
+
+### 24.1 W 组 10 次总体布线
+
+| 轮次 | W_r1 | W_r2 | W_r3 | W_r4 | W_r5 | W_r6 | W_r7 | W_r8 | W_r9 | W_r10 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RT (s) | 65.254 | 64.639 | 65.504 | 64.890 | 65.861 | **62.657** | 64.619 | 64.532 | 65.585 | 65.963 |
+
+min / median / mean / max = **62.657 / 65.072 / 64.950 / 65.963 s**。
+70/70 SUCCESS、0 overflow、0 unrouted；每轮 HBT 合计均为 `61,175`。
+详细汇总见 `result-3/finaltry_time3_v4/W_10run_summary.md`。
+
+### 24.2 W_r6（62.657 s）完整详细布线验证
+
+| case | GR RT (s) | detailed WL (µm) | detailed vias | HBT | DRC | 验证 |
+|---|---:|---:|---:|---:|---:|---|
+| aes | 1.310 | 151,788 | 122,275 | 408 | 0 | PASSED |
+| tinyRocket | 2.380 | 331,390 | 202,725 | 1,967 | 0 | PASSED |
+| ethmac | 2.460 | 396,185 | 209,978 | 3,789 | 0 | PASSED |
+| mor1kx | 5.864 | 1,331,246 | 521,611 | 4,671 | 0 | PASSED |
+| jpegencode | 12.129 | 2,488,520 | 1,386,756 | 17,371 | 0 | PASSED |
+| ariane | 14.487 | 3,085,145 | 1,330,231 | 15,757 | 0 | PASSED |
+| bp | 24.028 | 4,407,791 | 1,871,037 | 17,212 | 0 | PASSED |
+| **合计** | **62.657** | **12,192,065** | **5,644,613** | **61,175** | **0** | **7/7** |
+
+7/7 全部 geometry passed、joint connectivity passed、DRC 0；
+`result-3/finaltry_time3_v4/detail_W_r6/final_provenance_check.json` status
+**PASSED**、0 errors。详细批处理实际 wall 约 4 小时 33 分钟
+（2026-12-24 01:11:38 → 05:45:12，jobs=7、threads=8）。详细汇总见
+`result-3/finaltry_time3_v4/detail_W_r6_summary.md`；未修改或覆盖已发布
+final / 旧结果目录，论文 B 组主对比仍保留原统一版本数据。
+
+### 24.3 W_r6 三阶段时间占比
+
+计时口径为 `routing_total_seconds`：路由器入口到最终合法提交，不含输入导入、
+guide 输出（W_r6 guide 输出 20.017 s）。阶段时间为 `routing_statistics.json`
+中 `stage1_seconds / stage2_seconds / stage3_seconds`。
+
+| 阶段 | 时间 (s) | 占 routing_total | 占三阶段合计 |
+|---|---:|---:|---:|
+| Stage 1：联合 DP 初始布线 | 3.521 | 5.62% | 6.49% |
+| Stage 2：portal DAG 增广/事务重布 | 0.000021 | ~0.00% | ~0.00% |
+| Stage 3：严格容量三维稀疏迷宫 | 50.712 | 80.94% | 93.51% |
+| 三阶段合计 | 54.233 | 86.55% | 100% |
+| 其他 | 8.424 | 13.44% | — |
+| **routing_total** | **62.657** | **100%** | — |
+
+其他 8.424 s 的组成：初始化 3.012 s（4.81%）、单 die `local_pattern`
+预处理 3.106 s（4.96%，主要发生在 bp）、预处理/网排序/快照等 2.306 s（3.68%）。
+
+逐 case 阶段时间（s）：
+
+| case | Stage1 | Stage2 | Stage3 | Stage3 占该 case total |
+|---|---:|---:|---:|---:|
+| aes | 0.5159 | ~0 | 0.6435 | 49.10% |
+| tinyRocket | 0.5008 | ~0 | 1.6911 | 71.06% |
+| ethmac | 0.5010 | ~0 | 1.7381 | 70.67% |
+| mor1kx | 0.5018 | ~0 | 4.8444 | 82.62% |
+| jpegencode | 0.5009 | ~0 | 10.3667 | 85.47% |
+| ariane | 0.5007 | ~0 | 12.6956 | 87.64% |
+| bp | 0.5001 | ~0 | 18.7325 | 77.96% |
+
+10 轮总体均值口径：Stage1 3.521 s（5.42%）、Stage2 约 0 s、Stage3
+平均 52.045 s（80.13%），Stage3 占比范围 79.4%–81.4%。
+
+关键观察：
+
+- 当前最终配置实际是“Stage 1 短 seed + Stage 3 严格迷宫为主”：
+  每个 case 的 `seed_seconds = 0.5`，Stage1 均在约 0.500 s 触发
+  `SEARCH_LIMIT`，总计 3.521 s；Stage2 因 manifest `jdag_stage2_rounds = 0`
+  未执行；Stage3 总 50.712 s，占核心路由 80.94%。
+- Stage 3 的绝对主体是 SparseMaze 搜索：全局 `maze_seconds = 41.762 s`，
+  占 `routing_total` 的 **66.65%**、占 Stage 3 wall 的 **82.35%**；
+  其余为提交、校验、替换、压力刷新、快照等。全局 `commit_seconds = 3.519 s`、
+  `validation_seconds = 1.330 s`、`save_best` 1.020 s（commit/validation
+  包含 Stage1 与 local pattern 的提交校验）。
+- 设计越大 Stage3 占比越高（ariane 87.64%，jpegencode 85.47%）；继续压缩
+  核心时间的主要目标仍是 Stage 3 的迷宫搜索与严格容量事务开销。
