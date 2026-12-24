@@ -747,6 +747,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     const double localPatternSeconds = cfg.value("jdag_local_pattern_seconds", 0.0);
     if (!std::isfinite(localPatternSeconds) || localPatternSeconds < 0)
         throw std::invalid_argument("Invalid local pattern budget");
+    const int localPatternMinPins = std::max(1, cfg.value(
+        "jdag_local_pattern_min_pins", Json(1)).get<int>());
     auto globalNetName = [&](int net) {
         return graph->model.nets[net].localNet[0] >= 0 ?
             graph->model.dies[0]->design->getAllNets().at(graph->model.nets[net].localNet[0]).getName() :
@@ -754,6 +756,15 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     };
     if (!std::isfinite(repairSeconds) || repairSeconds < 0)
         throw std::invalid_argument("Invalid repair budget");
+    const double wlRefineSeconds = cfg.value("jdag_wl_refine_seconds", 0.0);
+    if (!std::isfinite(wlRefineSeconds) || wlRefineSeconds < 0)
+        throw std::invalid_argument("Invalid WL refinement budget");
+    const int wlRefineRounds = std::max(1, cfg.value(
+        "jdag_wl_refine_rounds", Json(1)).get<int>());
+    const int wlRefineMaxNets = std::max(0, cfg.value(
+        "jdag_wl_refine_max_nets", Json(0)).get<int>());
+    const bool wlRefineLocalFirst = cfg.value(
+        "jdag_wl_refine_local_first", false);
     const double alphaO = cfg.value("jdag_overflow_weight", 1.0);
     if (!std::isfinite(alphaO) || alphaO < 0)
         throw std::invalid_argument("Invalid overflow weight");
@@ -888,6 +899,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             if (hasTop == hasBtm) continue;  // cross-die or unmapped
             const int die = hasTop ? 0 : 1;
             auto access = graph->terminals(net);
+            if (int(access.size()) < localPatternMinPins) continue;
             if (access.empty()) { ++failed; continue; }
             try {
                 GRNet local(net, globalNetName(net), access, nullptr);
@@ -2408,6 +2420,50 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         }
         report["repair_seconds"] = secondsSince(start);
         report["repair_processed"] = processed;
+    }
+
+    // Optional strict-capacity wirelength refinement pass.  The normal Stage 3
+    // only revisits nets that are over capacity or unrouted; after a complete
+    // zero-overflow route, earlier resource choices can leave later nets with
+    // avoidable detours.  Re-evaluate the largest committed routes against the
+    // live ledger (releasing each net's own old demand through ResourceReadView)
+    // and accept only a strictly lower-cost lexicographic improvement.
+    if (wlRefineSeconds > 0 && graph->overflowSquared() <= 1e-20) {
+        const auto start = Clock::now();
+        Deadline deadline(wlRefineSeconds);
+        size_t processed = 0, accepted = 0;
+        std::vector<std::pair<double, int>> work;
+        work.reserve(state.size());
+        for (int net = 0; net < int(state.size()); ++net)
+            if (state[net].prepared)
+                work.emplace_back(state[net].prepared->cost(), net);
+        std::stable_sort(work.begin(), work.end(),
+            [&](const auto& a, const auto& b) {
+                if (wlRefineLocalFirst) {
+                    const bool la = state[a.second].method == "local_pattern";
+                    const bool lb = state[b.second].method == "local_pattern";
+                    if (la != lb) return la;
+                }
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+        if (wlRefineMaxNets > 0 && int(work.size()) > wlRefineMaxNets)
+            work.resize(size_t(wlRefineMaxNets));
+        for (int round = 0; round < wlRefineRounds && !deadline.expired(); ++round) {
+            bool changed = false;
+            for (const auto& item : work) {
+                if (deadline.expired()) break;
+                ++processed;
+                if (mazeAttempt(item.second, deadline)) {
+                    ++accepted;
+                    changed = true;
+                }
+            }
+            if (changed) saveBest();
+            if (!changed) break;
+        }
+        report["wl_refine_seconds"] = secondsSince(start);
+        report["wl_refine_processed"] = processed;
+        report["wl_refine_accepted"] = accepted;
     }
 
     // Optional HBT local reassignment after all nets are routed.  Every
