@@ -81,7 +81,7 @@ struct Counters {
 };
 
 struct NetState {
-    Route route{{0, 0, 0}, {}};
+    std::shared_ptr<Route> route;
     PreparedRoute prepared;
     std::shared_ptr<const ProjectedTopology> topology;
     std::string method = "unrouted";
@@ -519,74 +519,97 @@ bool normalizeRouteSlow(const RoutingGraph& graph, int net, Route& route) {
 // the general path produces.  Routes whose edge count cannot belong to a tree
 // fall back to normalizeRouteSlow().
 bool normalizeRoute(const RoutingGraph& graph, int net, Route& route) {
-    using Adjacency = std::unordered_map<Resource, std::vector<Edge>>;
-    Adjacency adj;
-    adj.reserve(route.edges.size() * 2 + 2);
+    struct AdjEdge { Edge edge; int other; };
+    using Adj = boost::container::small_vector<AdjEdge, 3>;
     const Resource rootId = graph.nodeId(route.root);
-    adj[rootId];
+    std::vector<Resource> ids;
+    ids.reserve(route.edges.size() * 2 + 1);
+    ids.push_back(rootId);
     for (const auto& edge : route.edges) {
-        adj[graph.nodeId(edge.a)].push_back(edge);
-        adj[graph.nodeId(edge.b)].push_back(edge);
+        ids.push_back(graph.nodeId(edge.a));
+        ids.push_back(graph.nodeId(edge.b));
     }
-    if (route.edges.size() + 1 != adj.size())
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    if (ids.size() != route.edges.size() + 1)
         return normalizeRouteSlow(graph, net, route);
+    const int n = int(ids.size());
+    std::vector<Adj> adj;
+    adj.resize(size_t(n));
+    std::vector<GRPoint> points;
+    points.reserve(size_t(n));
+    for (int i = 0; i < n; ++i) points.emplace_back(0, 0, 0, 0);
+    auto indexOf = [&](Resource id) -> int {
+        return int(std::lower_bound(ids.begin(), ids.end(), id) - ids.begin());
+    };
+    const int rootIndex = indexOf(rootId);
+    points[rootIndex] = route.root;
+    for (const auto& edge : route.edges) {
+        const int ia = indexOf(graph.nodeId(edge.a));
+        const int ib = indexOf(graph.nodeId(edge.b));
+        if (ia == ib) return normalizeRouteSlow(graph, net, route);
+        points[ia] = edge.a;
+        points[ib] = edge.b;
+        adj[ia].push_back({edge, ib});
+        adj[ib].push_back({edge, ia});
+    }
     std::vector<GRPoint> required;
     required.reserve(graph.terminals(net).size() + 1);
     required.push_back(route.root);
-    std::unordered_set<Resource> requiredIds;
-    requiredIds.reserve(required.capacity() * 2 + 1);
-    requiredIds.insert(rootId);
+    std::vector<uint8_t> requiredIds(size_t(n), 0);
+    requiredIds[rootIndex] = 1;
     for (const auto& terminal : graph.terminals(net)) {
         const auto hit = std::find_if(terminal.begin(), terminal.end(),
-            [&](GRPoint p) { return adj.count(graph.nodeId(p)) != 0; });
+            [&](GRPoint p) {
+                const Resource id = graph.nodeId(p);
+                return std::binary_search(ids.begin(), ids.end(), id);
+            });
         if (hit == terminal.end()) return false;
+        const int index = indexOf(graph.nodeId(*hit));
         required.push_back(*hit);
-        requiredIds.insert(graph.nodeId(*hit));
+        requiredIds[index] = 1;
     }
     {
-        std::unordered_set<Resource> seen;
-        seen.reserve(adj.size() * 2 + 1);
-        std::vector<Resource> todo{rootId};
-        seen.insert(rootId);
+        std::vector<uint8_t> seen(size_t(n), 0);
+        std::vector<int> todo;
+        todo.reserve(size_t(n));
+        todo.push_back(rootIndex);
+        seen[rootIndex] = 1;
+        size_t reached = 1;
         while (!todo.empty()) {
-            const Resource p = todo.back();
+            const int p = todo.back();
             todo.pop_back();
-            for (const auto& edge : adj[p]) {
-                const Resource q = graph.nodeId(edge.a) == p ? graph.nodeId(edge.b)
-                                                             : graph.nodeId(edge.a);
-                if (seen.insert(q).second) todo.push_back(q);
+            for (const auto& ae : adj[p]) {
+                if (seen[ae.other]) continue;
+                seen[ae.other] = 1;
+                ++reached;
+                todo.push_back(ae.other);
             }
         }
-        if (seen.size() != adj.size()) return false;
+        if (reached != size_t(n)) return false;
     }
-    std::vector<Resource> leaves;
-    leaves.reserve(adj.size());
-    for (const auto& item : adj)
-        if (item.second.size() == 1 && !requiredIds.count(item.first))
-            leaves.push_back(item.first);
+    std::vector<int> leaves;
+    leaves.reserve(size_t(n));
+    for (int i = 0; i < n; ++i)
+        if (adj[i].size() == 1 && !requiredIds[i]) leaves.push_back(i);
     const auto sameEdge = [](const Edge& a, const Edge& b) {
         return a.type == b.type && a.site == b.site && a.a == b.a && a.b == b.b;
     };
     while (!leaves.empty()) {
-        const Resource p = leaves.back();
+        const int p = leaves.back();
         leaves.pop_back();
-        const auto at = adj.find(p);
-        if (at == adj.end() || at->second.size() != 1 || requiredIds.count(p)) continue;
-        const Edge edge = at->second.front();
-        const Resource other = graph.nodeId(edge.a) == p ? graph.nodeId(edge.b)
-                                                         : graph.nodeId(edge.a);
-        route.edges.erase(edge);
-        adj.erase(at);
-        const auto otherIt = adj.find(other);
-        if (otherIt != adj.end()) {
-            auto& edges = otherIt->second;
-            const auto pos = std::find_if(edges.begin(), edges.end(),
-                [&](const Edge& e) { return sameEdge(e, edge); });
-            if (pos != edges.end()) edges.erase(pos);
-            if (edges.size() == 1 && !requiredIds.count(other)) leaves.push_back(other);
-        }
+        if (adj[p].size() != 1 || requiredIds[p]) continue;
+        const AdjEdge ae = adj[p].front();
+        route.edges.erase(ae.edge);
+        adj[p].clear();
+        auto& other = adj[ae.other];
+        const auto pos = std::find_if(other.begin(), other.end(),
+            [&](const AdjEdge& x) { return x.other == p && sameEdge(x.edge, ae.edge); });
+        if (pos != other.end()) other.erase(pos);
+        if (other.size() == 1 && !requiredIds[ae.other]) leaves.push_back(ae.other);
     }
-    if (!required.empty()) route.root = *std::min_element(required.begin(), required.end());
+    if (!required.empty())
+        route.root = *std::min_element(required.begin(), required.end());
     return true;
 }
 
@@ -908,7 +931,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 PreparedRoute prepared = graph->prepareRoute(net, route, true);
                 graph->validatePrepared(net, route, prepared, &view);
                 graph->commitPrepared(net, prepared, true);
-                state[net].route = std::move(route);
+                state[net].route = std::make_shared<Route>(std::move(route));
                 state[net].prepared = prepared;
                 state[net].method = "local_pattern";
                 state[net].reason.clear();
@@ -1009,7 +1032,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                     return false;
                 }
             }
-            current.route = std::move(solution.route);
+            current.route = std::make_shared<Route>(std::move(solution.route));
             current.prepared = prepared;
             current.proxy = solution.proxy;
             current.reason.clear();
@@ -1086,7 +1109,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 ++commitCalls;
                 graph->commitPrepared(net, prepared, true);
             }
-            current.route = std::move(candidate);
+            current.route = std::make_shared<Route>(std::move(candidate));
             current.prepared = prepared;
             current.method = "sparse_maze";
             current.reason.clear();
@@ -1284,7 +1307,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                         attempt(net, 0, config.portalWidth, deadline, 1, false);
                     } else {
                         graph->commitPrepared(net, candidate.prepared);
-                        state[net].route = std::move(candidate.route);
+                        state[net].route = std::make_shared<Route>(std::move(candidate.route));
                         state[net].prepared = candidate.prepared;
                         state[net].proxy = candidate.proxy;
                         state[net].method = candidate.method;
@@ -1421,7 +1444,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 graph->validate(net, route, &view);
                 PreparedRoute prepared = graph->prepareRoute(net, route, true);
                 graph->commitPrepared(net, prepared, true);
-                state[net].route = std::move(route);
+                state[net].route = std::make_shared<Route>(std::move(route));
                 state[net].prepared = prepared;
                 state[net].method = "single_die_pattern_fallback";
                 state[net].reason.clear();
@@ -1567,7 +1590,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             }
             graph->capacityPolicy(policy);
             if (!committed) continue;
-            state[net].route = std::move(route);
+            state[net].route = std::make_shared<Route>(std::move(route));
             state[net].prepared = prepared;
             state[net].method = "high_fanout_pattern_fallback";
             state[net].reason.clear();
@@ -1767,7 +1790,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 try {
                     graph->validate(net, candidate.route, &view);
                     graph->commitPrepared(net, candidate.prepared);
-                    state[net].route = std::move(candidate.route);
+                    state[net].route = std::make_shared<Route>(std::move(candidate.route));
                     state[net].prepared = candidate.prepared;
                     state[net].method = "multiportal_dp";
                     state[net].reason.clear();
@@ -1863,7 +1886,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                         graph->validate(net, route, &view);
                         PreparedRoute prepared = graph->prepareRoute(net, route, true);
                         graph->commitPrepared(net, prepared, true);
-                        state[net].route = std::move(route);
+                        state[net].route = std::make_shared<Route>(std::move(route));
                         state[net].prepared = prepared;
                         state[net].method = "multiportal_backbone";
                         state[net].reason.clear();
@@ -1988,7 +2011,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             graph->validate(net, route, &view);
             PreparedRoute prepared = graph->prepareRoute(net, route, true);
             graph->commitPrepared(net, prepared, true);
-            state[net].route = std::move(route);
+            state[net].route = std::make_shared<Route>(std::move(route));
             state[net].prepared = prepared;
             state[net].method = "multiportal_pattern";
             state[net].reason.clear();
@@ -2073,6 +2096,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         Deadline deadline(stage3Seconds);
         graph->capacityPolicy(CapacityPolicy::JDAGFinalStrict);
         graph->enableStage3CapacityCache();
+        graph->setDeferGridDemand(true);
         const std::string stage3Order = cfg.value("jdag_stage3_order", std::string("default"));
         if (stage3Order != "default" && stage3Order != "hard_first")
             throw std::invalid_argument("Unknown jdag_stage3_order");
@@ -2093,6 +2117,10 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         const bool usePressureFlags = (threadCount == 1 || !parallelStage3);
         std::vector<uint8_t> pressuredNet;
         std::unordered_set<Resource> overCapacity;
+        // Owners of resources that are currently over capacity.  Strict Stage-3
+        // commits can only shrink this set, so a compact local map is enough;
+        // the global reverse-owner index is not maintained for production JDAG.
+        std::unordered_map<Resource, std::vector<int>> pressureOwners;
         if (usePressureFlags) {
             pressuredNet.resize(state.size());
             for (int net = 0; net < int(state.size()); ++net)
@@ -2100,6 +2128,14 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             for (const auto& item : graph->demand())
                 if (item.second > graph->capacity(item.first) + 1e-12)
                     overCapacity.insert(item.first);
+            if (!overCapacity.empty()) {
+                for (int net = 0; net < int(state.size()); ++net) {
+                    if (!state[net].prepared) continue;
+                    for (const auto& r : state[net].prepared->resources())
+                        if (overCapacity.count(r.first))
+                            pressureOwners[r.first].push_back(net);
+                }
+            }
         }
         auto refreshPressure = [&](int net, const PreparedRoute& oldRoute) {
             if (!usePressureFlags) return;
@@ -2108,26 +2144,55 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 if (at == overCapacity.end()) continue;
                 if (graph->usage(r.first) <= graph->capacity(r.first) + 1e-12) {
                     overCapacity.erase(at);
-                    for (int owner : graph->users(r.first))
-                        pressuredNet[owner] = pressured(*graph, state[owner]) ? 1 : 0;
+                    const auto owners = pressureOwners.find(r.first);
+                    if (owners != pressureOwners.end()) {
+                        for (int owner : owners->second)
+                            pressuredNet[owner] = pressured(*graph, state[owner]) ? 1 : 0;
+                        pressureOwners.erase(owners);
+                    }
                 }
             }
+            auto adjustOwners = [&](const PreparedRoute& route, bool add) {
+                if (!route) return;
+                for (const auto& r : route->resources()) {
+                    if (!overCapacity.count(r.first)) continue;
+                    auto& owners = pressureOwners[r.first];
+                    if (add) {
+                        if (std::find(owners.begin(), owners.end(), net) == owners.end())
+                            owners.push_back(net);
+                    } else {
+                        owners.erase(std::remove(owners.begin(), owners.end(), net),
+                                     owners.end());
+                    }
+                }
+            };
+            adjustOwners(oldRoute, false);
+            adjustOwners(state[net].prepared, true);
             pressuredNet[net] = pressured(*graph, state[net]) ? 1 : 0;
         };
         for (unsigned round = 0; round < config.stage3Rounds && !deadline.expired(); ++round) {
             bool changed = false;
-            std::vector<int> work = order;
+            std::vector<int> work;
+            work.reserve(order.size());
             // Alternate the priority between unrouted nets and committed routes
             // whose resources are over capacity, so neither class starves.
             const bool preparedFirst = (round % 2) == 1;
-            std::stable_sort(work.begin(), work.end(), [&](int a, int b) {
-                if (bool(state[a].prepared) != bool(state[b].prepared))
-                    return preparedFirst ? bool(state[a].prepared) : !bool(state[a].prepared);
-                if (stage3Order == "hard_first" && !state[a].prepared && !state[b].prepared &&
-                    workPins[a] != workPins[b])
-                    return workPins[a] > workPins[b];
-                return false;
-            });
+            if (stage3Order == "hard_first") {
+                work = order;
+                std::stable_sort(work.begin(), work.end(), [&](int a, int b) {
+                    if (bool(state[a].prepared) != bool(state[b].prepared))
+                        return preparedFirst ? bool(state[a].prepared) : !bool(state[a].prepared);
+                    if (!state[a].prepared && !state[b].prepared && workPins[a] != workPins[b])
+                        return workPins[a] > workPins[b];
+                    return false;
+                });
+            } else {
+                const bool wantPrepared = preparedFirst;
+                for (int net : order)
+                    if (!state[net].prepared != wantPrepared) work.push_back(net);
+                for (int net : order)
+                    if (!state[net].prepared == wantPrepared) work.push_back(net);
+            }
             if (threadCount == 1 || !parallelStage3) {
                 for (int net : work) {
                     if (deadline.expired()) break;
@@ -2219,7 +2284,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                             }
                             graph->commitPrepared(net, candidate.prepared, true);
                         }
-                        state[net].route = std::move(candidate.route);
+                        state[net].route = std::make_shared<Route>(std::move(candidate.route));
                         state[net].prepared = candidate.prepared;
                         state[net].method = "sparse_maze";
                         state[net].reason.clear();
@@ -2271,6 +2336,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         report["stages"].push_back({{"stage", 3}, {"seconds", secondsSince(start)},
             {"processed", processed}, {"attempts", counters.stage3Attempts},
             {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
+        graph->setDeferGridDemand(false);
+        graph->synchronizeGridDemand();
     }
 
     // High-fanout candidate fallback.  A 540-pin cross-die net is too large
@@ -2406,7 +2473,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                     haveBest = true;
                 }
                 if (haveBest && graph->replacePrepared(net, bestCandidate.prepared)) {
-                    state[net].route = std::move(bestCandidate.route);
+                    state[net].route = std::make_shared<Route>(std::move(bestCandidate.route));
                     state[net].prepared = bestCandidate.prepared;
                     state[net].method = "joint_DP_hbt_local";
                     state[net].proxy = bestCandidate.proxy;
@@ -2576,7 +2643,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 if (haveBest && graph->replacePrepared(net, bestCandidate.prepared)) {
                     const int delta = int(bestCandidate.prepared->hbtSites().size()) -
                                       int(sites.size());
-                    state[net].route = std::move(bestCandidate.route);
+                    state[net].route = std::make_shared<Route>(std::move(bestCandidate.route));
                     state[net].prepared = bestCandidate.prepared;
                     state[net].method = "joint_DP_hbt_adaptive";
                     state[net].proxy = bestCandidate.proxy;
@@ -2711,7 +2778,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     double wireOverflow = 0, viaOverflow = 0, hbtOverflow = 0, maxOverflow = 0;
     std::set<int> usedSites;
     for (size_t net = 0; net < state.size(); ++net) {
-        routes.push_back(state[net].route);
+        routes.push_back(state[net].route ? *state[net].route : Route{{0, 0, 0}, {}});
         routed[net] = bool(state[net].prepared);
         if (!state[net].prepared) {
             ++unrouted;
@@ -2737,6 +2804,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     Json metrics;
     {
         Accumulator timer(outputSeconds);
+        graph->synchronizeGridDemand();
         CpuAccumulator cpu(outputCpu);
         metrics = writeSolution(*graph, routes, output, &routed);
         // Experiment-only paired guide control: render a second guide set with

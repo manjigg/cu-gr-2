@@ -18,7 +18,12 @@ int RoutingGraph::cell(int d,int axis,int64_t local) const {
 RoutingGraph::RoutingGraph(const MultiDieDesign& m):model(m) {
     const auto& j=m.config;
     jdag=j.value("routing_mode",std::string("exact"))=="f2f_jdag";
-    indexOwners=jdag || j.value("enable_failure_driven_repair",false);
+    // Reverse-owner lists are only needed by the diagnostic resource probe
+    // and by the legacy failure-driven flow.  The F2F-JDAG Stage-3 pressure
+    // refresh maintains its own owner lists for the (shrinking) overflow set.
+    indexOwners=j.value("enable_owner_index",false) ||
+                (jdag ? j.value("resource_probe",false)
+                      : j.value("enable_failure_driven_repair",false));
     const auto& b=j.at("bonding");
     coupled=j.value("enable_hbt_footprint",false);
     if(j.value("enable_hbt_access_model",false)) accessWeight=weight(j,"hbt_access_weight");
@@ -75,12 +80,24 @@ RoutingGraph::RoutingGraph(const MultiDieDesign& m):model(m) {
     cacheStatic=j.value("enable_resource_cache",true);
     for(int d=0;d<2;++d) {
         const auto& grid=m.dies[d]->grid;
+        sizeX[d]=int(grid.getSize(0));
+        sizeY[d]=int(grid.getSize(1));
         centerLocalX[d].resize(grid.getSize(0));
         for(unsigned x=0;x<grid.getSize(0);++x)
             centerLocalX[d][x]=(grid.getGridline(0,x)+grid.getGridline(0,x+1))/2;
         centerLocalY[d].resize(grid.getSize(1));
         for(unsigned y=0;y<grid.getSize(1);++y)
             centerLocalY[d][y]=(grid.getGridline(1,y)+grid.getGridline(1,y+1))/2;
+        const auto& transform=m.dies[d]->transform;
+        for(int axis:{0,1}) {
+            const auto& local=transform.axes[axis]==0?centerLocalX[d]:centerLocalY[d];
+            auto& table=bondedAxis[d][axis];
+            table.resize(local.size());
+            const int64_t base=transform.offset[axis];
+            const int64_t sign=int64_t(transform.signs[axis])*transform.scale;
+            for(size_t i=0;i<local.size();++i)
+                table[i]=base+sign*local[i];
+        }
         if(cacheStatic) {
             const unsigned layers=grid.getNumLayers();
             wireUmTable[d].resize(layers);
@@ -406,14 +423,6 @@ std::vector<Edge> RoutingGraph::neighbors(GRPoint p,int net) const {
     neighbors(p,net,out);
     return out;
 }
-Resource RoutingGraph::pointId(GRPoint p) const {
-    const auto& grid=model.dies[p.dieIdx]->grid;
-    return offsets[p.dieIdx]+(Resource(p.layerIdx)*grid.getSize(0)+p.x)*grid.getSize(1)+p.y;
-}
-Resource RoutingGraph::resourceId(const Edge& edge) const {
-    if(edge.type==GREdgeType::HBT) return siteId(edge.site);
-    return pointId(edge.a)+(edge.type==GREdgeType::VIA?volume:0);
-}
 ResourceLocation RoutingGraph::location(Resource id) const {
     if(id>=2*volume) return {GREdgeType::HBT,-1,-1,int(id-2*volume),-1};
     const auto type=id>=volume?GREdgeType::VIA:GREdgeType::WIRE;
@@ -545,6 +554,17 @@ void RoutingGraph::enableStage3CapacityCache() {
         }
     }
     staticCapacity.swap(values);
+}
+void RoutingGraph::synchronizeGridDemand() {
+    if(!jdag) return;
+    for(const auto& item:used) {
+        if(item.first<volume) setWireDemandFast(item.first,item.second);
+    }
+    for(Resource id:deferredWire) {
+        if(id<volume && (id>=usedDense.size() || usedDense[id]==0.))
+            setWireDemandFast(id,0.);
+    }
+    deferredWire.clear();
 }
 double RoutingGraph::capacity(Resource id) const {
     Measured measured(Timing::Capacity);
@@ -693,14 +713,23 @@ bool RoutingGraph::extendPath(int net,const Edges& path,Edges& tree,Demand& dema
     std::vector<Edge> added;
     added.reserve(path.size());
     for(const auto& edge:path) if(!tree.count(edge)) added.push_back(edge);
-    auto nextHbt=hbt;
+    std::vector<int> nextHbt;
+    bool hbtChanged=false;
     if(checked) {
-        for(const auto& edge:added) if(edge.type==GREdgeType::HBT) nextHbt.push_back(edge.site);
-        std::sort(nextHbt.begin(),nextHbt.end());
-        if(std::adjacent_find(nextHbt.begin(),nextHbt.end())!=nextHbt.end()) return false;
-        if(!availableSites(nextHbt,releasedSites(view),view)) return false;
+        for(const auto& edge:added)
+            if(edge.type==GREdgeType::HBT) {
+                if(!hbtChanged) {nextHbt=hbt;hbtChanged=true;}
+                nextHbt.push_back(edge.site);
+            }
+        if(hbtChanged) {
+            std::sort(nextHbt.begin(),nextHbt.end());
+            if(std::adjacent_find(nextHbt.begin(),nextHbt.end())!=nextHbt.end()) return false;
+            if(!availableSites(nextHbt,releasedSites(view),view)) return false;
+        }
     } else {
+        nextHbt=hbt;
         if(!collectHbtSites(net,added,nextHbt) || !availableSites(nextHbt,releasedSites(view),view)) return false;
+        hbtChanged=true;
     }
     const auto increase=computeDemandVector(added);
     for(const auto& r:increase) {
@@ -710,7 +739,7 @@ bool RoutingGraph::extendPath(int net,const Edges& path,Edges& tree,Demand& dema
     }
     tree.insert(added.begin(),added.end());
     for(const auto& r:increase) demand[r.first]+=r.second;
-    hbt.swap(nextHbt);
+    if(hbtChanged) hbt.swap(nextHbt);
     return true;
 }
 template<class Range>
@@ -875,12 +904,26 @@ PreparedRoute RoutingGraph::prepareRoute(int net,const Route& route,bool connect
     if(!validPoint(route.root) || !collectHbtSites(net,route.edges,summary->sites))
         throw std::invalid_argument("Infeasible route resources");
     if(!connectivityChecked) validateConnectivity(net,route);
-    const auto demand=resources(route.edges);
-    summary->demand.assign(demand.begin(),demand.end());
-    summary->baseCost=baseCost(route.edges,demand);
-    for(const auto& edge:route.edges) {
-        if(edge.type==GREdgeType::VIA) ++summary->viaCount;
-        if(edge.type==GREdgeType::WIRE) summary->wireUm+=wireUm(edge);
+    if(jdag) {
+        // Sorted vector demand is identical to the std::map accumulator but
+        // avoids per-resource map-node allocations on every stage route.
+        summary->demand=computeDemandVector(route.edges);
+        double value=0.;
+        for(const auto& edge:route.edges) {
+            value+=edge.type==GREdgeType::WIRE?wireWeight*wireUm(edge):
+                   edge.type==GREdgeType::VIA?viaWeight:hbtWeight;
+            if(edge.type==GREdgeType::VIA) ++summary->viaCount;
+            if(edge.type==GREdgeType::WIRE) summary->wireUm+=wireUm(edge);
+        }
+        summary->baseCost=value;
+    } else {
+        const auto demand=resources(route.edges);
+        summary->demand.assign(demand.begin(),demand.end());
+        summary->baseCost=baseCost(route.edges,demand);
+        for(const auto& edge:route.edges) {
+            if(edge.type==GREdgeType::VIA) ++summary->viaCount;
+            if(edge.type==GREdgeType::WIRE) summary->wireUm+=wireUm(edge);
+        }
     }
     return summary;
 }
@@ -926,8 +969,8 @@ class RoutingGraph::OwnerEdit {
     OwnerMap& index;
     bool enabled;
     bool useMap=false;
-    std::vector<std::pair<Resource,std::vector<int>>> stagedVec;
-    std::unordered_map<Resource,std::vector<int>> stagedMap;
+    std::vector<std::pair<Resource,OwnerList>> stagedVec;
+    std::unordered_map<Resource,OwnerList> stagedMap;
     std::vector<Resource> inserted;
     void changeMap(int net,const PreparedRoute& old,const PreparedRoute& next) {
         static const std::vector<std::pair<Resource,double>> none;
@@ -938,7 +981,7 @@ class RoutingGraph::OwnerEdit {
             if(i<a.size() && j<b.size() && a[i].first==b[j].first) {++i;++j;continue;}
             const bool remove=j==b.size() || (i<a.size() && a[i].first<b[j].first);
             const auto key=remove?a[i++].first:b[j++].first;
-            auto dest=stagedMap.emplace(key,std::vector<int>{});
+            auto dest=stagedMap.emplace(key,OwnerList{});
             if(dest.second) {
                 const auto at=index.find(key);
                 if(at!=index.end()) dest.first->second=at->second;
@@ -976,7 +1019,7 @@ public:
             if(i<a.size() && j<b.size() && a[i].first==b[j].first) {++i;++j;continue;}
             const bool remove=j==b.size() || (i<a.size() && a[i].first<b[j].first);
             const Resource key=remove?a[i++].first:b[j++].first;
-            std::vector<int> owners;
+            OwnerList owners;
             const auto at=index.find(key);
             if(at!=index.end()) owners=at->second;
             const auto pos=std::lower_bound(owners.begin(),owners.end(),net);
@@ -994,12 +1037,12 @@ public:
         if(useMap) {
             inserted.reserve(stagedMap.size());
             for(const auto& entry:stagedMap)
-                if(!entry.second.empty() && index.emplace(entry.first,std::vector<int>{}).second)
+                if(!entry.second.empty() && index.emplace(entry.first,OwnerList{}).second)
                     inserted.push_back(entry.first);
         } else {
             inserted.reserve(stagedVec.size());
             for(const auto& entry:stagedVec)
-                if(!entry.second.empty() && index.emplace(entry.first,std::vector<int>{}).second)
+                if(!entry.second.empty() && index.emplace(entry.first,OwnerList{}).second)
                     inserted.push_back(entry.first);
         }
     }
@@ -1017,8 +1060,8 @@ public:
     }
     ~OwnerEdit() {for(auto id:inserted) index.erase(id);}
 };
-const std::vector<int>& RoutingGraph::users(Resource id) const {
-    static const std::vector<int> empty;
+const RoutingGraph::OwnerList& RoutingGraph::users(Resource id) const {
+    static const OwnerList empty;
     auto it=reverseOwners.find(id);
     return it==reverseOwners.end()?empty:it->second;
 }
@@ -1099,7 +1142,7 @@ bool RoutingGraph::replaceGroup(const std::vector<int>& ids,const std::vector<Pr
     for(const auto& r:additions) {
         if(r.second>0) used.at(r.first)=r.second;else used.erase(r.first);
         if(r.first<usedDense.size()) usedDense[r.first]=r.second>0?r.second:0.;
-        if(r.first<volume) {
+        if(!deferGridDemand && r.first<volume) {
             const auto loc=location(r.first);
             model.dies[loc.die]->grid.setWireDemand(loc.layer,loc.x,loc.y,r.second);
         }
@@ -1116,9 +1159,13 @@ void RoutingGraph::commitPrepared(int net,const PreparedRoute& prepared,bool ava
     if(!prepared || net!=prepared->net || (!availabilityChecked && !available(*prepared)))
         throw std::invalid_argument("Infeasible route resources");
     OwnerEdit index(*this);index.change(net,nullptr,prepared);index.reserve();
-    // 预分配全部键。提交期间没有新的内存分配，异常时只清理本次新增键。
+    // Pre-insert every key, then update values through stable element pointers
+    // (unordered_map rehash never invalidates references/pointers).
+    struct Pending {Resource id; double delta; double* value;};
     std::vector<Resource> inserted;
     inserted.reserve(prepared->demand.size());
+    std::vector<Pending> pending;
+    pending.reserve(prepared->demand.size());
     try {
         for(const auto& r:prepared->demand) {
             const auto result=used.emplace(r.first,0.);
@@ -1126,19 +1173,16 @@ void RoutingGraph::commitPrepared(int net,const PreparedRoute& prepared,bool ava
                 if(r.first<usedDense.size()) usedDense[r.first]=0.;
                 inserted.push_back(r.first);
             }
+            pending.push_back({r.first,r.second,&result.first->second});
         }
     } catch(...) {
         for(auto id:inserted) {used.erase(id);if(id<usedDense.size()) usedDense[id]=0.;}
         throw;
     }
-    for(const auto& r:prepared->demand) {
-        const auto it=used.find(r.first);
-        it->second+=r.second;
-        if(r.first<usedDense.size()) usedDense[r.first]+=r.second;
-        if(r.first<volume) {
-            const auto loc=location(r.first);
-            model.dies[loc.die]->grid.setWireDemand(loc.layer,loc.x,loc.y,it->second);
-        }
+    for(const auto& r:pending) {
+        *r.value+=r.delta;
+        if(r.id<usedDense.size()) usedDense[r.id]+=r.delta;
+        if(!deferGridDemand && r.id<volume) setWireDemandFast(r.id,*r.value);
     }
     index.publish();
     owner=prepared;
@@ -1186,7 +1230,7 @@ bool RoutingGraph::replacePrepared(int net,const PreparedRoute& prepared,bool av
         if(item.second==0) used.erase(item.first);
         else used.at(item.first)=item.second;
         if(item.first<usedDense.size()) usedDense[item.first]=item.second;
-        if(item.first<volume) {
+        if(!deferGridDemand && item.first<volume) {
             const auto loc=location(item.first);
             model.dies[loc.die]->grid.setWireDemand(loc.layer,loc.x,loc.y,item.second);
         }
@@ -1221,6 +1265,7 @@ void RoutingGraph::release(int net) {
     ++ledgerVersion;
 }
 void RoutingGraph::publishDemand(const RouteResourceSummary& changed) {
+    if(deferGridDemand) return;
     for(const auto& r:changed.demand) {
         if(r.first>=volume) break;
         const auto loc=location(r.first);

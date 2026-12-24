@@ -201,6 +201,7 @@ class MazeHeap {
         }
     }
 public:
+    void clear() {data.clear();}
     bool empty() const {return data.empty();}
     const MazeItem& top() const {return data.front();}
     void push(const MazeItem& item) {
@@ -219,7 +220,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     // Line membership and the connected set are sorted vectors / generation
     // flags rather than node-allocating std::sets.  Only membership is used,
     // so the search result is unchanged.
-    std::vector<int> lines[2][2];
+    thread_local std::vector<int> lines[2][2];
+    for(int d=0;d<2;++d) for(int a=0;a<2;++a) lines[d][a].clear();
     auto mark=[&](GRPoint p) {
         lines[p.dieIdx][0].push_back(p.x);
         lines[p.dieIdx][1].push_back(p.y);
@@ -238,19 +240,27 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         lines[d][a].erase(std::unique(lines[d][a].begin(),lines[d][a].end()),
                           lines[d][a].end());
     }
-    // Dense membership for the static stride/pin lines of this grow call.
-    // The line sets are fixed before the search, so a byte lookup replaces a
-    // binary search per neighbor without changing membership.
-    std::vector<uint8_t> lineFlags[2][2];
+    // Dense generation-stamped membership for the static stride/pin lines of
+    // this grow call.  Stamps avoid clearing four grid-sized arrays per maze
+    // attempt while preserving exact membership and the neighbor order.
+    thread_local std::array<std::array<std::vector<uint32_t>,2>,2> lineStamps;
+    thread_local uint32_t lineGeneration=0;
+    if(++lineGeneration==0) {
+        for(int d=0;d<2;++d) for(int a=0;a<2;++a)
+            std::fill(lineStamps[d][a].begin(),lineStamps[d][a].end(),0);
+        ++lineGeneration;
+    }
     for(int d=0;d<2;++d) for(int a=0;a<2;++a) {
         const int size=graph.model.dies[d]->grid.getSize(a);
-        lineFlags[d][a].assign(size_t(std::max(0,size)),0);
+        if(lineStamps[d][a].size()<size_t(std::max(0,size)))
+            lineStamps[d][a].resize(size_t(std::max(0,size)),0);
         for(int position:lines[d][a])
-            if(position>=0 && position<size) lineFlags[d][a][size_t(position)]=1;
+            if(position>=0 && position<size) lineStamps[d][a][size_t(position)]=lineGeneration;
     }
     auto onLine=[&](int die,int axis,int position) {
-        const auto& flags=lineFlags[die][axis];
-        if(position>=0 && size_t(position)<flags.size() && flags[size_t(position)]) return true;
+        const auto& stamps=lineStamps[die][axis];
+        if(position>=0 && size_t(position)<stamps.size() &&
+           stamps[size_t(position)]==lineGeneration) return true;
         return (cross||allowDieDetour) && graph.landingLine(die,axis,position);
     };
     thread_local std::vector<uint32_t> connectedFlags;
@@ -264,8 +274,9 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         std::fill(connectedFlags.begin(),connectedFlags.end(),0);
         ++connectedGeneration;
     }
-    std::vector<GRPoint> connected;
-    connected.reserve(1024);
+    thread_local std::vector<GRPoint> connected;
+    connected.clear();
+    if(connected.capacity()<1024) connected.reserve(1024);
     auto isConnectedId=[&](Resource id) {
         return id<connectedFlags.size() && connectedFlags[id]==connectedGeneration;
     };
@@ -280,31 +291,89 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     };
     addConnected(tree.root);
 #ifdef HAVE_CUDA_SELECT
-    // Optional GPU nearest-vertex scan.  The choice matches the CPU scan's
-    // Euclidean-nearest metric; the exact double score is still computed on
-    // the CPU from the returned vertex index.  Off by default and only for
-    // high-fanout nets; the CPU scan below remains the fallback.
+    // The final configuration enables the GPU-select path only as a gate for
+    // high-fanout nets.  Selection is now performed by the exact incremental
+    // CPU cache below; the GPU class remains available for A/B tooling.
     thread_local GpuSelect gpuSelect;
     const int gpuMinPins=std::max<int>(3,graph.model.config.value(
         "jdag_maze_gpu_select_min_pins",Json(128)).get<int>());
     const bool gpuOn=graph.model.config.value("jdag_maze_gpu_select",false) && gpuSelect.ok();
-    if(gpuOn) gpuSelect.resetTree();
-    std::vector<GpuSelectPoint> gpuTree;
+#else
+    const int gpuMinPins=512;
+    const bool gpuOn=false;
 #endif
+    // Exact incremental Euclidean-nearest cache for every multi-pin net.
+    // The tree only grows, so each new path vertex updates the per-access
+    // minimum.  Equal distances keep the smaller tree index; for the
+    // baseline CPU R-tree path (non-giant nets) ties fall back to the R-tree
+    // query so its deterministic tie choice is preserved exactly.
+    const bool useCachedSelect=pins.size()>2;
+    const bool giantGpuPath=gpuOn && useCachedSelect && int(pins.size())>=gpuMinPins;
+    // Structure-of-arrays keeps the per-tree-point cache update contiguous.
+    std::vector<int64_t> accX, accY;
+    std::vector<GRPoint> accPoint;
+    std::vector<int> accState, accBestIndex;
+    std::vector<unsigned long long> accBestDist;
+    std::vector<uint8_t> accTied;
+    std::vector<int> giantPinBegin;
+    size_t giantScanned=0;
+    if(useCachedSelect) {
+        giantPinBegin.assign(pins.size()+1,0);
+        size_t totalAccess=0;
+        for(const auto& pin:pins) totalAccess+=pin.size();
+        accX.reserve(totalAccess);accY.reserve(totalAccess);accPoint.reserve(totalAccess);
+        accState.reserve(totalAccess);accBestIndex.reserve(totalAccess);
+        accBestDist.reserve(totalAccess);accTied.reserve(totalAccess);
+        for(size_t pi=0;pi<pins.size();++pi) {
+            for(auto point:pins[pi]) {
+                const auto xy=graph.center(point);
+                accX.push_back(xy[0]);accY.push_back(xy[1]);
+                accPoint.push_back(point);accState.push_back(graph.stateIndex(point));
+                accBestIndex.push_back(-1);accBestDist.push_back(~0ull);accTied.push_back(0);
+            }
+            giantPinBegin[pi+1]=int(accX.size());
+        }
+    }
     // 同一轮接树遭遇组合占用冲突时，重新搜索另一条回溯分支。
     Edges excluded;
-    MazeRTree vertexIndex;
-    std::vector<GRPoint> indexPoints;
-    std::vector<XY> indexCenters;
-    indexPoints.reserve(1024);
-    indexCenters.reserve(1024);
+    // The R-tree is built lazily on the first query that actually needs it.
+    // Most maze calls have two pins and never issue a nearest/box query; their
+    // path vertices are still appended to indexPoints for validation/backtrack
+    // bookkeeping, but no tree is allocated or populated for them.
+    std::unique_ptr<MazeRTree> vertexIndex;
+    thread_local std::vector<GRPoint> indexPoints;
+    thread_local std::vector<XY> indexCenters;
+    indexPoints.clear();
+    indexCenters.clear();
+    if(indexPoints.capacity()<1024) indexPoints.reserve(1024);
+    if(indexCenters.capacity()<1024) indexCenters.reserve(1024);
+    auto ensureVertexIndex=[&]() -> MazeRTree& {
+        if(!vertexIndex) {
+            vertexIndex.reset(new MazeRTree());
+            for(size_t i=0;i<indexPoints.size();++i) {
+                const auto& c=indexCenters[i];
+                const boostPoint q(c[0],c[1]);
+                vertexIndex->insert({boostBox(q,q),int(i)});
+            }
+        }
+        return *vertexIndex;
+    };
     auto indexVertex=[&](GRPoint p) {
-        auto xy=graph.center(p);boostPoint q(xy[0],xy[1]);
-        vertexIndex.insert({boostBox(q,q),int(indexPoints.size())});indexPoints.push_back(p);
+        auto xy=graph.center(p);
+        const int index=int(indexPoints.size());
+        indexPoints.push_back(p);
         indexCenters.push_back(xy);
-#ifdef HAVE_CUDA_SELECT
-        if(gpuOn) gpuTree.push_back({int64_t(xy[0]),int64_t(xy[1])});
-#endif
+        if(vertexIndex) {
+            const boostPoint q(xy[0],xy[1]);
+            vertexIndex->insert({boostBox(q,q),index});
+        }
+    };
+    auto nearestVertex=[&](const XY& xy) -> int {
+        if(indexPoints.empty()) throw std::logic_error("Empty maze vertex index");
+        if(indexPoints.size()==1) return 0;
+        MazeRTree& index=ensureVertexIndex();
+        auto it=index.qbegin(bgi::nearest(boostPoint(xy[0],xy[1]),1));
+        return it->second;
     };
     indexVertex(tree.root);
     const bool cached=(graph.jdagMode() || graph.model.config.value("routing_mode",std::string("exact"))=="fast") &&
@@ -350,16 +419,20 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     XY treeLow=graph.center(tree.root),treeHigh=treeLow;
     const bool astarActive=!(graph.jdagMode() &&
         !graph.model.config.value("jdag_maze_astar",false));
+    const bool strictStage3=graph.capacityPolicy()==CapacityPolicy::JDAGFinalStrict;
+    const bool profileActive=Profile::current()!=nullptr;
     const double bondDistancePrice=graph.minimumCostPerBondDbu();
     const int die0Layers=int(graph.model.dies[0]->grid.getNumLayers());
     const int64_t mazeMargin=int64_t(graph.model.units)*12;
+    thread_local std::vector<GRPoint> targets;
+    // Pins selected for this multi-target phase; the A* keeps growing the
+    // tree until all of them are connected.
+    thread_local std::vector<int> multiTargetPins;
     while(true) {
         time.check();
         const auto sectionStart=std::chrono::steady_clock::now();
-        std::vector<GRPoint> targets;
-        // Pins selected for this multi-target phase; the A* keeps growing the
-        // tree until all of them are connected.
-        std::vector<int> multiTargetPins;
+        targets.clear();
+        multiTargetPins.clear();
         auto isTarget=[&](GRPoint p) {
             const Resource id=graph.nodeId(p);
             return id<targetFlags.size() && targetFlags[id]==targetGeneration;
@@ -371,82 +444,45 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         int64_t nearestL1=0;
         const bool queued=pinBatch>1 && int(pins.size())>=pinBatchMinPins;
         bool usedGpu=false;
-#ifdef HAVE_CUDA_SELECT
-        if(gpuOn && !queued && pins.size()>2 && int(pins.size())>=gpuMinPins) {
-            static thread_local std::vector<GpuSelectPoint> activePoints;
-            static thread_local std::vector<int> activePin;
-            static thread_local std::vector<GRPoint> activeAccess;
-            static thread_local std::vector<int> activeIds;
-            static thread_local std::vector<int> nearestTree;
-            const bool incremental=graph.model.config.value(
-                "jdag_maze_gpu_select_incremental",false);
-            activePoints.clear();activePin.clear();activeAccess.clear();activeIds.clear();
-            int stableId=0;
+        const int scanStart=int(giantScanned);
+        const int scanEnd=int(indexPoints.size());
+        auto extendAccess=[&](int k) {
+            for(int idx=scanStart;idx<scanEnd;++idx) {
+                const int64_t dx=indexCenters[idx][0]-accX[k];
+                const int64_t dy=indexCenters[idx][1]-accY[k];
+                const unsigned long long d=(unsigned long long)(dx*dx+dy*dy);
+                const unsigned long long old=accBestDist[k];
+                if(d<old) {accBestDist[k]=d;accBestIndex[k]=idx;accTied[k]=0;}
+                else if(d==old) accTied[k]=1;
+            }
+        };
+        if(giantGpuPath && !queued) {
+            int bestPin=-1;
+            double bestScore=std::numeric_limits<double>::infinity();
+            int64_t bestL1=0;
             for(int pi=0;pi<int(pins.size());++pi) {
-                const auto& pin=pins[pi];
-                const bool connected=std::any_of(pin.begin(),pin.end(),isConnected);
-                for(auto p:pin) {
-                    if(connected) {++stableId;continue;}
-                    auto xy=graph.center(p);
-                    activePoints.push_back({int64_t(xy[0]),int64_t(xy[1])});
-                    activePin.push_back(pi);
-                    activeAccess.push_back(p);
-                    if(incremental) activeIds.push_back(stableId);
-                    ++stableId;
+                const int b=giantPinBegin[pi],e=giantPinBegin[pi+1];
+                bool connected=false;
+                for(int k=b;k<e;++k)
+                    if(isConnected(accPoint[k])) {connected=true;break;}
+                if(connected) continue;
+                double pinScore=std::numeric_limits<double>::infinity();
+                int64_t pinL1=0;
+                for(int k=b;k<e;++k) {
+                    extendAccess(k);
+                    const int idx=accBestIndex[k];
+                    if(idx<0) continue;
+                    const auto& loc=indexCenters[idx];
+                    const int64_t l1=std::abs(loc[0]-accX[k])+std::abs(loc[1]-accY[k]);
+                    const double score=l1*graph.minimumCostPerBondDbu()+
+                        graph.layerDistance(graph.stateIndex(indexPoints[idx]),accState[k]);
+                    if(score<pinScore) {pinScore=score;pinL1=l1;}
                 }
+                if(pinScore<bestScore) {bestScore=pinScore;bestPin=pi;bestL1=pinL1;}
             }
-            const bool pinSet=!activePoints.empty() &&
-                (incremental?gpuSelect.setPins(activePoints.data(),activeIds.data(),
-                                               int(activePoints.size()))
-                            :gpuSelect.setPins(activePoints.data(),int(activePoints.size())));
-            if(pinSet) {
-                nearestTree.resize(activePoints.size());
-                if(incremental?gpuSelect.queryIncremental(gpuTree.data(),int(gpuTree.size()),
-                                                          nearestTree.data())
-                              :gpuSelect.query(gpuTree.data(),int(gpuTree.size()),
-                                               nearestTree.data())) {
-                    if(incremental && graph.model.config.value(
-                           "jdag_maze_gpu_select_check",false)) {
-                        // Test hook: the incremental cache must reproduce the
-                        // full scan exactly at every pass.
-                        static thread_local std::vector<int> checkNearest;
-                        checkNearest.resize(activePoints.size());
-                        if(!gpuSelect.query(gpuTree.data(),int(gpuTree.size()),
-                                            checkNearest.data()))
-                            throw std::runtime_error("GPU select check failed");
-                        for(size_t k=0;k<nearestTree.size();++k)
-                            if(nearestTree[k]!=checkNearest[k])
-                                throw std::runtime_error(
-                                    "GPU incremental nearest mismatch");
-                    }
-                    int bestPin=-1;
-                    double bestScore=std::numeric_limits<double>::infinity();
-                    int64_t bestL1=0;
-                    size_t i=0;
-                    while(i<activePoints.size()) {
-                        const int pi=activePin[i];
-                        double pinScore=std::numeric_limits<double>::infinity();
-                        int64_t pinL1=0;
-                        for(;i<activePoints.size() && activePin[i]==pi;++i) {
-                            const int idx=nearestTree[i];
-                            if(idx<0) continue;
-                            const auto q=indexPoints[idx];
-                            const auto& loc=indexCenters[idx];
-                            const int64_t l1=std::abs(loc[0]-activePoints[i].x)+
-                                std::abs(loc[1]-activePoints[i].y);
-                            const double score=l1*graph.minimumCostPerBondDbu()+
-                                graph.layerDistance(graph.stateIndex(q),graph.stateIndex(activeAccess[i]));
-                            if(score<pinScore) {pinScore=score;pinL1=l1;}
-                        }
-                        if(pinScore<bestScore) {bestScore=pinScore;bestPin=pi;bestL1=pinL1;}
-                    }
-                    if(bestPin>=0) {nextPin=&pins[bestPin];nearestL1=bestL1;usedGpu=true;}
-                }
-            }
-            // If the GPU failed, usedGpu stays false and the CPU R-tree scan
-            // below recomputes the same selection.
+            giantScanned=indexPoints.size();
+            if(bestPin>=0) {nextPin=&pins[bestPin];nearestL1=bestL1;usedGpu=true;}
         }
-#endif
         if(usedGpu) {
             targets.insert(targets.end(),nextPin->begin(),nextPin->end());
         } else if(queued) {
@@ -465,8 +501,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                     int64_t l1=0;
                     for(auto p:pin) {
                         auto xy=graph.center(p);
-                        auto it=vertexIndex.qbegin(bgi::nearest(boostPoint(xy[0],xy[1]),1));
-                        auto q=indexPoints[it->second];const auto& loc=indexCenters[it->second];
+                        const int ni=nearestVertex(xy);
+                        auto q=indexPoints[ni];const auto& loc=indexCenters[ni];
                         const int64_t d=std::abs(loc[0]-xy[0])+std::abs(loc[1]-xy[1]);
                         const double s=d*graph.minimumCostPerBondDbu()+
                             graph.layerDistance(graph.stateIndex(q),graph.stateIndex(p));
@@ -498,8 +534,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 int64_t l1best=0;
                 for(auto p:pin) {
                     auto xy=graph.center(p);
-                    auto it=vertexIndex.qbegin(bgi::nearest(boostPoint(xy[0],xy[1]),1));
-                    auto q=indexPoints[it->second];const auto& loc=indexCenters[it->second];
+                    const int ni=nearestVertex(xy);
+                    auto q=indexPoints[ni];const auto& loc=indexCenters[ni];
                     const int64_t l1=std::abs(loc[0]-xy[0])+std::abs(loc[1]-xy[1]);
                     const double s=l1*graph.minimumCostPerBondDbu()+
                         graph.layerDistance(graph.stateIndex(q),graph.stateIndex(p));
@@ -522,27 +558,33 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 for(int a:{0,1}) d+=std::max<int64_t>({0,treeLow[a]-xy[a],xy[a]-treeHigh[a]});
                 return d;
             };
-            for(const auto& pin:pins) {
+            for(int pi=0;pi<int(pins.size());++pi) {
+                const auto& pin=pins[pi];
                 if(std::any_of(pin.begin(),pin.end(),isConnected)) continue;
                 if(pins.size()<=2) {targets.insert(targets.end(),pin.begin(),pin.end());continue;}
                 // 按到现有树的距离挑选下一个真实终端，再从树的所有节点共同出发。
                 // 避免高扇出网的巨大目标包围盒将 A* 退化为全芯片洪泛。
-                for(auto p:pin) {
-                    auto xy=graph.center(p);
+                const int b=giantPinBegin[pi],e=giantPinBegin[pi+1];
+                for(int k=b;k<e;++k) {
+                    extendAccess(k);
+                    const GRPoint& p=accPoint[k];
+                    const XY xy{{accX[k],accY[k]}};
                     // Exact lower bound: the true score is at least the L1
                     // distance to the tree bounding box times the bond price.
                     // If that bound cannot beat the current best, skip the
-                    // R-tree query; the chosen pin is unchanged.
+                    // nearest query; the chosen pin is unchanged.
                     if(nextPin && double(treeBoxL1(xy))*graph.minimumCostPerBondDbu()>=nearest)
                         continue;
-                    auto it=vertexIndex.qbegin(bgi::nearest(boostPoint(xy[0],xy[1]),1));
-                    auto q=indexPoints[it->second];const auto& loc=indexCenters[it->second];
+                    int ni=accBestIndex[k];
+                    if(ni<0 || (accTied[k] && !giantGpuPath)) ni=nearestVertex(xy);
+                    auto q=indexPoints[ni];const auto& loc=indexCenters[ni];
                     const int64_t l1=std::abs(loc[0]-xy[0])+std::abs(loc[1]-xy[1]);
                     double score=l1*graph.minimumCostPerBondDbu()+
-                        graph.layerDistance(graph.stateIndex(q),graph.stateIndex(p));
+                        graph.layerDistance(graph.stateIndex(q),accState[k]);
                     if(!nextPin||score<nearest) {nearest=score;nextPin=&pin;nearestL1=l1;}
                 }
             }
+            giantScanned=indexPoints.size();
             if(nextPin) targets.insert(targets.end(),nextPin->begin(),nextPin->end());
         }
         const auto selectEnd=std::chrono::steady_clock::now();
@@ -610,7 +652,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         const auto setupEnd=std::chrono::steady_clock::now();
         mazeSections.setup+=elapsed(selectEnd,setupEnd);
         using Item=MazeItem;
-        MazeHeap queue;
+        thread_local MazeHeap queue;
+        queue.clear();
         const auto seedStart=std::chrono::steady_clock::now();
         workspace.next(graph.nodeCount(),denseWorkspace);
         bool lazyPending=lazySeed;
@@ -646,13 +689,26 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
             const double y0=double(lo[1])-double(radius),y1=double(hi[1])+double(radius);
             const boostBox area(boostPoint(x0,y0),boostPoint(x1,y1));
             uint64_t added=0;
-            for(auto it=vertexIndex.qbegin(bgi::intersects(area));it!=vertexIndex.qend();++it) {
-                const auto p=indexPoints[it->second];
+            auto addSeedPoint=[&](int index) {
+                const auto p=indexPoints[index];
                 const auto id=graph.nodeId(p);
-                if(workspace.distance(id)==0 || boxDistance(p)>radius) continue;
+                if(workspace.distance(id)==0 || boxDistance(p)>radius) return;
                 workspace.writeSeed(id,0.);
                 queue.push(MazeItem{remaining(p),0.,packPoint(p)});
                 ++added;
+            };
+            // Small trees are cheaper to scan linearly than to allocate and
+            // query an R-tree; the accepted point set is identical.
+            if(indexPoints.size()<=64) {
+                for(int i=0;i<int(indexPoints.size());++i) {
+                    const auto& c=indexCenters[i];
+                    if(c[0]<x0 || c[0]>x1 || c[1]<y0 || c[1]>y1) continue;
+                    addSeedPoint(i);
+                }
+            } else {
+                MazeRTree& index=ensureVertexIndex();
+                for(auto it=index.qbegin(bgi::intersects(area));it!=index.qend();++it)
+                    addSeedPoint(it->second);
             }
             mazeSections.seed+=elapsed(shellStart,std::chrono::steady_clock::now());
             mazeSections.seeds+=added;
@@ -715,17 +771,24 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                     break;
                 }
                 std::vector<GRPoint> newPoints;
+                // A two-pin net is finished once its only remaining pin is
+                // reached; the path vertices still need connected flags for
+                // the terminal check, but no later selection can query the
+                // spatial index, so skip tree-index maintenance for them.
+                const bool needIndexForNext=(pins.size()>2);
                 for(const auto& e:path) for(auto p:{e.a,e.b})
                     if(addConnected(p)) {
                         newPoints.push_back(p);
-                        indexVertex(p);
-                        const auto xy=graph.center(p);
-                        for(unsigned axis:{0,1}) {
-                            treeLow[axis]=std::min(treeLow[axis],xy[axis]);
-                            treeHigh[axis]=std::max(treeHigh[axis],xy[axis]);
+                        if(needIndexForNext) {
+                            indexVertex(p);
+                            const auto xy=graph.center(p);
+                            for(unsigned axis:{0,1}) {
+                                treeLow[axis]=std::min(treeLow[axis],xy[axis]);
+                                treeHigh[axis]=std::max(treeHigh[axis],xy[axis]);
+                            }
                         }
                     }
-                if(!newPoints.empty()) refreshInsideBounds();
+                if(needIndexForNext && !newPoints.empty()) refreshInsideBounds();
                 excluded.clear();
                 if(!cached) tree.edges.swap(combined);
                 if(queued) {
@@ -767,15 +830,13 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 reached=true;break;
             }
             if(effort) ++effort->expanded;
-            Profile::count(Event::MazeExpansions);
-            graph.neighbors(u,net,neighborBuffer);
+            if(profileActive) Profile::count(Event::MazeExpansions);
+            const int uDir=graph.model.dies[u.dieIdx]->grid.getLayerDirection(u.layerIdx);
+            const bool wireLine=onLine(u.dieIdx,1-uDir,u[1-uDir]);
+            const bool viaLine=onLine(u.dieIdx,0,u.x)&&onLine(u.dieIdx,1,u.y);
+            graph.neighborsStage3(u,net,neighborBuffer,wireLine,viaLine);
             for(const auto& e:neighborBuffer) {
                 if(e.type==GREdgeType::HBT && !cross && !allowDieDetour) continue;
-                if(e.type==GREdgeType::WIRE) {
-                    const int dir=graph.model.dies[u.dieIdx]->grid.getLayerDirection(u.layerIdx);
-                    if(!onLine(u.dieIdx,1-dir,u[1-dir])) continue;
-                } else if(e.type==GREdgeType::VIA &&
-                    (!onLine(u.dieIdx,0,u.x)||!onLine(u.dieIdx,1,u.y))) continue;
                 auto v=(u==e.a?e.b:e.a);
                 const Resource vn=graph.nodeId(v);
                 if(isConnectedId(vn) || (!excluded.empty() && excluded.count(e))) continue;
@@ -783,7 +844,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
                 if(!insideXY(vxy)) continue;
                 // neighbors() already filtered these edges through allowed(),
                 // so stepCost() need not repeat that legality check.
-                double step=graph.stepCostStage3(net,e,view);
+                double step=strictStage3?graph.stepCostStage3Strict(net,e,view)
+                                        :graph.stepCostStage3(net,e,view);
                 if(!std::isfinite(step)) {
                     if(effort && effort->recordBlockers) effort->observe(graph.blockingResources(net,e,view));
                     continue;
@@ -798,7 +860,13 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         if(restart) continue;
         if(!reached) return false;
     }
-    try {graph.validate(net,tree,view);} catch(const std::invalid_argument&) {return false;}
+    // In cached (JDAG) mode every accepted path segment was already checked
+    // incrementally by extendPath against the same cumulative treeDemand and
+    // HBT set.  Rebuilding the whole-tree demand map here would repeat that
+    // validation; non-cached callers keep the original full check.
+    if(!cached) {
+        try {graph.validate(net,tree,view);} catch(const std::invalid_argument&) {return false;}
+    }
     return true;
 }
 Json mazeSectionProfile() {

@@ -35,7 +35,7 @@ public:
     
     // 同步事务账本的实际占用，使原 CUGR 的 detour 与 guide patch 读取相同资源。
     void setWireDemand(int layer,int x,int y,CapacityT demand) {
-        graphEdges.at(layer).at(x).at(y).demand=demand;
+        graphEdges[layer][x][y].demand=demand;
     }
     // Costs
     DBU getEdgeLength(unsigned direction, unsigned edgeIndex) const;
