@@ -37,7 +37,10 @@ paperV4 (6353f7d  发布 final + v2 单线程)
 
 本速览补录 §24 之后新增的 `finaltry-time4`、`finaltry-ctssta`、`finaltry-coopt`、
 `finaltry_experiment`，并把 `finaltry` ~ `finaltry-time3` 的最新总体/详细结果放在一起；
-详细记录见 §§25–29，全 40 个本地分支的归类见 §29。
+详细记录见 §§25–29，全 40 个本地分支的归类见 §29。其余 18 个历史分支的
+GR/详细结果已在 §29.2 按实际产物补齐（含 `change3dResultsOne`、`new3D`、`final3D`、
+`finalopt`、`native3d`、`timeopt`、`update3D`、Pareto 及 H3D 参考结果）；
+没有全 7 case 详细报告的明确标为 NA。
 
 | 分支 | 代码点/关系 | 总体布线（GR-only） | 详细布线 | 详细验证 | 数据/备注 |
 | --- | --- | --- | --- | --- | --- |
@@ -1681,32 +1684,33 @@ geometry passed、provenance PASSED（errors=[]）。
 | `finaltry-coopt` | `40eef3b` | r1 140.433 s（7/7）；r2 67.251 s（7/7，WL 11,530,873.7，vias 3,918,811，HBT 63,001） | r1 NA；r2 12,143,202 / 5,678,379 / 63,001；DRC 0 | r2 7/7 PASSED；相对 W_r6 detailed WL -0.401%，HBT +2.985%、vias +0.598%、GR 时间 +7.3%；W_r6 仍主版本；§27 |
 | `finaltry_experiment` | `d9f7670` | B 组 3 次 135.221 / 126.942 / 132.587 s（中位 132.587）；C 同窗中位 130.317 s | B 组 12,193,372 / 5,645,188 / 61,175；C 引用 12,172,763 / 5,647,308 / 61,770 | B 组 7/7 PASSED；S0lp/DP/迷宫消融；§28 |
 
-### 29.2 历史基线/非 paper4 七案例口径分支（18 个）
+### 29.2 历史/早期分支结果（其余 18 个本地分支）
 
-以下分支属于早期 2D/3D 基线、CUGR/H3D 探索或工具分支，不属于本文件 paper4
-七案例统一口径；本汇总不重新统计其 GR/详细数据（§18.2 已说明）。未列出不代表
-其历史目录不存在，而是没有纳入当前论文四/五分支的七案例候选记录。
+以下分支是 paper4 之前的历史 2D/3D 基线、H3D/CUGR 参考或早期 F2F 演进。它们不在
+paper4 的 `finaltry-*` 统一口径里，但保留的历史目录中确实有 GR/详细数据，按实际
+目录记录如下（没有全 7 case detailed 的明确标为 NA，不把缺失当 0）。各目录的 WL/via/HBT
+为各自历史口径/阵列，不能与 paper4 B 阵列数字直接混算。
 
-| 分支 | 归类 | 本文件中的处理 |
-| --- | --- | --- |
-| `2d-baseline` | 2D 基线 | 未纳入 paper4 七案例口径 |
-| `3d-change-from-2d-baseline` | 3D 基线演进 | 未纳入 paper4 七案例口径 |
-| `3d-new-f2f` | F2F 原型 | 未纳入 paper4 七案例口径 |
-| `3d-update-from-newbranch` | F2F 原型更新 | 未纳入 paper4 七案例口径 |
-| `copy_3d-change-from-2d-baseline` | 历史拷贝分支 | 未纳入 paper4 七案例口径 |
-| `cugr-hbt-lagal` | CUGR/HBT 探索 | 未纳入 paper4 七案例口径 |
-| `cugr-study` | CUGR 研究 | 未纳入 paper4 七案例口径 |
-| `end-3d-new-f2f` | F2F 早期分支 | 未纳入 paper4 七案例口径 |
-| `f2f-pareto-v1` | H3D Pareto 对照 | 未纳入 paper4 七案例口径 |
-| `final-new-3d` | 3D 早期实现 | 未纳入 paper4 七案例口径 |
-| `h3d-2weimi` | H3D 研究 | 未纳入 paper4 七案例口径 |
-| `h3d-dev` | H3D 研究 | 未纳入 paper4 七案例口径 |
-| `h3d-dp` | H3D DP 研究 | 未纳入 paper4 七案例口径 |
-| `main` | CUGR 上游主线 | 未纳入 paper4 七案例口径 |
-| `native-3d-f2f` | 原生 3D 基线 | 未纳入 paper4 七案例口径 |
-| `one-3d-change-from-2d-baseline` | 3D 基线演进 | 未纳入 paper4 七案例口径 |
-| `timeopt_native-3d-f2f` | 原生 3D 时间优化 | 未纳入 paper4 七案例口径 |
-| `two-3d-change-from-2d-baseline` | 3D 基线演进 | 未纳入 paper4 七案例口径 |
+| 分支 | 代码点/定位 | 总体布线（GR） | 详细布线 | 数据来源/验证 |
+| --- | --- | --- | --- | --- |
+| `2d-baseline` | `13640fd`，CUGR 2D 基线 | 无 F2F 3D 七案例 GR 结果（仅有 2D 基线说明 `2d-baseline.md`） | NA | — |
+| `3d-change-from-2d-baseline` | `677a1bf`，最早从 2D 移植的多 HBT 3D 阶段 | 无独立 summary；其历史数据与 `change3dResultsOne`/`one-3d` 同源（见下） | NA | — |
+| `copy_3d-change-from-2d-baseline` | `016ebad`，数据整理/拷贝前置分支 | 无独立七案例运行 summary | NA | — |
+| `one-3d-change-from-2d-baseline` | `991dd4b`，第一版多 HBT 改动；`f2f-phase1` 的 legacy 对照 | `change3dResultsOne`：7/7 GR，WL 12,169,205.3 / vias 4,258,825 / HBT 50,465；router 86.952 s / wall 118.690 s（诊断重跑 router 181.367 s / wall 211.35 s，WL/via/HBT 相同） | **未做全 7 detailed（NA）** | `change3dResultsOne/summary.md`；`results-3/f2f-phase1/comparison.tsv` |
+| `two-3d-change-from-2d-baseline` | `4a2ebac`，HBT 候选与重布接受改进（phase1 improved） | `results-3/f2f-phase1` improved：7/7 GR，WL 12,131,745.44 / vias 4,236,416 / HBT 48,142；router 784.559 s / wall 815.29 s（含诊断开销） | 仅 AES detailed 通过：WL 151,536 / vias 123,028 / HBT 381 / DRC 0；**其余 6 case detailed NA** | `results-3/f2f-phase1/comparison.tsv`、`detailed-aes/summary.md` |
+| `f2f-pareto-v1` | `f8ad5a6`，Pareto 候选版 | `results-3/pareto-f2f-pareto-v1`：7/7 passed，WL 12,041,476.365 / vias 4,273,724 / HBT 55,119 / overflow 0；router 合计 42,385.785 s / wall 42,419.90 s | `results-3/paretodetail-f2f-pareto-v1`：7/7 passed，detailed WL 12,569,438 / vias 5,677,363 / HBT 55,119 / DRC 0 / joint passed；sum die wall 43,623.21 s | 两目录 `summary.md/tsv`、`verification.json` |
+| `3d-new-f2f` | `0172372`，新版 F2F 阶段 | `result-3/new3D`：7/7 PASS，WL 11,660,731.84 / vias 4,146,300 / HBT 57,288；wall 合计 432.917 s | `result-3/new3Ddetail`：7/7 PASS，detailed WL 12,223,066 / vias 5,766,517 / HBT 57,288 / DRC 0 / geometry passed / joint passed | `result-3/new3D/summary.md`、`new3Ddetail/summary.md` |
+| `end-3d-new-f2f` | `7f59a3b`，final3D + 交换实验 | `result-3/final3D`：7/7 PASS，WL 11,658,314.745 / vias 4,147,615 / HBT 57,413 | `result-3/final3Ddetail`：7/7 PASS，detailed WL 12,220,993 / vias 5,765,897 / HBT 57,413 / DRC 0 / geometry passed / joint passed | `result-3/final3D/summary.md`、`final3Ddetail/summary.md` |
+| `final-new-3d` | `b6396ae`，F2F-JDAG 优化阶段（finalopt） | `result-3/finalopt/summary`：6/7 SUCCESS，bp `PARTIAL_ROUTE`（119 unrouted）；6 个成功 case 合计 WL 7,581,906.5 / vias 2,825,962 / HBT 51,046（含 bp 部分路由合计 WL 10,411,370.9 / vias 3,757,048 / HBT 59,568；router 5,718.39 s / wall 5,748.18 s） | `result-3/finaloptdetail`：6/7 PASSED（aes/tinyRocket/ethmac/mor1kx/jpegencode/ariane），6 case detailed WL 7,882,561 / vias 3,940,477 / HBT 51,046 / DRC 0；**bp `GLOBAL_TREE_CHECK_FAILED`，无有效 detailed** | `result-3/finalopt/summary/global_summary.csv`、`finaloptdetail/summary/detail_summary.csv` |
+| `native-3d-f2f` | `f3498c3`，原生 3D 基线 | `result-3/native3d`：7/7 `FEASIBLE_TIME_LIMIT`（均已提交可行解、0 overflow/unconnected）；WL 11,659,499.145 / vias 4,166,247 / HBT 57,459；sum wall 2,724.71 s | `result-3/native3d detail`：7/7 PASSED，detailed WL 12,217,434 / vias 5,754,505 / HBT 57,459 / DRC 0（14 die）/ joint passed | `result-3/native3d/summary.md`、`native3d detail/summary.md` |
+| `timeopt_native-3d-f2f` | `b0103b2`，TimeOpt 版本 | `result-3/timeopt`：7/7 `FEASIBLE_FAST`、0 overflow/unconnected；WL 11,661,185.445 / vias 4,153,057 / HBT 57,314；wall 合计 470.529 s | `result-3/timeoptdetail`：7/7 PASSED，detailed WL 12,223,929 / vias 5,762,902 / HBT 57,314 / DRC 0 / joint passed | `result-3/timeopt/summary.md`、`timeoptdetail/summary.md` |
+| `3d-update-from-newbranch` | `f7ad33c`，运行时间优化实验 | `result-3/update3Dsummary`：7/7 PASSED（单线程正式合计 WL 11,660,708.745 / vias 4,153,276 / HBT 57,314 / Global RT 437.275 s；包含输入/三阶段/输出口径） | `result-3/update3Dsummary/detailed_routing_summary`：7/7 PASSED（21/21 报告完整），detailed WL 12,222,768 / vias 5,761,913 / HBT 57,314 / DRC 0；detail wall 合计约 11,830.79 s | `result-3/update3Dsummary/summary.md`、`global_routing_summary.md`、`detailed_routing_summary.md` |
+| `h3d-dev` | `76297e5`，H3D/CUGR 参考代码 | 无本仓库独立 F2F-JDAG 七案例记录；H3D 作者参考输出另存 `results_3D/results-3`（GR 7/7，WL 12,043,114.03 / vias 5,507,043 / HBT 78,152 / wall 131.12 s；bp wire overflow 93） | H3D 作者参考 `results_3D/detail-routing-3`：7/7 DRC 0（ariane bottom 初次几何审计因转义名失败，经 identifier recheck 通过，routed DEF/DRC 哈希未变），detailed WL 12,580,562 / vias 5,904,282 / HBT 78,152；sum die wall 11,192.79 s | `results_3D/results-3/README.md`、`results_3D/detail-routing-3/README.md`；这是 H3D 参考，不是本分支自跑 F2F-JDAG |
+| `h3d-dp` | `f806117`，H3D DP 研究 | 无独立 F2F-JDAG 七案例 summary | NA | — |
+| `h3d-2weimi` | `c1a3c89`，H3D 代码保存 | 无独立 F2F-JDAG 七案例 summary | NA | — |
+| `cugr-hbt-lagal` | `76297e5`，CUGR/HBT 旧实验 | 无 F2F 3D 七案例 summary | NA | — |
+| `cugr-study` | `33d6f73`，CUGR 注释/学习 | 无 F2F 3D 七案例 summary | NA | — |
+| `main` | `76297e5`，CUGR 2D 上游主线 | 无 F2F 3D 七案例 summary | NA | — |
 
 ### 29.3 记录口径
 
