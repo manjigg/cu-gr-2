@@ -1,4 +1,4 @@
-# F2F-JDAG 分支汇总与逐案例结果（截至 2026-12-08）
+# F2F-JDAG 分支汇总与逐案例结果（截至 2026-12-26）
 
 本文按分支记录"思路 → 关键结果数据 → 结论"。所有数字来自各候选目录下的
 `summary.csv`、`routing_statistics.json`、`report.json` 和官方 H3D 结果
@@ -30,6 +30,25 @@ paperV4 (6353f7d  发布 final + v2 单线程)
                        ├─ v4trynext (5aa4b0b + 未提交实验  q 质量候选，detailed 否决)
                        └─ v4meeting (fa49fc1  资源模型/HBT 研究/H7/landing patch)
 ```
+
+---
+
+## 0.1 最新补录速览（2026-12-26）
+
+本速览补录 §24 之后新增的 `finaltry-time4`、`finaltry-ctssta`、`finaltry-coopt`、
+`finaltry_experiment`，并把 `finaltry` ~ `finaltry-time3` 的最新总体/详细结果放在一起；
+详细记录见 §§25–29，全 40 个本地分支的归类见 §29。
+
+| 分支 | 代码点/关系 | 总体布线（GR-only） | 详细布线 | 详细验证 | 数据/备注 |
+| --- | --- | --- | --- | --- | --- |
+| `finaltry` | `5ee1838` | 126.850 s；WL 11,608,771.3 / vias 3,834,346 / HBT 61,770；7/7 SUCCESS | 12,172,763 / 5,647,308 / 61,770；DRC 0 | 7/7 PASSED | `result-3/v4time/finaltry2_r10` + `detail_finaltry2_r10`；§20.4 |
+| `finaltry-time` | `7f74a5a` | E_r6 106.948 s；7/7 SUCCESS | 12,172,426 / 5,645,828 / 61,770；DRC 0 | 7/7 PASSED | `result-3/finaltry_time/E_r6` + `detail_E_r6`；§21.5 |
+| `finaltry-time2` | `f55c6d6` | H_r6 87.036 s（C 阵列）；B_r7 85.816 s（B 阵列）；均 7/7 SUCCESS | H_r6：12,172,420 / 5,645,857 / 61,770；B_r7：12,192,607 / 5,645,092 / 61,175；DRC 0 | 7/7 PASSED | `finaltry_time2/H_r6` + `detail_H_r6`；`B_r7` + `detail_B_r7`；§§22–23 |
+| `finaltry-time3` | `edee172` | W_r6 62.657 s（10 轮 min）；7/7 SUCCESS | 12,192,065 / 5,644,613 / 61,175；DRC 0 | 7/7 PASSED | `finaltry_time3_v4/W_r6` + `detail_W_r6`；§24 |
+| `finaltry-time4` | `e325b1d` | H 组 10 轮均值：RT 75.065 s，WL 11,564,001.8，vias 3,766,720.6，HBT 61,225；G 组 GPU 增量均值 67.850 s；70/70 SUCCESS | **未运行（NA）** | — | `result-3/finaltry_time4/H_10run_summary.md`、`gpu_inc_G_10run_summary.md`；§25 |
+| `finaltry-ctssta` | `38ef67e`（基于 time3 代码） | 无新 GR；复用 W_r6 62.657 s | 无新 detailed；复用 W_r6 12,192,065 / 5,644,613 / 61,175 | 复用 W_r6 7/7 PASSED；时序为 Open3DBench/AES proxy，其余 6 case UNVERIFIED/NA | `result-3/ctssta_probe`、`result-3/hbtTimingStudy`；§26 |
+| `finaltry-coopt` | `40eef3b`（基于 time3） | r1：140.433 s，WL 11,559,155.9（-0.769%），vias 3,760,753，HBT 61,220；r2：67.251 s，WL 11,530,873.7（-1.012%），vias 3,918,811，HBT 63,001；均 7/7 SUCCESS | r1：**未运行（NA）**；r2：12,143,202 / 5,678,379 / 63,001；DRC 0 | r2 7/7 PASSED（provenance PASSED）；相对 W_r6 detailed WL -0.401%，但 HBT +2.985%、vias +0.598%、GR 时间 +7.3% | `result-3/finaltry_coopt/r1`、`r2`、`detail_r2`；`docs/paper4/coopt_r2_record.md`；§27 |
+| `finaltry_experiment` | `d9f7670`（基于 finaltry） | B 组 GR 3 次：135.221 / 126.942 / 132.587 s（中位 132.587 s）；C 组同窗中位 130.317 s；B/C 均 7/7 SUCCESS | B 组 detailed：12,193,372 / 5,645,188 / 61,175，DRC 0；C 组引用 `finaltry2_r10`：12,172,763 / 5,647,308 / 61,770 | B 组 7/7 PASSED；`08_sensitivity/detail_G0` 仅 2/7（ethmac/mor1kx），不构成完整验证 | `result-3/finaltry_experiment/09_final_report/final_report.md`、`02_fairness/detail_B_r3`；§28 |
 
 ---
 
@@ -1440,3 +1459,260 @@ guide 输出（W_r6 guide 输出 20.017 s）。阶段时间为 `routing_statisti
   包含 Stage1 与 local pattern 的提交校验）。
 - 设计越大 Stage3 占比越高（ariane 87.64%，jpegencode 85.47%）；继续压缩
   核心时间的主要目标仍是 Stage 3 的迷宫搜索与严格容量事务开销。
+
+---
+
+## 25. `finaltry-time4`（2026-12-26 补录）：GPU 增量选点与 H 组混合局部精修（GR-only）
+
+分支 `finaltry-time4` @ `e325b1d`（父提交 `494fd12`/`finaltry-time3` 线），
+在 time3 上增加扇出分级局部路由与严格迷宫精修实验开关（`jdag_wl_refine_seconds`、
+`jdag_wl_refine_local_first` 等）。本分支的候选均为 **GR-only**；在
+`result-3/finaltry_time4/` 下没有任何 `report.json`/detail 输出，**详细布线未运行（NA）**。
+
+### 25.1 G 组：GPU 增量最近邻查询 10 轮（B 阵列）
+
+配置：`jdag_maze_gpu_select_kernel=true`、`jdag_maze_gpu_select_incremental=true`，
+其余同 time3 W 组 B 阵列 manifest；每 case `-threads 1`。
+
+| run | G_r1 | G_r2 | G_r3 | G_r4 | G_r5 | G_r6 | G_r7 | G_r8 | G_r9 | G_r10 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RT (s) | 69.311 | 67.184 | 71.088 | 66.994 | 66.324 | 66.868 | 67.328 | 67.650 | 67.467 | 68.286 |
+
+- RT：min 66.324 / median 67.397 / mean 67.850 / max 71.088 s；70/70 SUCCESS、0 overflow、0 unrouted。
+- WL 11,648,652.2–11,648,721.5 µm；vias 3,830,502–3,830,526；HBT 61,175（G_r3 为 61,176）。
+- 相对 W_r6 CPU 基线 62.657 s：均值 +8.29%，劣于 W_r6；相对 W 组 CPU 10 轮均值 64.950 s：+4.46%。
+- 详细布线：**NA（未运行）**。数据：`result-3/finaltry_time4/gpu_inc_G_r1..r10/`。
+
+### 25.2 H 组：混合 local_pattern min5 + 1s local-first 精修 10 轮（B 阵列）
+
+统一配置：`jdag_local_pattern_seconds=30.0`、`jdag_local_pattern_min_pins=5`、
+`jdag_order=hpwl`、`jdag_wl_refine_seconds=1.0`、`jdag_wl_refine_local_first=true`。
+
+| 指标 | min | median | mean | max | 相对 W_r6 均值 |
+|---|---:|---:|---:|---:|---:|
+| WL (µm) | 11,563,899.75 | 11,563,981.65 | 11,564,001.81 | 11,564,149.65 | **-0.727%** |
+| vias | 3,765,811 | 3,766,687 | 3,766,720.6 | 3,768,106 | **-1.665%** |
+| HBT | 61,225 | 61,225 | 61,225 | 61,225 | +0.082% |
+| RT (s) | 73.046 | 74.239 | 75.065 | 80.381 | **+19.802%** |
+
+- 70/70 case SUCCESS、0 overflow、0 unrouted；相对 W_r6：WL -0.727%、vias -1.665%、HBT +0.082%、RT +19.802%。
+- 最好时间样本为 `H_r10`（73.046 s），最好 WL 样本为 `H_r9`（11,563,899.75 µm，73.522 s）。
+- 详细布线：**NA（未运行）**。数据：`result-3/finaltry_time4/H_10run_summary.md`、`H_r1..r10/`。
+
+### 25.3 本分支其他实验
+
+`result-3/finaltry_time4/exp_*` 下还有 20 余组 GR-only 探针（`exp_order_hpwl`、
+`exp_bp_lp_min5`、`exp_hybrid_min4/5_all`、`exp_hybrid_min5_refine2_all`、
+`exp_seed_tiny`、`exp_unified_hpwl`、`exp_stride2_probe`、`exp_parallel_*`、
+`exp_multitarget_probe`、`exp_hbt_access_probe`、`gpu_probe_*` 等），均只有 GR summary，
+**没有任何 detailed 验证**。其中 `exp_hybrid_min5_refine2_all`（GR-only）：
+WL 11,562,209.3（-0.743%）、vias 3,757,115（-1.916%）、HBT 61,221（+0.075%）、
+RT 83.563 s（+33.365%）。完整列表见 `result-3/finaltry_time4/*/summary.md`。
+
+**结论**：`finaltry-time4` 的 H 组在线长/vias 上有小幅 GR 改善，但时间明显变慢（+19.8%），
+且没有详细布线验证；G 组 GPU 增量方案反而比 W_r6 更慢。该分支暂无优于 W_r6 的完整验证候选。
+
+---
+
+## 26. `finaltry-ctssta`（2026-12-26 补录）：W_r6 的 Open3DBench 时序/PPA 验证
+
+分支 `finaltry-ctssta` @ `38ef67e`（从 `finaltry-time3` 的 `0d709cb` 代码点分出），
+不是新的布线算法分支：**没有产生新的 GR 或 detailed 路由结果**，而是新增
+`scripts/open3dbench/` 转换/评估脚本与 `时序总结.md`、`docs/paper4/创新点包装.md`。
+其布线输入固定为 W_r6：
+
+- 总体布线：`result-3/finaltry_time3_v4/W_r6/`（62.657 s，7/7 SUCCESS，0 overflow/unrouted）。
+- 详细布线：`result-3/finaltry_time3_v4/detail_W_r6/`（12,192,065 µm，5,644,613 vias，
+  HBT 61,175，DRC 0，7/7 详细验证 PASSED，provenance PASSED）。
+
+### 26.1 官方 Open3DBench SDC 时序（仅 AES 可做，proxy 非 signoff）
+
+| 指标 | W_r6 AES | H3D author AES |
+|---|---:|---:|
+| Clock period (ns) | 0.82 (Open3DBench SDC) | 0.82 |
+| Setup WNS (ns) | -1.458577 | -1.119125 |
+| Setup TNS (ns) | -133.761887 | -92.260056 |
+| Hold worst slack (ns) | 0.090996 | 0.091782 |
+| Total power (W) | 0.345 | 0.345 |
+| Area (µm²) | 18547.0 | 18564.0 |
+
+- 只有 AES 有匹配的 Open3DBench 3D SDC（`aes_cipher_top.sdc`）；`tinyRocket`、
+  `ethmac`、`mor1kx`、`jpegencode`、`ariane`、`bp` 缺少官方 3D SDC 或缺少时钟 pin/端口，
+  其 WNS/TNS 记为 **UNVERIFIED/NA**，未编造时钟约束。
+- 结果目录：`result-3/ctssta_probe/summarize_wr6.out`、`result-3/ctssta_probe/all_cases_status.out`。
+
+### 26.2 统一 1.0 ns 虚拟时钟 proxy（七 case，全部标注为 proxy，不是 signoff STA）
+
+| case | setup WNS (ns) | setup TNS (ns) | hold worst (ns) |
+|---|---:|---:|---:|
+| aes | -1.278577 | -105.654259 | 0.090996 |
+| tinyRocket | -1.875930 | -2390.414062 | 0.076284 |
+| ethmac | -0.476439 | -29.561914 | -0.004120 |
+| mor1kx | -2.471368 | -947.648132 | 0.077879 |
+| jpegencode | -1.378191 | -4335.410156 | 0.076984 |
+| ariane | -23.468021 | -170138.328125 | 0.074870 |
+| bp | -6.783342 | -39835.574219 | 0.059072 |
+
+- 虚拟时钟为所有寄存器 clock pin 上的 ideal `vclk`（period 1.0 ns），无 CTS/时钟树；
+  HBT 在 Open3DBench 中为零延迟虚拟 buffer，未建模真实 HBT RC/耦合；结果不是 signoff。
+- 汇总来源：`result-3/ctssta_probe/uniform_vclk_summary.out`、`时序总结.md`。
+
+---
+
+## 27. `finaltry-coopt`（2026-12-26 补录）：FLUTE 组件级三维协同尝试
+
+分支 `finaltry-coopt` @ `40eef3b`（基于 `finaltry-time3`）；新增
+`src/native/FluteComponentRouter.{h,cpp}` 并接入 `JdagRouter` 的 late FLUTE 组件级候选。
+记录分两轮：r1 为 v1 协同（GR-only，未做 detailed），r2 为统一配置的 FLUTE late
+候选（GR + 完整 detailed）。
+
+### 27.1 r1（GR-only，详细布线 NA）
+
+| 指标 | W_r6 | coopt r1 | 变化 |
+|---|---:|---:|---:|
+| GR WL (µm) | 11,648,719.4 | 11,559,155.9 | -0.769% |
+| GR vias | 3,830,503 | 3,760,753 | -1.821% |
+| GR HBT | 61,175 | 61,220 | +0.074% |
+| GR RT (s) | 62.657 | 140.433 | 2.24× |
+
+- 7/7 SUCCESS，0 overflow/unrouted/HBT violation；配置包含 local_pattern min5、portfolio、
+  refine、cooperative group；多网组重布耗时大但收益小。
+- 详细布线：**NA（未运行）**。数据：`result-3/finaltry_coopt/r1/summary.md`。
+
+### 27.2 r2（统一配置，GR + detailed 完整）
+
+统一算法配置（7 case 相同）：`jdag_order=hpwl`、`jdag_local_pattern_seconds=30`、
+`jdag_local_pattern_min_pins=5`、`jdag_flute_prepass_seconds=60`、
+`jdag_flute_prepass_pins=16`、`jdag_flute_prepass_late=true`、
+`jdag_flute_prepass_cross_only=true`、`jdag_flute_scale=true`、
+`jdag_flute_plan_hbt_weight=8`、`jdag_flute_site_weight=1`、
+`jdag_flute_cross_pair_keep=4`、`jdag_flute_order=pins_desc`、
+`jdag_flute_post_seconds=60`；其余算法参数统一（详见 r2 manifest）。
+
+**总体布线（GR）**：7/7 SUCCESS，WL 11,530,873.7（-1.012%）、vias 3,918,811（+2.305%）、
+HBT 63,001（+2.985%）、RT 67.251 s（+7.3%）；详见 `result-3/finaltry_coopt/r2/summary.md`。
+
+**详细布线**（`result-3/finaltry_coopt/detail_r2/`）：7/7 PASSED，DRC 0、joint passed、
+geometry passed、provenance PASSED（errors=[]）。
+
+| case | W_r6 detailed WL | r2 detailed WL | ΔWL | W_r6 vias | r2 vias | W_r6 HBT | r2 HBT | DRC |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| aes | 151,788 | 151,616 | -0.113% | 122,275 | 122,087 | 408 | 397 | 0 |
+| tinyRocket | 331,390 | 330,293 | -0.331% | 202,725 | 202,587 | 1,967 | 1,969 | 0 |
+| ethmac | 396,185 | 396,089 | -0.024% | 209,978 | 210,921 | 3,789 | 3,820 | 0 |
+| mor1kx | 1,331,246 | 1,322,014 | -0.693% | 521,611 | 524,700 | 4,671 | 5,086 | 0 |
+| jpegencode | 2,488,520 | 2,477,612 | -0.438% | 1,386,756 | 1,389,397 | 17,371 | 17,457 | 0 |
+| ariane | 3,085,145 | 3,075,499 | -0.313% | 1,330,231 | 1,331,956 | 15,757 | 15,892 | 0 |
+| bp | 4,407,791 | 4,390,079 | -0.402% | 1,871,037 | 1,896,731 | 17,212 | 18,380 | 0 |
+| **合计** | **12,192,065** | **12,143,202** | **-0.401%** | **5,644,613** | **5,678,379** | **61,175** | **63,001** | **0** |
+
+- detailed wall 合计约 14.06 h（W_r6 约 14.09 h）；详细汇总见
+  `result-3/finaltry_coopt/detail_r2/summary_r2_vs_Wr6.md`、`summary.md`、
+  `final_provenance_check.json`，完整记录见 `docs/paper4/coopt_r2_record.md`。
+- **结论**：r2 只有 detailed WL 单项小幅下降（-0.401%）；HBT +2.985%、vias +0.598%、
+  GR 时间 +7.3%，综合指标不优于 W_r6（按 WL+HBT 指标反而更差）。**W_r6 仍作为主版本，
+  r2 作为负结果/边界记录，不替换主结果。**
+- 分支中的 `flute_*`、`tmp_*`、`r2_*_dev` 等目录都是开发期 GR 诊断/负结果，不是正式候选；
+  仅 r2 完成了全 7 case detailed 验证。
+
+---
+
+## 28. `finaltry_experiment`（2026-12-26 补录）：验证 campaign 与阵列公平性
+
+分支 `finaltry_experiment` @ `d9f7670`（基于 `finaltry` @ `5ee1838`），是实验/分析
+分支，不新增布线主候选；核心结果见
+`result-3/finaltry_experiment/09_final_report/final_report.md`。
+
+### 28.1 总体布线（B/C 组）
+
+- B 组（H3D 实际 3.0×3.2 µm 阵列）：GR 3 次 **135.221 / 126.942 / 132.587 s**
+  （中位 132.587 s，相对 H3D 空载 86.39 s 为 1.535×）；全部 7/7 SUCCESS。
+- C 组（原 3.0×3.0 µm 阵列，对照）：同窗口中位 **130.317 s**；B 比 C 慢 1.74%，
+  GR WL +0.34%、vias -0.10%、HBT -0.96%（阵列公平性差异）。
+
+### 28.2 详细布线
+
+- B 组 `02_fairness/detail_B_r3`：**7/7 PASSED**，detailed WL **12,193,372 µm**、
+  vias **5,645,188**、HBT **61,175**、DRC 0，provenance PASSED。
+  对比 H3D 逐 case 合计（12,590,432 / 5,896,904 / 78,649）：WL **-3.15%**、
+  vias **-4.27%**、HBT **-22.22%**。
+- C 组数值引用 `finaltry2_r10` 详细验证（§20.4）：12,172,763 / 5,647,308 / 61,770。
+- `08_sensitivity/detail_G0` 仅覆盖 ethmac、mor1kx 两个 case，**不是完整 7/7 详细验证**。
+- 另有 `guide_ablation_detailed.md` 等 sensitivity 结果，均只在报告指定子集上有效。
+
+### 28.3 主要实验结论
+
+- S0lp（关闭 joint DP、保留 local pattern + maze）与完整版在 7 case 上 WL/vias/HBT
+  完全相同，空载中位 128.977 s，比完整 B 组 132.587 s 更快 2.7%：最终配置下
+  **Stage-3 稀疏迷宫**是质量与时间主导；joint DP/BS-JDP 的正确性有 5,000+400 组
+  等价验证，但当前配置下不贡献最终质量。
+- 迷宫惰性源点/层间下界：M2→M3 解完全相同，pushes 下降明显，空载中位
+  175.548→129.400 s（-26.3%）。
+- 该分支没有新的独立路由候选；总体/详细数值均来自 finaltry/C/B 复现实验与已有详细输出。
+
+---
+
+## 29. 截至 2026-12-26 全分支索引（40 个本地分支）
+
+### 29.1 Paper4 主线/近期分支（22 个）
+
+| 分支 | 代码点 | 总体布线（GR） | 详细布线 | 详细验证/记录 |
+| --- | --- | --- | --- | --- |
+| `paperV4` | `6353f7d` | final 1,096.43 s；v2 单线程 373.65 s；7/7 | v2 12,262,593 / 5,925,643 / 61,910；final 12,265,493 / 5,939,460 / 61,963；DRC 0 | 7/7 PASSED；§1 |
+| `paperV4try` | `c8bd029` | cap10 313.44 s；mt8（8t）297.1 s | cap10 12,169,321 / 5,647,241 / 61,908；mt8 12,169,245 / 5,647,156 / 61,907 | 7/7 PASSED；§2/§18 |
+| `paperV4tryTwo` | `14399d4` | 无候选（MST 拓扑负结果） | NA | —；§3 |
+| `paperV4Teatry` | `29b6b9a` | 快速 multiportal 221.2 s | 12,472,296 / 5,582,966 / 50,712；DRC 0 | 7/7 PASSED；§4/§18 |
+| `v4try` | `81e8534`+工作区 | 262.59 s | 12,169,543 / 5,648,147 / 61,908 | 7/7 PASSED；§5/§18 |
+| `v4trysoon` | `95ff5bd`+工作区 | 加速质量 206.33 s（空载中位 196.69 s） | 12,170,653 / 5,647,160 / 61,834 | 7/7 PASSED；§6/§18 |
+| `v4trynext` | `5aa4b0b`+WIP | q 227.7 s | 12,179,906 / 5,661,343 / 61,795 | 7/7 PASSED 但 detailed 变差，否决；§7/§18 |
+| `v4meeting` | `fa49fc1` | B0 run2 195.83 s（3 次中位 196.69 s） | 12,170,909 / 5,647,110 / 61,835 | 7/7 PASSED；§8/§18 |
+| `v4big` | `7298c7a` | 文档/分析分支，无独立七案例候选 | NA | —；§18 |
+| `v4time` | `81cba1b` | 175.394 s | 12,170,094 / 5,646,320 / 61,827 | 7/7 PASSED；§11/§18 |
+| `v4time-stage3` | `29a57fd` | 164.406 s | 12,169,294 / 5,646,159 / 61,827 | 7/7 PASSED；§18.1 |
+| `v4hbt_quanzhong` | `5f039ec` | 164.406 s（同 `v4time-stage3`；电学研究未改权重） | 12,169,294 / 5,646,159 / 61,827 | 7/7 PASSED；§18.1；研究数据 `result-3/hbtTimingStudy/` |
+| `v4time-par` | `dc6a564` | 159.860 s | 12,169,975 / 5,645,311 / 61,827 | 7/7 PASSED；§13/§18 |
+| `v4hbt_cross` | `546dbe5` | 137.329 s 最小 / 147.582 s 中位 | 12,170,289 / 5,646,519 / 61,827 | 7/7 PASSED（覆盖该样本 guides）；§16/§18 |
+| `finaltry` | `5ee1838` | 126.850 s（10 次最小；中位 137.543 s） | 12,172,763 / 5,647,308 / 61,770 | 7/7 PASSED；§20/§20.4 |
+| `finaltry-time` | `7f74a5a` | E_r6 106.948 s | 12,172,426 / 5,645,828 / 61,770 | 7/7 PASSED；§21.5 |
+| `finaltry-time2` | `f55c6d6` | H_r6 87.036 s；B_r7 85.816 s（B 阵列） | H_r6 12,172,420 / 5,645,857 / 61,770；B_r7 12,192,607 / 5,645,092 / 61,175 | 均 7/7 PASSED；§§22–23 |
+| `finaltry-time3` | `edee172` | W_r6 62.657 s（10 轮 min，均值 64.950 s） | 12,192,065 / 5,644,613 / 61,175 | 7/7 PASSED；§24/§24.2 |
+| `finaltry-time4` | `e325b1d` | H 组 10 轮均值 75.065 s（WL 11,564,001.8，vias 3,766,720.6，HBT 61,225）；G 组均值 67.850 s；70/70 SUCCESS | **未运行（NA）** | 无详细验证；§25 |
+| `finaltry-ctssta` | `38ef67e` | 无新 GR；复用 W_r6 62.657 s | 无新 detailed；复用 W_r6 12,192,065 / 5,644,613 / 61,175 | 复用 W_r6 7/7 PASSED；AES Open3DBench proxy 时序，其余 6 case UNVERIFIED/NA；§26 |
+| `finaltry-coopt` | `40eef3b` | r1 140.433 s（7/7）；r2 67.251 s（7/7，WL 11,530,873.7，vias 3,918,811，HBT 63,001） | r1 NA；r2 12,143,202 / 5,678,379 / 63,001；DRC 0 | r2 7/7 PASSED；相对 W_r6 detailed WL -0.401%，HBT +2.985%、vias +0.598%、GR 时间 +7.3%；W_r6 仍主版本；§27 |
+| `finaltry_experiment` | `d9f7670` | B 组 3 次 135.221 / 126.942 / 132.587 s（中位 132.587）；C 同窗中位 130.317 s | B 组 12,193,372 / 5,645,188 / 61,175；C 引用 12,172,763 / 5,647,308 / 61,770 | B 组 7/7 PASSED；S0lp/DP/迷宫消融；§28 |
+
+### 29.2 历史基线/非 paper4 七案例口径分支（18 个）
+
+以下分支属于早期 2D/3D 基线、CUGR/H3D 探索或工具分支，不属于本文件 paper4
+七案例统一口径；本汇总不重新统计其 GR/详细数据（§18.2 已说明）。未列出不代表
+其历史目录不存在，而是没有纳入当前论文四/五分支的七案例候选记录。
+
+| 分支 | 归类 | 本文件中的处理 |
+| --- | --- | --- |
+| `2d-baseline` | 2D 基线 | 未纳入 paper4 七案例口径 |
+| `3d-change-from-2d-baseline` | 3D 基线演进 | 未纳入 paper4 七案例口径 |
+| `3d-new-f2f` | F2F 原型 | 未纳入 paper4 七案例口径 |
+| `3d-update-from-newbranch` | F2F 原型更新 | 未纳入 paper4 七案例口径 |
+| `copy_3d-change-from-2d-baseline` | 历史拷贝分支 | 未纳入 paper4 七案例口径 |
+| `cugr-hbt-lagal` | CUGR/HBT 探索 | 未纳入 paper4 七案例口径 |
+| `cugr-study` | CUGR 研究 | 未纳入 paper4 七案例口径 |
+| `end-3d-new-f2f` | F2F 早期分支 | 未纳入 paper4 七案例口径 |
+| `f2f-pareto-v1` | H3D Pareto 对照 | 未纳入 paper4 七案例口径 |
+| `final-new-3d` | 3D 早期实现 | 未纳入 paper4 七案例口径 |
+| `h3d-2weimi` | H3D 研究 | 未纳入 paper4 七案例口径 |
+| `h3d-dev` | H3D 研究 | 未纳入 paper4 七案例口径 |
+| `h3d-dp` | H3D DP 研究 | 未纳入 paper4 七案例口径 |
+| `main` | CUGR 上游主线 | 未纳入 paper4 七案例口径 |
+| `native-3d-f2f` | 原生 3D 基线 | 未纳入 paper4 七案例口径 |
+| `one-3d-change-from-2d-baseline` | 3D 基线演进 | 未纳入 paper4 七案例口径 |
+| `timeopt_native-3d-f2f` | 原生 3D 时间优化 | 未纳入 paper4 七案例口径 |
+| `two-3d-change-from-2d-baseline` | 3D 基线演进 | 未纳入 paper4 七案例口径 |
+
+### 29.3 记录口径
+
+- GR = `routing_total_seconds` 7 case 合计（除注明线程数外均为单线程 `-threads 1`）。
+- detailed WL/vias/HBT 均为 7 case top+bottom 合计；DRC 为 top+bottom 合计。
+- 标 `NA`/`未运行` 的 detailed 表示没有对应全 7 case `report.json`，不能当成 0；
+  `UNVERIFIED/NA` 的时序表示缺少官方 SDC/时钟约束，不能编造。
+- 本文件新增的 2026-12-26 补录均未修改或覆盖已发布结果目录。
+
