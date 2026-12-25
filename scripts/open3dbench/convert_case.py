@@ -141,11 +141,25 @@ def main():
             res[n]=(drv,loads)
         return res
     RT=roles(T); RB=roles(B)
-    # HBT sites: matched pin names top/bottom
-    common_pins=[p for p in T['pins'] if p in B['pins']]
-    for p in common_pins:
-        if T['pins'][p]['xy']!=B['pins'][p]['xy']:
-            raise ValueError('HBT pin coordinate mismatch '+p)
+    # HBT sites: pair top/bottom physical pins by landing coordinate, not by pin
+    # name. The detailed-router flow may reuse a cut-port name (e.g. T269) for a
+    # different site on each die while the actual HBT landing site (x, y) still
+    # matches; pairing by name would either fail or create a false open.
+    def pins_by_site(D, side):
+        out={}
+        for name,pin in D['pins'].items():
+            key=pin['xy']
+            if key in out:
+                raise ValueError(f'{side} duplicate HBT landing coordinate {key}: '
+                                 f'{out[key][0]} and {name}')
+            out[key]=(name,pin)
+        return out
+    T_sites=pins_by_site(T,'top'); B_sites=pins_by_site(B,'bottom')
+    if set(T_sites)!=set(B_sites):
+        only_t=sorted(set(T_sites)-set(B_sites))[:5]
+        only_b=sorted(set(B_sites)-set(T_sites))[:5]
+        raise ValueError(f'HBT landing coordinate mismatch: only_top={only_t} '
+                         f'only_bottom={only_b}')
     # union-find local net vertices
     par={}
     def find(x):
@@ -158,12 +172,18 @@ def main():
         if ra!=rb: par[ra]=rb
     for n in T['nets']: find(('T',n))
     for n in B['nets']: find(('B',n))
-    # edges: site -> top/bottom local vertices, xy
+    # edges: physical site -> top/bottom local vertices, xy
     edges=[]
-    for p in common_pins:
-        tv=('T',T['pins'][p]['net']); bv=('B',B['pins'][p]['net'])
-        edges.append({'pin':p,'top':tv,'bottom':bv,'xy':T['pins'][p]['xy'],
-                      'layer_top':T['pins'][p]['layer'],'layer_bottom':B['pins'][p]['layer']})
+    site_pairs={}
+    for site in sorted(T_sites):
+        tname,tpin=T_sites[site]; bname,bpin=B_sites[site]
+        label=tname if tname==bname else f'{tname}|{bname}'
+        site_pairs[label]={'xy':list(site),'top_pin':tname,'bottom_pin':bname,
+                           'layer_top':tpin['layer'],'layer_bottom':bpin['layer']}
+        tv=('T',tpin['net']); bv=('B',bpin['net'])
+        edges.append({'pin':label,'site':label,'top_pin':tname,'bottom_pin':bname,
+                      'top':tv,'bottom':bv,'xy':tpin['xy'],
+                      'layer_top':tpin['layer'],'layer_bottom':bpin['layer']})
         union(tv,bv)
     groups=collections.defaultdict(set)
     for v in par: groups[find(v)].add(v)
@@ -174,10 +194,14 @@ def main():
     groups_info=[]; ports=[]; hbt_list=[]; dropped=[]
     # known H3D primary input names
     known_inputs={'clk','rst','ld','key_3_','key_11_','key_27_'}
-    for root,verts in groups.items():
+    # Deterministic ordering: set/hash iteration order must not change HBT
+    # orientation or the reconstructed primary-port host vertex between runs.
+    for root in sorted(groups):
+        verts=groups[root]
+        ordered_verts=sorted(verts, key=lambda v:(0 if v[0]=='T' else 1, v[1]))
         # find driver local vertex
         drv_verts=[]; load_verts=[]
-        for v in verts:
+        for v in ordered_verts:
             side,n=v
             drv,loads=(RT if side=='T' else RB)[n]
             if drv: drv_verts.append(v)
@@ -185,12 +209,12 @@ def main():
         # Choose port if no drivers
         port=None
         if not drv_verts:
-            # candidate original names among verts
+            # candidate original names among verts (top die first, then name)
             cands=[]
-            for side,n in verts:
+            for side,n in ordered_verts:
                 on=orig_name('top' if side=='T' else 'bottom', n)
                 cands.append((side,n,on))
-            # pick known name if any
+            # pick known name if any (deterministic: ordered_verts order)
             pref=None
             for side,n,on in cands:
                 if on in known_inputs:
@@ -210,7 +234,7 @@ def main():
         elif port is not None:
             rootv=port['vertex']
         else:
-            rootv=sorted(verts)[0]
+            rootv=ordered_verts[0]
         es=group_edges.get(root,[])
         # BFS spanning tree
         adj=collections.defaultdict(list)
@@ -248,13 +272,14 @@ def main():
     # assign HBT instances
     for i,h in enumerate(hbt_list):
         h['inst']=f'hbt{i}'
-    # record dropped HBT pins
+    # record dropped HBT sites
     dropped_pins={e['pin'] for e in dropped}
-    # which HBT pins remain
+    # which HBT sites remain
     kept_pins={h['site'] for h in hbt_list}
-    # all common pins must be either kept or dropped
-    if kept_pins|dropped_pins != set(common_pins):
-        raise ValueError('HBT pin accounting mismatch')
+    # every physical HBT site must be either kept or dropped
+    all_sites={e['pin'] for e in edges}
+    if kept_pins|dropped_pins != all_sites:
+        raise ValueError('HBT site accounting mismatch')
     # mapping from top/bottom local net to hbt terminal list
     top_hbt_terms=collections.defaultdict(list); bottom_hbt_terms=collections.defaultdict(list)
     for h in hbt_list:
@@ -362,6 +387,15 @@ def main():
         'design':ns.design,
         'n_components_bottom':len(B['comps']),'n_components_top':len(T['comps']),
         'n_hbt_kept':len(hbt_list),'n_hbt_dropped_redundant':len(dropped),
+        'site_pairing':{
+            'n_physical_sites':len(T_sites),
+            'n_same_name_sites':sum(1 for v in site_pairs.values()
+                                    if v['top_pin']==v['bottom_pin']),
+            'renamed_sites':[dict(xy=v['xy'],top_pin=v['top_pin'],
+                                  bottom_pin=v['bottom_pin'])
+                             for v in site_pairs.values()
+                             if v['top_pin']!=v['bottom_pin']],
+        },
         'hbt_cells':hbt_list,
         'hbt_dropped':[{'pin':e['pin'],'top':e['top'][1],'bottom':e['bottom'][1],'xy':e['xy']} for e in dropped],
         'ports':ports,
