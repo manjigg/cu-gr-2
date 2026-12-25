@@ -39,3 +39,4 @@ experiments/gpu_maze_probe/gpu_*
 !experiments/gpu_maze_probe/*.cu
 结果文件.zip
 resopen3dbench
+resopen3dbench_wr6
