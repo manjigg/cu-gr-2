@@ -42,6 +42,19 @@ public:
     CostT getWireCost(const int layerIndex, const utils::PointT<int> u, const utils::PointT<int> v) const;
     CostT getViaCost(const int layerIndex, const utils::PointT<int> loc) const;
     inline CostT getUnitViaCost() const { return unit_via_cost; }
+    // Align the PatternRoute internal objective with the router's fixed
+    // unified physical weights: wire cost per um = wireWeight, via = viaWeight.
+    void setFixedUnitCosts(double wireWeight, double viaWeight) {
+        unit_length_wire_cost = wireWeight / double(libDBU);
+        const double scale = original_unit_length_wire_cost > 0.0
+            ? unit_length_wire_cost / original_unit_length_wire_cost : 1.0;
+        for (size_t i = 0; i < unit_length_short_costs.size(); ++i)
+            unit_length_short_costs[i] = original_unit_length_short_costs[i] * scale;
+        unit_via_cost = viaWeight;
+    }
+    double legacyWireWeightPerUm() const {
+        return original_unit_length_wire_cost * double(libDBU);
+    }
     
     // Misc
     void selectAccessPoints(GRNet& net, robin_hood::unordered_map<uint64_t, std::pair<utils::PointT<int>, utils::IntervalT<int>>>& selectedAccessPoints) const;
@@ -78,10 +91,14 @@ private:
     vector<unsigned> layerDirections;
     vector<DBU> layerMinLengths;
     
-    // Unit costs
+    // Unit costs and immutable construction originals for idempotent
+    // objective-portfolio switching.
     CostT unit_length_wire_cost;
     CostT unit_via_cost;
     vector<CostT> unit_length_short_costs;
+    CostT original_unit_length_wire_cost;
+    CostT original_unit_via_cost;
+    vector<CostT> original_unit_length_short_costs;
     
     DBU totalLength = 0;
     int totalNumVias = 0;

@@ -769,9 +769,10 @@ double RoutingGraph::resourcePrice(Resource id,double cap,double demand) const {
     return value;
 }
 double RoutingGraph::extraPrice(Resource id,double demand) const {
-    if(dynamicPrice.empty()) return 0;
-    const auto it=dynamicPrice.find(id);
-    return it==dynamicPrice.end()?0:it->second*demand;
+    const Occupancy& prices=activeSearchPrices();
+    if(prices.empty()) return 0;
+    const auto it=prices.find(id);
+    return it==prices.end()?0:it->second*demand;
 }
 void RoutingGraph::priceBlockedRequests(const std::map<Resource,unsigned>& requests,double step,double decay,double ceiling) {
     if(!std::isfinite(step) || step<0 || !(decay>=0 && decay<=1) || !std::isfinite(ceiling) || ceiling<0)
@@ -826,18 +827,26 @@ double RoutingGraph::stepCost(int net,const Edge& edge,const ResourceReadView* v
             const Resource id=resourceId(edge);
             const double cap=allowChecked?pointCapacity(edge.a):capacity(id);
             if(!add(id,1.,cap)) return inf;
+            if(!activeSearchPrices().empty()) value+=extraPrice(id,1.);
             return value;
         }
         const Resource viaId=resourceId(edge);
         if(!add(viaId,1.,capacity(viaId))) return inf;
+        if(!activeSearchPrices().empty()) value+=extraPrice(viaId,1.);
         for(auto p:{edge.a,edge.b}) {
             const auto footprint=landingFootprint(p);
             if(!footprint.low && !footprint.high) return inf;
             if(footprint.demand<=0) continue;
-            if(footprint.high && !add(pointId(p),footprint.demand,wireCapacity(p))) return inf;
+            if(footprint.high) {
+                const Resource pid=pointId(p);
+                if(!add(pid,footprint.demand,wireCapacity(p))) return inf;
+                if(!activeSearchPrices().empty()) value+=extraPrice(pid,footprint.demand);
+            }
             if(footprint.low) {
                 --p[model.dies[p.dieIdx]->grid.getLayerDirection(p.layerIdx)];
-                if(!add(pointId(p),footprint.demand,wireCapacity(p))) return inf;
+                const Resource pid=pointId(p);
+                if(!add(pid,footprint.demand,wireCapacity(p))) return inf;
+                if(!activeSearchPrices().empty()) value+=extraPrice(pid,footprint.demand);
             }
         }
         return value;

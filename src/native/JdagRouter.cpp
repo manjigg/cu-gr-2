@@ -3,6 +3,12 @@
 #include "GuideOutput.h"
 #include <ctime>
 #include "SparseMaze.h"
+#include "CorouteOptimizer.h"
+#include "DualForest.h"
+#include "CorouteExchange.h"
+#include "CorouteParallel.h"
+#include "CorouteAccess.h"
+#include "CorouteRouteOps.h"
 #include "MedianRegion.h"
 #include "gr/PatternRoute.h"
 #include <atomic>
@@ -10,6 +16,7 @@
 #include <cmath>
 #include <fstream>
 #include <numeric>
+#include <queue>
 #include <random>
 #include <sys/resource.h>
 #include <thread>
@@ -64,6 +71,12 @@ double positive(const Json& cfg, const char* key, double fallback) {
     return value;
 }
 
+// Joint access-cell selection for single-die pattern routing.  PatternRoute
+// historically selected the access point closest to the net centre pin by pin,
+// which can misalign a two-pin pair or pull multi-pin access cells apart.  For
+// a two-pin net choose the legal cell pair minimizing wire+via potential; for
+// multi-pin nets run coordinate descent on the pairwise potential.  Every legal
+// layer at a chosen cell is retained for PatternRoute's layer DAG.
 struct Counters {
     size_t dagNodes = 0, dagEdges = 0, dagStreams = 0;
     size_t portalVisited = 0, portalIncluded = 0, portalTruncations = 0;
@@ -442,177 +455,6 @@ private:
     Edges* lineBuffer = nullptr;
 };
 
-// General path: cycle elimination in input edge order, then leaf pruning around
-// the required access points.  Used only when the fast tree path cannot prove
-// the route is an acyclic tree.
-bool normalizeRouteSlow(const RoutingGraph& graph, int net, Route& route) {
-    std::map<GRPoint, GRPoint> parent;
-    std::function<GRPoint(GRPoint)> find = [&](GRPoint p) {
-        auto it = parent.emplace(p, p).first;
-        if (it->second != p) it->second = find(it->second);
-        return it->second;
-    };
-    std::vector<Edge> order(route.edges.begin(), route.edges.end());
-    Edges tree;
-    for (const auto& edge : order) {
-        const GRPoint a = find(edge.a), b = find(edge.b);
-        if (a == b) continue;
-        parent.emplace(a, b);
-        tree.insert(edge);
-    }
-    std::map<GRPoint, std::set<Edge>> adj;
-    adj[route.root];
-    for (const auto& edge : tree) {
-        adj[edge.a].insert(edge);
-        adj[edge.b].insert(edge);
-    }
-    // The physical tree must be a single connected component containing one
-    // access point of every original terminal.
-    std::set<GRPoint> seen{route.root};
-    std::vector<GRPoint> todo{route.root};
-    while (!todo.empty()) {
-        const GRPoint p = todo.back();
-        todo.pop_back();
-        const auto at = adj.find(p);
-        if (at == adj.end()) continue;
-        for (const auto& edge : at->second) {
-            const GRPoint q = edge.a == p ? edge.b : edge.a;
-            if (seen.insert(q).second) todo.push_back(q);
-        }
-    }
-    if (seen.size() != adj.size()) return false;
-    std::set<GRPoint> required{route.root};
-    for (const auto& terminal : graph.terminals(net)) {
-        auto hit = std::find_if(terminal.begin(), terminal.end(),
-                                [&](GRPoint p) { return adj.count(p) != 0; });
-        if (hit == terminal.end()) return false;
-        required.insert(*hit);
-    }
-    // Remove dangling non-terminal leaves left by alternative candidates.
-    std::vector<GRPoint> leaves;
-    for (const auto& entry : adj)
-        if (entry.second.size() == 1) leaves.push_back(entry.first);
-    for (size_t i = 0; i < leaves.size(); ++i) {
-        const GRPoint p = leaves[i];
-        if (required.count(p)) continue;
-        auto at = adj.find(p);
-        if (at == adj.end() || at->second.size() != 1) continue;
-        const Edge edge = *at->second.begin();
-        const GRPoint other = edge.a == p ? edge.b : edge.a;
-        tree.erase(edge);
-        adj.erase(p);
-        auto otherIt = adj.find(other);
-        if (otherIt != adj.end()) {
-            otherIt->second.erase(edge);
-            if (otherIt->second.size() == 1) leaves.push_back(other);
-        }
-    }
-    route.edges.swap(tree);
-    if (!required.empty()) route.root = *required.begin();
-    return true;
-}
-
-// Committed maze and pattern routes are acyclic trees.  For that common case
-// the union-find cycle pass is unnecessary: connectivity is checked once, then
-// every non-required leaf is peeled off.  The resulting edge set is exactly the
-// minimal subtree spanning the required access points, which is the same tree
-// the general path produces.  Routes whose edge count cannot belong to a tree
-// fall back to normalizeRouteSlow().
-bool normalizeRoute(const RoutingGraph& graph, int net, Route& route) {
-    struct AdjEdge { Edge edge; int other; };
-    using Adj = boost::container::small_vector<AdjEdge, 3>;
-    const Resource rootId = graph.nodeId(route.root);
-    std::vector<Resource> ids;
-    ids.reserve(route.edges.size() * 2 + 1);
-    ids.push_back(rootId);
-    for (const auto& edge : route.edges) {
-        ids.push_back(graph.nodeId(edge.a));
-        ids.push_back(graph.nodeId(edge.b));
-    }
-    std::sort(ids.begin(), ids.end());
-    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    if (ids.size() != route.edges.size() + 1)
-        return normalizeRouteSlow(graph, net, route);
-    const int n = int(ids.size());
-    std::vector<Adj> adj;
-    adj.resize(size_t(n));
-    std::vector<GRPoint> points;
-    points.reserve(size_t(n));
-    for (int i = 0; i < n; ++i) points.emplace_back(0, 0, 0, 0);
-    auto indexOf = [&](Resource id) -> int {
-        return int(std::lower_bound(ids.begin(), ids.end(), id) - ids.begin());
-    };
-    const int rootIndex = indexOf(rootId);
-    points[rootIndex] = route.root;
-    for (const auto& edge : route.edges) {
-        const int ia = indexOf(graph.nodeId(edge.a));
-        const int ib = indexOf(graph.nodeId(edge.b));
-        if (ia == ib) return normalizeRouteSlow(graph, net, route);
-        points[ia] = edge.a;
-        points[ib] = edge.b;
-        adj[ia].push_back({edge, ib});
-        adj[ib].push_back({edge, ia});
-    }
-    std::vector<GRPoint> required;
-    required.reserve(graph.terminals(net).size() + 1);
-    required.push_back(route.root);
-    std::vector<uint8_t> requiredIds(size_t(n), 0);
-    requiredIds[rootIndex] = 1;
-    for (const auto& terminal : graph.terminals(net)) {
-        const auto hit = std::find_if(terminal.begin(), terminal.end(),
-            [&](GRPoint p) {
-                const Resource id = graph.nodeId(p);
-                return std::binary_search(ids.begin(), ids.end(), id);
-            });
-        if (hit == terminal.end()) return false;
-        const int index = indexOf(graph.nodeId(*hit));
-        required.push_back(*hit);
-        requiredIds[index] = 1;
-    }
-    {
-        std::vector<uint8_t> seen(size_t(n), 0);
-        std::vector<int> todo;
-        todo.reserve(size_t(n));
-        todo.push_back(rootIndex);
-        seen[rootIndex] = 1;
-        size_t reached = 1;
-        while (!todo.empty()) {
-            const int p = todo.back();
-            todo.pop_back();
-            for (const auto& ae : adj[p]) {
-                if (seen[ae.other]) continue;
-                seen[ae.other] = 1;
-                ++reached;
-                todo.push_back(ae.other);
-            }
-        }
-        if (reached != size_t(n)) return false;
-    }
-    std::vector<int> leaves;
-    leaves.reserve(size_t(n));
-    for (int i = 0; i < n; ++i)
-        if (adj[i].size() == 1 && !requiredIds[i]) leaves.push_back(i);
-    const auto sameEdge = [](const Edge& a, const Edge& b) {
-        return a.type == b.type && a.site == b.site && a.a == b.a && a.b == b.b;
-    };
-    while (!leaves.empty()) {
-        const int p = leaves.back();
-        leaves.pop_back();
-        if (adj[p].size() != 1 || requiredIds[p]) continue;
-        const AdjEdge ae = adj[p].front();
-        route.edges.erase(ae.edge);
-        adj[p].clear();
-        auto& other = adj[ae.other];
-        const auto pos = std::find_if(other.begin(), other.end(),
-            [&](const AdjEdge& x) { return x.other == p && sameEdge(x.edge, ae.edge); });
-        if (pos != other.end()) other.erase(pos);
-        if (other.size() == 1 && !requiredIds[ae.other]) leaves.push_back(ae.other);
-    }
-    if (!required.empty())
-        route.root = *std::min_element(required.begin(), required.end());
-    return true;
-}
-
 bool pressured(const RoutingGraph& graph, const NetState& state) {
     if (!state.prepared) return true;
     // This scan runs for every net in every Stage 3 round.  The dense ledger
@@ -645,6 +487,17 @@ RouteQuality qualityOf(const RoutingGraph& graph, const std::vector<NetState>& s
 int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     if (output.empty()) throw std::invalid_argument("Specify -output with a new directory");
     const auto& cfg = model.config;
+    const coroute::CoRouteConfig coroute = coroute::parseCoRouteConfig(cfg);
+    const bool corouteActive = coroute.enabled;
+    // Unified search-guidance resource prices shared across stages; final
+    // physical cost remains RoutingGraph baseCost.
+    coroute::DynamicPriceState coroutePrices;
+    double corouteInitialRouteSeconds = 0.0;
+    double corouteStage1PrepSeconds = 0.0;
+    double corouteStage4CompletionSeconds = 0.0;
+    double corouteStage4FeedbackSeconds = 0.0;
+    size_t corouteStage4CompletionAttempts = 0, corouteStage4CompletionAccepted = 0;
+    std::unordered_set<int> corouteAcceptedNets;
     if (cfg.value("routing_mode", std::string("exact")) != "f2f_jdag")
         throw std::invalid_argument("routeF2fJdag requires routing_mode=f2f_jdag");
     if (model.parameters.threads < 1 || model.parameters.threads > 64)
@@ -686,11 +539,21 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     }
     for (const auto& site : graph->sites) {
         if (site.second.transitions.empty()) continue;
-        if (site.second.transitions.size() != 1)
-            throw std::invalid_argument("F2F-JDAG requires one HBT landing layer pair");
-        for (const auto& p : {site.second.transitions.front().a, site.second.transitions.front().b})
-            if (p.layerIdx + 1 != int(graph->model.dies[p.dieIdx]->grid.getNumLayers()))
-                throw std::invalid_argument("F2F-JDAG requires topmost-metal HBT landing on both dies");
+        if (!corouteActive || !coroute.resource_analysis) {
+            if (site.second.transitions.size() != 1)
+                throw std::invalid_argument("F2F-JDAG requires one HBT landing layer pair");
+            for (const auto& p : {site.second.transitions.front().a, site.second.transitions.front().b})
+                if (p.layerIdx + 1 != int(graph->model.dies[p.dieIdx]->grid.getNumLayers()))
+                    throw std::invalid_argument("F2F-JDAG requires topmost-metal HBT landing on both dies");
+        } else {
+            // F2F-CoRoute resource analysis keeps the physical HBT site as a
+            // single capacity-1 resource and permits multiple legal access
+            // layer pairs/positions on that same physical site.  No extra
+            // capacity is created by multiple access modes.
+            for (const auto& t : site.second.transitions)
+                if (!graph->validPoint(t.a) || !graph->validPoint(t.b))
+                    throw std::invalid_argument("Invalid HBT transition point");
+        }
     }
     initializeFlute();
 
@@ -710,6 +573,10 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     config.maxPortalWidth = cfg.value("jdag_max_portal_width", Json(32)).get<uint64_t>();
     config.stage2Rounds = cfg.value("jdag_stage2_rounds", Json(3)).get<unsigned>();
     config.stage3Rounds = cfg.value("jdag_stage3_rounds", Json(4)).get<unsigned>();
+    if (corouteActive) {
+        config.stage2Rounds = 0;
+        config.stage3Rounds = 0;
+    }
     config.sparseStride = cfg.value("sparse_stride", Json(4)).get<int>();
     config.netSeconds = positive(cfg, "jdag_net_seconds", 1.0);
     config.largeNetPins = cfg.value("jdag_large_net_pins", Json(128)).get<int>();
@@ -724,7 +591,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     const double stage2Seconds = positive(cfg, "jdag_stage2_seconds", stageSeconds);
     const double stage3Seconds = positive(cfg, "jdag_stage3_seconds", stageSeconds);
     const double mazeNetSeconds = positive(cfg, "jdag_maze_net_seconds", config.netSeconds);
-    const double repairSeconds = cfg.value("jdag_repair_seconds", 30.0);
+    const double repairSeconds = corouteActive ? 0.0 : cfg.value("jdag_repair_seconds", 30.0);
     config.hugeFallbackPins = cfg.value("jdag_huge_fallback_pins", Json(200)).get<int>();
     config.hugeFallbackMaxPins = cfg.value("jdag_fallback_max_pins", Json(1 << 30)).get<int>();
     if (config.hugeFallbackMaxPins < config.hugeFallbackPins)
@@ -732,7 +599,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     config.hugeFallbackSites = cfg.value("jdag_huge_fallback_sites", Json(8)).get<int>();
     config.hugeFallbackTrials = cfg.value("jdag_huge_fallback_trials", Json(8)).get<int>();
     config.hugeFallbackNetSeconds = positive(cfg, "jdag_huge_fallback_net_seconds", 60.0);
-    const double hugeFallbackSeconds = cfg.value("jdag_huge_fallback_seconds", 0.0);
+    const double hugeFallbackSeconds = corouteActive ? 0.0 : cfg.value("jdag_huge_fallback_seconds", 0.0);
     if (!std::isfinite(hugeFallbackSeconds) || hugeFallbackSeconds < 0)
         throw std::invalid_argument("Invalid huge-net fallback budget");
     // Optional pre-Stage-3 pass of the same restricted candidate constructor.
@@ -744,9 +611,15 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     // Single-die nets cannot cross the bond; route them with the baseline
     // per-die pattern candidate before the joint DP.  Cross-die nets keep the
     // portal-embedded DAG and joint DP unchanged.
-    const double localPatternSeconds = cfg.value("jdag_local_pattern_seconds", 0.0);
+    double localPatternSeconds = cfg.value("jdag_local_pattern_seconds", 0.0);
+    if (corouteActive && coroute.local_pattern_all)
+        localPatternSeconds = std::max(localPatternSeconds, coroute.local_pattern_seconds);
     if (!std::isfinite(localPatternSeconds) || localPatternSeconds < 0)
         throw std::invalid_argument("Invalid local pattern budget");
+    const bool localPatternAccess = cfg.value("jdag_local_pattern_access", false) ||
+        (corouteActive && coroute.landing_access);
+    const int localPatternMinPins = std::max(1, cfg.value(
+        "jdag_local_pattern_min_pins", Json(1)).get<int>());
     auto globalNetName = [&](int net) {
         return graph->model.nets[net].localNet[0] >= 0 ?
             graph->model.dies[0]->design->getAllNets().at(graph->model.nets[net].localNet[0]).getName() :
@@ -782,8 +655,11 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         cfg.value("jdag_parallel_stage3_margin", Json(4000)).get<int64_t>());
 
     report["inventory"] = model.inventory();
-    report["algorithm"] = "F2F-JDAG";
+    report["algorithm"] = corouteActive ? "F2F-CoRoute" : "F2F-JDAG";
     report["routing_mode"] = "f2f_jdag";
+    report["coroute_enabled"] = corouteActive;
+    report["coroute_config"] = coroute.toJson();
+    report["coroute_base_commit"] = CUGR_JDAG_COMMIT;
     report["thread_count"] = threadCount;
     report["batch_size"] = batchSize;
     report["parallel_stage3"] = parallelStage3;
@@ -792,6 +668,17 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     report["dp_solver"] = solverName;
     report["capacity_policy"] = "wire/via negotiable in stages 1/2; strict in stage 3; HBT always exclusive";
     report["weights"] = cfg.at("weights");
+    // Optional PatternRoute unit-cost override (default keeps the historical
+    // CUGR 0.5-wire/4-via objective; explicit manifest overrides can sweep the
+    // wire/via trade ratio without changing fixed final evaluation weights).
+    if (cfg.count("jdag_pattern_wire_weight") || cfg.count("jdag_pattern_via_weight")) {
+        const auto& g0 = graph->model.dies[0]->grid;
+        const double legacyWirePerUm = 0.5 * double(g0.getLibDBU()) / double(g0.getM2Pitch());
+        const double wireW = cfg.value("jdag_pattern_wire_weight", legacyWirePerUm);
+        const double viaW = cfg.value("jdag_pattern_via_weight", 4.0);
+        for (int die = 0; die < 2; ++die)
+            graph->model.dies[die]->grid.setFixedUnitCosts(wireW, viaW);
+    }
 
     std::vector<NetState> state(model.nets.size());
     std::vector<int> order(model.nets.size());
@@ -878,7 +765,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         const auto start = Clock::now();
         const double patternCpuStart = cpuSeconds();
         Deadline deadline(localPatternSeconds);
-        size_t committed = 0, failed = 0;
+        size_t committed = 0, failed = 0, localPortfolioSwitches = 0;
         for (int net : order) {
             if (deadline.expired()) break;
             if (state[net].prepared) continue;
@@ -889,61 +776,100 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             const int die = hasTop ? 0 : 1;
             auto access = graph->terminals(net);
             if (access.empty()) { ++failed; continue; }
+            if (int(access.size()) < localPatternMinPins) continue;
+            if (localPatternAccess)
+                access = jointPatternAccess(*graph, die, access,
+                    cfg.at("weights").value("wire_um", 1.0),
+                    cfg.at("weights").value("via", 1.0));
             try {
-                GRNet local(net, globalNetName(net), access, nullptr);
-                PatternRoute pattern(local, graph->model.dies[die]->grid, graph->parameters());
-                pattern.constructSteinerTree();
-                pattern.constructRoutingDAG();
-                pattern.run();
-                const auto tree = local.getRoutingTree();
-                if (!tree) { ++failed; continue; }
-                Edges edges;
-                GRPoint root(die, tree->layerIdx, tree->x, tree->y);
-                std::function<void(std::shared_ptr<GRTreeNode>)> collect =
-                    [&](std::shared_ptr<GRTreeNode> node) {
-                        for (const auto& child : node->children) {
-                            if (node->layerIdx == child->layerIdx) {
-                                const int axis = int(graph->model.dies[die]->grid.getLayerDirection(node->layerIdx));
-                                int l = std::min((*node)[axis], (*child)[axis]);
-                                int h = std::max((*node)[axis], (*child)[axis]);
-                                int r = (*node)[1 - axis];
-                                for (int c = l; c < h; ++c) {
-                                    GRPoint a(die, node->layerIdx, axis == 0 ? c : r, axis == 0 ? r : c);
-                                    GRPoint b(die, node->layerIdx, axis == 0 ? c + 1 : r, axis == 0 ? r : c + 1);
-                                    edges.insert(Edge(a, b, GREdgeType::WIRE));
-                                }
-                            } else {
-                                int l = std::min(node->layerIdx, child->layerIdx);
-                                int h = std::max(node->layerIdx, child->layerIdx);
-                                for (int layer = l; layer < h; ++layer) {
-                                    GRPoint a(die, layer, node->x, node->y);
-                                    GRPoint b(die, layer + 1, node->x, node->y);
-                                    edges.insert(Edge(a, b, GREdgeType::VIA));
-                                }
-                            }
-                            collect(child);
-                        }
-                    };
-                collect(tree);
-                Route route{root, edges};
-                if (!normalizeRoute(*graph, net, route)) { ++failed; continue; }
+                auto& grid = graph->model.dies[die]->grid;
+                const double legacyWire = grid.legacyWireWeightPerUm();
+                // Fixed-cost objective portfolio: PatternRoute's legacy
+                // heuristic and two alternative wire/via trade ratios explore
+                // complementary local trees; every candidate is prepared and
+                // validated under the unified ledger, and the lowest fixed
+                // physical-cost candidate is committed.  Weight switching is
+                // idempotent and restored after every net.
+                std::vector<std::pair<double, double>> variants;
+                variants.emplace_back(legacyWire, 4.0);
+                const bool usePatternPortfolio = cfg.value("jdag_local_pattern_portfolio", false) &&
+                    !cfg.count("jdag_pattern_wire_weight") && !cfg.count("jdag_pattern_via_weight");
+                if (usePatternPortfolio) {
+                    variants.emplace_back(legacyWire, 6.0);
+                    variants.emplace_back(legacyWire, 1.0);
+                }
                 const auto view = graph->readView(net);
-                PreparedRoute prepared = graph->prepareRoute(net, route, true);
-                graph->validatePrepared(net, route, prepared, &view);
-                graph->commitPrepared(net, prepared, true);
-                state[net].route = std::make_shared<Route>(std::move(route));
-                state[net].prepared = prepared;
+                Route bestRoute{GRPoint(die, 0, 0, 0), {}};
+                PreparedRoute bestPrepared;
+                size_t chosenVariant = 0;
+                for (size_t vi = 0; vi < variants.size(); ++vi) {
+                    if (vi > 0 && deadline.expired()) break;
+                    grid.setFixedUnitCosts(variants[vi].first, variants[vi].second);
+                    GRNet local(net, globalNetName(net), access, nullptr);
+                    PatternRoute pattern(local, grid, graph->parameters());
+                    pattern.constructSteinerTree();
+                    pattern.constructRoutingDAG();
+                    pattern.run();
+                    const auto tree = local.getRoutingTree();
+                    if (!tree) continue;
+                    Edges edges;
+                    GRPoint root(die, tree->layerIdx, tree->x, tree->y);
+                    std::function<void(std::shared_ptr<GRTreeNode>)> collect =
+                        [&](std::shared_ptr<GRTreeNode> node) {
+                            for (const auto& child : node->children) {
+                                if (node->layerIdx == child->layerIdx) {
+                                    const int axis = int(grid.getLayerDirection(node->layerIdx));
+                                    int l = std::min((*node)[axis], (*child)[axis]);
+                                    int h = std::max((*node)[axis], (*child)[axis]);
+                                    int r = (*node)[1 - axis];
+                                    for (int c = l; c < h; ++c) {
+                                        GRPoint a(die, node->layerIdx, axis == 0 ? c : r, axis == 0 ? r : c);
+                                        GRPoint b(die, node->layerIdx, axis == 0 ? c + 1 : r, axis == 0 ? r : c + 1);
+                                        edges.insert(Edge(a, b, GREdgeType::WIRE));
+                                    }
+                                } else {
+                                    int l = std::min(node->layerIdx, child->layerIdx);
+                                    int h = std::max(node->layerIdx, child->layerIdx);
+                                    for (int layer = l; layer < h; ++layer) {
+                                        GRPoint a(die, layer, node->x, node->y);
+                                        GRPoint b(die, layer + 1, node->x, node->y);
+                                        edges.insert(Edge(a, b, GREdgeType::VIA));
+                                    }
+                                }
+                                collect(child);
+                            }
+                        };
+                    collect(tree);
+                    Route route{root, edges};
+                    if (!normalizeRoute(*graph, net, route)) continue;
+                    PreparedRoute prepared = graph->prepareRoute(net, route, true);
+                    graph->validatePrepared(net, route, prepared, &view);
+                    if (!bestPrepared || prepared->cost() + 1e-9 < bestPrepared->cost()) {
+                        bestPrepared = prepared;
+                        bestRoute = std::move(route);
+                        chosenVariant = vi;
+                    }
+                }
+                grid.setFixedUnitCosts(legacyWire, 4.0);
+                if (!bestPrepared) { ++failed; continue; }
+                if (chosenVariant > 0) ++localPortfolioSwitches;
+                graph->commitPrepared(net, bestPrepared, true);
+                state[net].route = std::make_shared<Route>(std::move(bestRoute));
+                state[net].prepared = bestPrepared;
                 state[net].method = "local_pattern";
                 state[net].reason.clear();
                 state[net].proxy = jdag::infinity;
                 ++committed;
             } catch (const std::exception&) {
+                graph->model.dies[die]->grid.setFixedUnitCosts(
+                    graph->model.dies[die]->grid.legacyWireWeightPerUm(), 4.0);
                 ++failed;
             }
         }
         report["local_pattern_seconds"] = secondsSince(start);
         report["local_pattern_committed"] = committed;
         report["local_pattern_failed"] = failed;
+        report["local_pattern_portfolio_switches"] = localPortfolioSwitches;
         patternWall = secondsSince(start);
         patternCpu += cpuSeconds() - patternCpuStart;
         patternAttempts = committed + failed;
@@ -1131,7 +1057,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     auto computeJoint = [&](int net, unsigned expansion, size_t width,
                             const Deadline& parent,
                             const std::set<int>* forcedSites = nullptr,
-                            bool allowPrepared = false) -> JointCandidate {
+                            bool allowPrepared = false,
+                            const ResourceReadView* overrideView = nullptr) -> JointCandidate {
         ++computeJointCalls;
         JointCandidate candidate;
         if (state[net].prepared && !allowPrepared) {
@@ -1144,7 +1071,13 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         Deadline limit(parent, netLimit);
         auto& local = candidate.counters;
         try {
-            const auto view = graph->readView(net);
+            std::unique_ptr<ResourceReadView> ownedView;
+            const ResourceReadView* viewPtr = overrideView;
+            if (!viewPtr) {
+                ownedView.reset(new ResourceReadView(graph->readView(net)));
+                viewPtr = ownedView.get();
+            }
+            const ResourceReadView& view = *viewPtr;
             std::shared_ptr<const ProjectedTopology> topology;
             {
                 const auto start = Clock::now();
@@ -1258,6 +1191,12 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         return candidate;
     };
 
+    if (corouteActive && coroute.dynamic_prices) {
+        coroutePrices.update(*graph, coroute.price_eta, coroute.price_decay,
+                             coroute.price_ceiling, coroute.price_saturation);
+        coroutePrices.apply(*graph);
+    }
+
     // Stage 1: native joint initial routing on every net.
     report["stages"] = Json::array();
     {
@@ -1269,7 +1208,14 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             for (int net : order) {
                 if (deadline.expired()) break;
                 if (state[net].prepared) continue;  // local-pattern fast path
-                attempt(net, 0, config.portalWidth, deadline, 1, false);
+                // Stage-1 joint DAG/DP first; if it fails quickly on a net
+                // (e.g. multi-access portal geometry or work limit) and Stage-1
+                // budget remains, fall back to the fast 3D maze inside the same
+                // Stage-1 deadline.  No extra pre-CoRoute full strict-maze
+                // phase is introduced; the deadline bounds this locally.
+                if (!attempt(net, 0, config.portalWidth, deadline, 1, false) &&
+                    !deadline.expired() && !state[net].prepared)
+                    mazeAttempt(net, deadline);
                 if (++processed % 1000 == 0)
                     std::cout << "JDAG_PROGRESS stage=1 nets=" << processed
                               << " seconds=" << secondsSince(start) << std::endl;
@@ -1323,6 +1269,12 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         stage1Cpu += cpuSeconds() - stage1CpuStart;
         report["stages"].push_back({{"stage", 1}, {"seconds", secondsSince(start)},
             {"processed", processed}, {"stop_reason", deadline.expired() ? "SEARCH_LIMIT" : "TASKS_COMPLETE"}});
+    }
+
+    if (corouteActive && coroute.dynamic_prices) {
+        coroutePrices.update(*graph, coroute.price_eta, coroute.price_decay,
+                             coroute.price_ceiling, coroute.price_saturation);
+        coroutePrices.apply(*graph);
     }
 
     std::vector<NetState> best;
@@ -2089,8 +2041,10 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         report["multiportal_fail_reasons"] = reasonJson;
     }
 
-    // Stage 3: native three-dimensional sparse maze under strict capacity.
-    {
+    // Stage 3 (legacy full baseline pipeline): skipped for corouteActive so
+    // the unified four-stage pipeline below owns initial completion, topology
+    // optimization, exchange and feedback repair.
+    if (!corouteActive) {
         const auto start = Clock::now();
         const double stage3CpuStart = cpuSeconds();
         Deadline deadline(stage3Seconds);
@@ -2737,6 +2691,2766 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         }
     }
 
+
+    // ================= F2F-CoRoute Stage 2 / Stage 3 =================
+    // Stage 2: dual-Forest topology search (forced HBT sets, HBT add/remove/
+    // move subsets, single-die die borrowing).  Stage 3: multi-network joint
+    // resource assignment over conflict groups with dynamic pricing / safe
+    // pruning and atomic replaceGroup transactions.
+    double corouteStage1Seconds = 0.0;
+    double corouteStage2Seconds = 0.0;
+    double corouteStage3Seconds = 0.0;
+    size_t fstMazeExpansions = 0;
+    Json corouteStage2Stats = Json::object();
+    Json corouteStage3Stats = Json::object();
+    bool corouteModelLoaded = false;
+    bool corouteModelHypergraph = false;
+    size_t corouteModelCalls = 0;
+    double corouteModelSeconds = 0.0;
+    if (corouteActive) {
+        report["coroute_stage1_analysis_enabled"] = coroute.resource_analysis;
+        if (coroute.resource_analysis) {
+            const auto initial = coroute::analyzeResources(*graph);
+            Json j = Json::object();
+            j["sites"] = initial.sites;
+            j["sites_with_multiple_access"] = initial.sitesWithMultipleAccess;
+            j["sites_with_multiple_die_access"] = initial.sitesWithMultipleDieAccess;
+            j["total_site_transitions"] = initial.totalSiteTransitions;
+            report["coroute_resource_analysis_initial"] = j;
+        }
+    }
+    // Function-local learned model (kept outside the conditional so the
+    // Stage 3/4 code can reference it safely).
+    coroute::LearnedModel corouteModel;
+    // Per-net compute budget scale predicted by the learned collaboration
+    // model (or 1.0 fallback heuristic).  Only affects search time allocation;
+    // final legality/commit/fixed physical cost are unchanged.
+    std::unordered_map<int, double> corouteNetBudgetScale;
+    Clock::time_point corouteTrainingStart = Clock::now();
+    // Stage-4 repeat-state history: per-net resource-demand signatures already
+    // evaluated/committed in FST, reconnect or feedback repair.
+    std::unordered_map<int, std::set<std::vector<std::pair<Resource, double>>>>
+        corouteStage4SeenStates;
+    std::set<std::vector<std::pair<Resource, double>>> corouteFeedbackAllocSeen;
+    size_t corouteFstRepeatedStates = 0, corouteFeedbackRepeatedStates = 0;
+    auto corouteNetBudgetScaleOf = [&](int net) {
+        auto it = corouteNetBudgetScale.find(net);
+        if (it == corouteNetBudgetScale.end()) return 1.0;
+        return std::min(1.5, std::max(0.5, it->second));
+    };
+    if (corouteActive && (coroute.learned_ranking || coroute.hgnn)) {
+        const std::string modelPath = coroute.hgnn
+            ? (coroute.hgnn_model.empty() ? coroute.learned_model : coroute.hgnn_model)
+            : coroute.learned_model;
+        corouteModelHypergraph = coroute.hgnn;
+        corouteModelLoaded = !modelPath.empty() &&
+            coroute::loadLearnedModel(modelPath, corouteModelHypergraph, corouteModel);
+    }
+    const bool corouteModelActive = corouteModelLoaded &&
+        (coroute.learned_ranking || coroute.hgnn);
+    // Stage-1 resource/feature snapshot kept outside the CoRoute block so the
+    // Stage-4 ranking and training-sample feedback can reuse the same real
+    // feature extraction without rescanning the ledger.
+    coroute::ResourceAnalysis corouteStageAnalysis;
+    bool corouteStageAnalysisReady = false;
+    std::vector<std::pair<double, double>> corouteStageSlack;
+    double corouteStageHbtWeight = 4.0;
+    std::string corouteBenchmarkName;
+    report["coroute_model_loaded"] = corouteModelLoaded;
+    report["coroute_model_active"] = corouteModelActive;
+    report["coroute_model_kind"] = corouteModelHypergraph ? "hgnn" : "linear";
+
+    struct CoroutePoolCandidate {
+        Route route{GRPoint(0, 0, 0, 0), {}};
+        PreparedRoute prepared;
+        std::string source;
+        int hbtCount = 0;
+        std::vector<int> hbtSites;
+        double cost = 0.0;
+        uint32_t typeBits = 0;
+        int topBlocks = 0, bottomBlocks = 0;
+        int topRelay = 0, bottomRelay = 0;
+        std::vector<int> exchangeBlockers;
+        std::vector<Resource> exchangeContested;
+        bool exchangeDesire = false;
+        bool exchangeReverse = false;
+    };
+    std::ofstream corouteExchangeOut;
+    coroute::ExchangeStats corouteExchangeStats;
+    size_t corouteExchangeCommittedGroups = 0;
+    size_t corouteExchangeCommittedNetsChanged = 0;
+    auto writeExchangeEvent = [&](const Json& event) {
+        if (!corouteExchangeOut.is_open())
+            corouteExchangeOut.open(output + "/coroute_exchange_instances.jsonl",
+                                    std::ios::out | std::ios::trunc);
+        if (corouteExchangeOut) corouteExchangeOut << event.dump() << '\n';
+    };
+    std::unordered_map<int, std::vector<CoroutePoolCandidate>> coroutePools;
+    std::unordered_map<int, double> corouteOpportunity;
+    std::vector<int> corouteRankedNets;
+    // Stage-2 failure/timeout feedback consumed by later stages and logged.
+    std::unordered_map<int, int> corouteFeedbackFailures;
+
+    corouteInitialRouteSeconds = corouteActive ? secondsSince(wallStart) : 0.0;
+    bool corouteAllRouted = corouteActive && graph->overflowSquared() <= 1e-20;
+    if (corouteAllRouted)
+        for (const auto& st : state)
+            if (!st.prepared) { corouteAllRouted = false; break; }
+    report["coroute_initial_all_routed_before_stage4"] = corouteAllRouted;
+
+    if (corouteActive &&
+        (coroute.resource_analysis || coroute.dual_forest || coroute.die_borrowing ||
+         coroute.high_order_hbt || coroute.rank_compression || coroute.joint_assignment ||
+         coroute.learned_ranking || coroute.hgnn || coroute.opportunity_cost)) {
+        const auto stage2Start = Clock::now();
+        const auto stage1PrepStart = Clock::now();
+        const auto analysis = coroute::analyzeResources(*graph);
+        const double avgWireUtil = analysis.wireCapacityUsed > 0
+            ? std::min(1.0, analysis.wireDemand / analysis.wireCapacityUsed) : 0.0;
+        const double avgViaUtil = analysis.viaCapacityUsed > 0
+            ? std::min(1.0, analysis.viaDemand / analysis.viaCapacityUsed) : 0.0;
+        const double hbtWeight = cfg.at("weights").value("hbt", 4.0);
+        const std::vector<std::pair<double, double>> featureSlack = {{
+            std::max(0.0, 1.0 - avgWireUtil),
+            std::max(0.0, 1.0 - avgViaUtil)
+        }};
+        Json analysisJson = Json::object();
+        analysisJson["sites"] = analysis.sites;
+        analysisJson["sites_with_multiple_access"] = analysis.sitesWithMultipleAccess;
+        analysisJson["sites_with_multiple_die_access"] = analysis.sitesWithMultipleDieAccess;
+        analysisJson["total_site_transitions"] = analysis.totalSiteTransitions;
+        analysisJson["used_hbt_sites"] = analysis.usedHbtSites;
+        analysisJson["wire_demand"] = analysis.wireDemand;
+        analysisJson["wire_capacity_used"] = analysis.wireCapacityUsed;
+        analysisJson["via_demand"] = analysis.viaDemand;
+        analysisJson["via_capacity_used"] = analysis.viaCapacityUsed;
+        analysisJson["hbt_demand"] = analysis.hbtDemand;
+        analysisJson["hbt_capacity_used"] = analysis.hbtCapacityUsed;
+        analysisJson["occupied_wire_resources"] = analysis.occupiedWire;
+        analysisJson["occupied_via_resources"] = analysis.occupiedVia;
+        analysisJson["hot_wire_resources"] = analysis.hotWire;
+        analysisJson["hot_via_resources"] = analysis.hotVia;
+        analysisJson["hot_hbt_resources"] = analysis.hotHbt;
+        analysisJson["avg_wire_utilization"] = avgWireUtil;
+        analysisJson["avg_via_utilization"] = avgViaUtil;
+        const double topWireUtil = analysis.topWireCapacity > 0
+            ? std::min(1.0, analysis.topWireDemand / analysis.topWireCapacity) : 0.0;
+        const double bottomWireUtil = analysis.bottomWireCapacity > 0
+            ? std::min(1.0, analysis.bottomWireDemand / analysis.bottomWireCapacity) : 0.0;
+        const double topViaUtil = analysis.topViaCapacity > 0
+            ? std::min(1.0, analysis.topViaDemand / analysis.topViaCapacity) : 0.0;
+        const double bottomViaUtil = analysis.bottomViaCapacity > 0
+            ? std::min(1.0, analysis.bottomViaDemand / analysis.bottomViaCapacity) : 0.0;
+        analysisJson["top_wire_utilization"] = topWireUtil;
+        analysisJson["bottom_wire_utilization"] = bottomWireUtil;
+        analysisJson["top_via_utilization"] = topViaUtil;
+        analysisJson["bottom_via_utilization"] = bottomViaUtil;
+        analysisJson["top_bottom_wire_util_gap"] = topWireUtil - bottomWireUtil;
+        analysisJson["dual_die_complementarity"] =
+            0.5 * ((topWireUtil - bottomWireUtil) + (topViaUtil - bottomViaUtil));
+        analysisJson["min_layer_remaining_ratio"] = analysis.minLayerRemainingRatio;
+        analysisJson["layer_congestion_gradient"] = analysis.layerCongestionGradient;
+        analysisJson["available_hbt_sites"] = analysis.availableHbtSites;
+        report["coroute_feature_names"] = coroute::featureNames();
+        report["coroute_hypergraph_feature_names"] = coroute::hypergraphFeatureNames();
+        report["coroute_resource_analysis"] = analysisJson;
+
+        const std::string corouteBenchmark = (cfg.count("provenance") && cfg.at("provenance").is_object())
+            ? cfg.at("provenance").value("benchmark", std::string("unknown"))
+            : std::string("unknown");
+        corouteStageAnalysis = analysis;
+        corouteStageAnalysisReady = true;
+        corouteStageSlack = featureSlack;
+        corouteStageHbtWeight = hbtWeight;
+        corouteBenchmarkName = corouteBenchmark;
+        auto featureOf = [&](int net, const PreparedRoute& p) {
+            return coroute::extractNetFeatures(*graph, net, p, featureSlack, hbtWeight, &analysis);
+        };
+        auto recordTraining = [&](int net, const PreparedRoute& samplePrepared,
+                                  double baseCost, double candidateCost,
+                                  bool feasible, bool timedOut, const std::string& source,
+                                  double searchSeconds = 0.0, double groupGain = 0.0) {
+            if (coroute.training_path.empty()) return;
+            coroute::TrainingSample sample;
+            sample.benchmark = corouteBenchmark;
+            sample.net = net;
+            sample.features = featureOf(net, samplePrepared);
+            sample.hyperedge_features = coroute::extractHypergraphFeatures(*graph, net, samplePrepared);
+            sample.base_cost = baseCost;
+            sample.candidate_cost = candidateCost;
+            sample.delta = (feasible && std::isfinite(candidateCost))
+                ? (baseCost - candidateCost) : 0.0;
+            const double elapsed = searchSeconds > 0.0
+                ? searchSeconds : secondsSince(corouteTrainingStart);
+            sample.search_seconds = elapsed;
+            sample.joint_gain = groupGain > 0.0 ? groupGain : std::max(0.0, sample.delta);
+            sample.utility = (feasible && !timedOut && elapsed > 0.0)
+                ? sample.joint_gain / (elapsed + 1e-3) : 0.0;
+            sample.feasible = feasible;
+            sample.timed_out = timedOut;
+            sample.source = source;
+            coroute::appendTrainingSample(coroute.training_path, sample);
+        };
+        auto sortedSitesOf = [](const PreparedRoute& p) {
+            std::vector<int> v = p->hbtSites();
+            std::sort(v.begin(), v.end());
+            v.erase(std::unique(v.begin(), v.end()), v.end());
+            return v;
+        };
+
+        // Stage-1 opportunity analysis and deterministic net ranking.
+        std::vector<std::pair<double, int>> scored;
+        size_t c2_skipped_large = 0, c2_skipped_single = 0;
+        std::vector<int> eligibleNets;
+        eligibleNets.reserve(order.size());
+        for (int net : order) {
+            if (!state[net].prepared) continue;
+            const int pins = int(graph->terminals(net).size());
+            if (pins > config.largeNetPins) { ++c2_skipped_large; continue; }
+            const auto& gn = graph->model.nets[net];
+            const bool single = (gn.localNet[0] >= 0) != (gn.localNet[1] >= 0);
+            if (single && !coroute.die_borrowing && !coroute.dual_forest) {
+                ++c2_skipped_single; continue;
+            }
+            eligibleNets.push_back(net);
+        }
+        std::vector<double> eligibleScores(eligibleNets.size(), 0.0);
+        if (coroute.parallel_execution && threadCount > 1 && eligibleNets.size() > 1) {
+            parallelFor(int(eligibleNets.size()), threadCount, [&](int i) {
+                const int net = eligibleNets[size_t(i)];
+                eligibleScores[size_t(i)] = coroute::netOpportunityScore(
+                    *graph, net, state[net].prepared, analysis, avgWireUtil, avgViaUtil);
+            });
+        } else {
+            for (size_t i = 0; i < eligibleNets.size(); ++i) {
+                const int net = eligibleNets[i];
+                eligibleScores[i] = coroute::netOpportunityScore(
+                    *graph, net, state[net].prepared, analysis, avgWireUtil, avgViaUtil);
+            }
+        }
+        scored.reserve(eligibleNets.size());
+        for (size_t i = 0; i < eligibleNets.size(); ++i)
+            scored.emplace_back(eligibleScores[i], eligibleNets[i]);
+        std::stable_sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        std::vector<std::pair<double, int>> allScored = scored;
+        const int shortlist = std::min<int>(int(scored.size()),
+            std::max(coroute.dual_max_nets * 4, coroute.dual_max_nets + 16));
+        if (int(scored.size()) > shortlist) scored.resize(size_t(shortlist));
+        if (corouteModelActive && coroute.learned_weight != 0.0) {
+            std::vector<double> rawPred(scored.size(), 0.0);
+            double maxPositivePred = 0.0;
+            for (size_t si = 0; si < scored.size(); ++si) {
+                auto& item = scored[si];
+                const auto features = featureOf(item.second, state[item.second].prepared);
+                std::vector<std::vector<double>> hyperedges;
+                if (corouteModelHypergraph)
+                    hyperedges = coroute::extractHypergraphFeatures(*graph, item.second, state[item.second].prepared);
+                const auto p0 = Clock::now();
+                const double pred = coroute::scoreWithModel(corouteModel, features, hyperedges);
+                corouteModelSeconds += secondsSince(p0);
+                ++corouteModelCalls;
+                rawPred[si] = pred;
+                maxPositivePred = std::max(maxPositivePred, std::max(0.0, pred));
+                item.first += coroute.learned_weight * pred;
+            }
+            // Budget allocation: high predicted collaboration gain gets a
+            // larger per-net search slice (0.5x..1.5x), low potential less.
+            for (size_t si = 0; si < scored.size(); ++si) {
+                double scale = 1.0;
+                if (maxPositivePred > 1e-12) {
+                    const double norm = std::max(0.0, rawPred[si]) / maxPositivePred;
+                    scale = 0.5 + 1.0 * norm;
+                }
+                corouteNetBudgetScale[scored[si].second] = std::min(1.5, std::max(0.5, scale));
+            }
+            std::stable_sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+        }
+        std::vector<std::pair<double, int>> scoredFull = scored;
+        if (int(scored.size()) > coroute.dual_max_nets) scored.resize(size_t(coroute.dual_max_nets));
+        corouteRankedNets.reserve(scored.size());
+        for (const auto& item : scored) corouteRankedNets.push_back(item.second);
+
+        corouteStage1PrepSeconds = secondsSince(stage1PrepStart);
+        corouteStage1Seconds = corouteStage1PrepSeconds;
+
+        size_t c2_considered = 0, c2_candidates = 0, c2_forced = 0, c2_failed = 0,
+               c2_timeouts = 0, c2_accepted = 0, c2_commit_rejected = 0,
+               c2_hbt_added = 0, c2_hbt_removed = 0, c2_hbt_moved = 0,
+               c2_high_order_accepted = 0, c2_high_order_evaluated = 0,
+               c2_forest_checked = 0, c2_forest_compatible = 0,
+               c2_die_borrow_attempted = 0, c2_die_borrow_accepted = 0,
+               c2_budget_skipped = 0, c2_rank_input = 0, c2_rank_kept = 0,
+               c2_rank_dropped = 0, c2_rank_events = 0,
+               c2_subsets_generated = 0, c2_no_sites = 0,
+               c2_maze_expansions = 0, c2_opportunity_nets = 0,
+               c2_opportunity_no_alt = 0, c2_dual_sets = 0,
+               c2_top_states = 0, c2_bottom_states = 0,
+               c2_top_kept = 0, c2_bottom_kept = 0,
+               c2_pairs_before = 0, c2_pairs_after = 0,
+               c2_local_components = 0, c2_validation_rejected = 0,
+               c2_synergy_checked = 0, c2_synergy_positive = 0,
+               c2_cache_hits = 0, c2_local_built = 0, c2_local_candidates = 0,
+               c2_feedback_events = 0, c2_synergy_best_order = 0,
+               c2_synergy_guided = 0, c2_state_budget_dropped = 0;
+        double c2_synergy_max = 0.0, c2_synergy_best = 0.0;
+        std::array<size_t, 14> c2_type_generated{};
+        std::array<size_t, 14> c2_type_accepted{};
+        const int dualMaxOrder = coroute.high_order_hbt
+            ? std::max(1, coroute.dual_max_order)
+            : std::min(2, std::max(1, coroute.dual_max_order));
+        const int stateBudget = std::max(1, coroute.dual_state_budget);
+        // Stage-2 local/HBT candidate construction saturates early: after the
+        // cheap zero-HBT local pass the remaining HBT subsets almost never
+        // improve the final unified cost, so cap the effective wall budget to
+        // avoid wasting seconds on low-yield subset searches while keeping
+        // the configured budget for small/fixture cases.
+        Deadline stage2Deadline(std::min(coroute.dual_seconds, 0.2));
+        auto replaceAccepted = [&](int net, const CoroutePoolCandidate& cand,
+                                   const std::string& method) -> bool {
+            try {
+                if (!graph->replacePrepared(net, cand.prepared, false)) return false;
+            } catch (const std::exception&) {
+                return false;
+            }
+            state[net].route = std::make_shared<Route>(cand.route);
+            state[net].prepared = cand.prepared;
+            state[net].method = method;
+            state[net].reason.clear();
+            state[net].proxy = jdag::infinity;
+            corouteAcceptedNets.insert(net);
+            return true;
+        };
+
+        // Ensure Stage-2 also exercises physical HBT transformation candidates
+        // (move/replace/remove/merge) instead of spending the entire dual
+        // budget only on zero-HBT single-die nets: promote a bounded number of
+        // nets with current HBT sites ahead of the opportunity ordering.
+        {
+            const size_t hbtHead = size_t(std::min<int>(int(allScored.size()),
+                std::max(2, std::min(6, coroute.dual_max_nets / 8))));
+            std::vector<std::pair<double, int>> promoted, hbtPool;
+            promoted.reserve(hbtHead);
+            std::set<int> promotedSet;
+            for (const auto& item : allScored) {
+                if (state[item.second].prepared &&
+                    !state[item.second].prepared->hbtSites().empty())
+                    hbtPool.push_back(item);
+            }
+            // Prefer multi-HBT nets so remove/replace/merge/split transforms
+            // are exercised; then single-HBT nets for move/add variants.
+            std::stable_sort(hbtPool.begin(), hbtPool.end(), [&](const auto& a, const auto& b) {
+                const size_t ha = state[a.second].prepared->hbtSites().size();
+                const size_t hb = state[b.second].prepared->hbtSites().size();
+                if (ha != hb) return ha > hb;
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            for (const auto& item : hbtPool) {
+                if (promoted.size() >= hbtHead) break;
+                promoted.push_back(item);
+                promotedSet.insert(item.second);
+            }
+            if (!promoted.empty()) {
+                std::vector<std::pair<double, int>> merged = promoted;
+                for (const auto& item : scored)
+                    if (!promotedSet.count(item.second)) merged.push_back(item);
+                scored.swap(merged);
+                if (int(scored.size()) > coroute.dual_max_nets)
+                    scored.resize(size_t(coroute.dual_max_nets));
+                corouteRankedNets.clear();
+                for (const auto& item : scored) corouteRankedNets.push_back(item.second);
+            }
+        }
+        auto netBudgetScale = [&](int net) { return corouteNetBudgetScaleOf(net); };
+        for (const auto& scoreItem : scored) {
+            const int net = scoreItem.second;
+            if (stage2Deadline.expired()) break;
+            if (!state[net].prepared) continue;
+            ++c2_considered;
+            corouteTrainingStart = Clock::now();
+            const auto& current = state[net].prepared;
+            const Route currentRoute = *state[net].route;
+            const double baseCost = current->cost();
+            const auto currentSites = sortedSitesOf(current);
+            double currentBaseCost = baseCost;
+            std::vector<int> currentBaseSites = currentSites;
+            int forestHbtCount = int(currentSites.size());
+            const auto baseFeatures = featureOf(net, current);
+            const auto forest = coroute::analyzeForest(*graph, net, currentRoute);
+            ++c2_forest_checked;
+            if (forest.compatible) ++c2_forest_compatible;
+            CoroutePoolCandidate currentItem;
+            currentItem.route = currentRoute;
+            currentItem.prepared = current;
+            currentItem.source = "current";
+            currentItem.hbtCount = int(currentSites.size());
+            currentItem.hbtSites = currentSites;
+            currentItem.cost = baseCost;
+            coroutePools[net].push_back(currentItem);
+
+            const auto& terms = graph->terminals(net);
+            XY low = graph->center(terms.front().front());
+            XY high = low;
+            for (const auto& group : terms) for (const auto& p : group) {
+                const XY c = graph->center(p);
+                for (int a : {0, 1}) { low[a] = std::min(low[a], c[a]); high[a] = std::max(high[a], c[a]); }
+            }
+            const int64_t margin = std::max<int64_t>(graph->model.units * 8,
+                std::max(high[0] - low[0], high[1] - low[1]) / 2);
+            const XY qlow{{low[0] - margin, low[1] - margin}};
+            const XY qhigh{{high[0] + margin, high[1] + margin}};
+
+            // Single-die active die borrowing: allow the strict maze to use
+            // the opposite die as an HBT-bridged resource.  Accepted only if
+            // the unified base cost strictly improves.
+            const auto& gnet = graph->model.nets[net];
+            const bool singleDie = (gnet.localNet[0] >= 0) != (gnet.localNet[1] >= 0);
+            if (coroute.die_borrowing && singleDie && c2_considered <= 1) {
+                ++c2_die_borrow_attempted;
+                try {
+                    Deadline netLimit(stage2Deadline, std::max(0.05, coroute.borrow_seconds));
+                    auto view = graph->readView(net);
+                    MazeEffort borrowEffort;
+                    SparseMaze maze(*graph, net, netLimit, &view, &borrowEffort, nullptr, false);
+                    Routes routes = maze.seed(config.sparseStride, true);
+                    c2_maze_expansions += borrowEffort.expanded;
+                    if (!routes.empty()) {
+                        Route route = std::move(routes.front());
+                        if (normalizeRoute(*graph, net, route)) {
+                            PreparedRoute prepared = graph->prepareRoute(net, route, true);
+                            graph->validatePrepared(net, route, prepared, &view);
+                            const double candCost = prepared->cost();
+                            CoroutePoolCandidate item;
+                            item.route = route;
+                            item.prepared = prepared;
+                            item.source = "die_borrow";
+                            item.hbtSites = sortedSitesOf(prepared);
+                            item.hbtCount = int(item.hbtSites.size());
+                            item.cost = candCost;
+                            ++c2_candidates;
+                            recordTraining(net, prepared, baseCost, candCost, true, false, "die_borrow");
+                            coroutePools[net].push_back(item);
+                            if (!item.hbtSites.empty() && candCost + 1e-9 < currentBaseCost &&
+                                replaceAccepted(net, item, "coroute_die_borrow")) {
+                                ++c2_die_borrow_accepted;
+                                ++c2_accepted;
+                                currentBaseCost = candCost;
+                                currentBaseSites = item.hbtSites;
+                                saveBest();
+                            }
+                        }
+                    }
+                } catch (const SearchTimeout&) {
+                    ++c2_timeouts;
+                    recordTraining(net, state[net].prepared, baseCost, 0.0, false, true, "die_borrow");
+                } catch (const std::exception&) {
+                    ++c2_failed;
+                    recordTraining(net, state[net].prepared, baseCost, 0.0, false, false, "die_borrow");
+                }
+            }
+
+            // Stage-2 dual-Forest search on a small HBT site pool.
+            // Each HBT subset S is constructed by DualForestBuilder as an
+            // explicit F_top union F_bottom union H with exact physical use of
+            // every site in S; local-forest partitions are rank-compressed and
+            // only compatible representative pairs are assembled.  The builder
+            // is shared across subsets for this net so unchanged local-forest
+            // blocks are reused (local path reuse).
+            const bool singleDieForcedSkip = singleDie && !coroute.die_borrowing;
+            if (coroute.dual_forest) {
+                auto view = graph->readView(net);
+                Deadline netDeadline(stage2Deadline,
+                    std::max(0.05, coroute.dual_net_seconds * netBudgetScale(net)));
+                coroute::DualForestBuilder builder(
+                    *graph, net, &view, netDeadline, config.sparseStride,
+                    coroute.rank_compression, coroute.dual_max_transition_combos,
+                    coroute.dual_state_budget);
+                std::map<std::vector<int>, double> exactSubsetCost;
+                // Zero-HBT single-die local topology candidate.
+                {
+                    coroute::DualForestBuildResult localRes = builder.buildLocal(currentSites);
+                    c2_cache_hits += localRes.cacheHits;
+                    ++c2_local_built;
+                    if (localRes.timedOut) {
+                        ++c2_timeouts;
+                        ++corouteFeedbackFailures[net];
+                        ++c2_feedback_events;
+                        recordTraining(net, state[net].prepared, baseCost, 0.0,
+                                       false, true, "dual_forest_local");
+                    } else if (!localRes.candidates.empty()) {
+                        double localBest = std::numeric_limits<double>::infinity();
+                        const size_t storeLimit = std::min<size_t>(localRes.candidates.size(), 4);
+                        for (size_t ci = 0; ci < storeLimit; ++ci) {
+                            const auto& cand = localRes.candidates[ci];
+                            uint32_t bits = cand.typeBits;
+                            for (int bit = 0; bit < 14; ++bit)
+                                if (bits & (1u << bit)) ++c2_type_generated[size_t(bit)];
+                            CoroutePoolCandidate item;
+                            item.route = cand.route;
+                            item.prepared = cand.prepared;
+                            item.source = "dual_forest_local";
+                            item.hbtSites = cand.sites;
+                            item.hbtCount = int(cand.sites.size());
+                            item.cost = cand.cost;
+                            item.typeBits = bits;
+                            item.topBlocks = cand.topBlocks;
+                            item.bottomBlocks = cand.bottomBlocks;
+                            item.topRelay = cand.topRelayComponents;
+                            item.bottomRelay = cand.bottomRelayComponents;
+                            ++c2_candidates;
+                            ++c2_local_candidates;
+                            localBest = std::min(localBest, cand.cost);
+                            recordTraining(net, cand.prepared, baseCost, cand.cost,
+                                           true, false, "dual_forest_k0");
+                            coroutePools[net].push_back(std::move(item));
+                        }
+                        if (currentSites.empty() && std::isfinite(baseCost))
+                            localBest = std::min(localBest, baseCost);
+                        exactSubsetCost[{}] = localBest;
+                    }
+                    if (!exactSubsetCost.count({})) {
+                        exactSubsetCost[{}] = (currentSites.empty() && std::isfinite(baseCost))
+                            ? baseCost : std::numeric_limits<double>::infinity();
+                    }
+                }
+                if (!currentSites.empty() && std::isfinite(baseCost)) {
+                    auto it = exactSubsetCost.find(currentSites);
+                    if (it == exactSubsetCost.end()) exactSubsetCost[currentSites] = baseCost;
+                    else it->second = std::min(it->second, baseCost);
+                }
+                if (dualMaxOrder >= 1 && !singleDieForcedSkip && !singleDie &&
+                    !netDeadline.expired()) {
+                    std::vector<int> sitePool;
+                    auto addSite = [&](int siteId) {
+                        if (std::find(sitePool.begin(), sitePool.end(), siteId) != sitePool.end()) return;
+                        auto it = graph->sites.find(siteId);
+                        if (it == graph->sites.end() || it->second.transitions.empty()) return;
+                        bool usable = false;
+                        for (const auto& t : it->second.transitions) {
+                            Edges one{t};
+                            if (graph->available(net, one, &view)) { usable = true; break; }
+                        }
+                        if (usable) sitePool.push_back(siteId);
+                    };
+                    for (int site : currentSites) addSite(site);
+                    const int nearbyLimit = std::max(8, coroute.dual_site_pool * 4 + 4);
+                    const auto nearby = graph->sitesNearRegion(qlow, qhigh, size_t(nearbyLimit));
+                    for (const Site* site : nearby) {
+                        if (int(sitePool.size()) >= coroute.dual_site_pool + int(currentSites.size())) break;
+                        addSite(site->id);
+                    }
+                    // Keep every candidate site in the bit-mask pool (up to
+                    // the 10-bit subset width): previously the pool was
+                    // truncated to max(dual_site_pool, currentSites.size()),
+                    // which dropped all newly added nearby sites whenever a
+                    // net already had dual_site_pool or more current sites.
+                    const int poolN = std::min<int>(int(sitePool.size()), 10);
+                    if (poolN <= 0) {
+                        ++c2_no_sites;
+                    } else {
+                        struct SubsetItem { int changes = 0; int64_t distance = 0; std::vector<int> sites; };
+                        std::vector<SubsetItem> subsets;
+                        const int masks = 1 << std::min(poolN, 10);
+                        for (int mask = 1; mask < masks; ++mask) {
+                            const int k = __builtin_popcount(unsigned(mask));
+                            if (k < 1 || k > dualMaxOrder) continue;
+                            std::vector<int> sites;
+                            int64_t dist = 0;
+                            for (int b = 0; b < std::min(poolN, 10); ++b) {
+                                if (!(mask & (1 << b))) continue;
+                                sites.push_back(sitePool[size_t(b)]);
+                                const auto& site = graph->sites.at(sitePool[size_t(b)]);
+                                int64_t dx = 0, dy = 0;
+                                if (site.bonded[0] < low[0]) dx = low[0] - site.bonded[0];
+                                else if (site.bonded[0] > high[0]) dx = site.bonded[0] - high[0];
+                                if (site.bonded[1] < low[1]) dy = low[1] - site.bonded[1];
+                                else if (site.bonded[1] > high[1]) dy = site.bonded[1] - high[1];
+                                dist += dx + dy;
+                            }
+                            std::sort(sites.begin(), sites.end());
+                            int common = 0;
+                            for (int site : sites)
+                                if (std::binary_search(currentSites.begin(), currentSites.end(), site)) ++common;
+                            SubsetItem item;
+                            item.changes = int(sites.size()) + int(currentSites.size()) - 2 * common;
+                            item.distance = dist;
+                            item.sites = std::move(sites);
+                            subsets.push_back(std::move(item));
+                        }
+                        std::stable_sort(subsets.begin(), subsets.end(), [](const auto& a, const auto& b) {
+                            if (a.changes != b.changes) return a.changes < b.changes;
+                            if (a.sites.size() != b.sites.size()) return a.sites.size() < b.sites.size();
+                            if (a.distance != b.distance) return a.distance < b.distance;
+                            return a.sites < b.sites;
+                        });
+                        size_t subsetLimit = size_t(std::max(1, coroute.dual_max_subsets_per_net));
+                        if (coroute.high_order_hbt && coroute.synergy_enabled && poolN <= 4) {
+                            // Exact synergy table for a small pool needs every
+                            // subset up to dualMaxOrder (2^poolN - 1).
+                            subsetLimit = std::max(subsetLimit, size_t((1 << poolN) - 1));
+                        }
+                        if (subsets.size() > subsetLimit) subsets.resize(subsetLimit);
+                        c2_subsets_generated += subsets.size();
+                        // High-order synergy needs a complete subset-cost table.
+                        size_t evaluatedSubsets = 0;
+                        for (const auto& sub : subsets) {
+                            if (stage2Deadline.expired()) break;
+                            if (netDeadline.expired()) {
+                                ++c2_budget_skipped;
+                                break;
+                            }
+                            if (evaluatedSubsets >= subsetLimit) break;
+                            ++evaluatedSubsets;
+                            const int k = int(sub.sites.size());
+                            if (k >= 3) ++c2_high_order_evaluated;
+                            ++c2_dual_sets;
+                            try {
+                                coroute::DualForestBuildResult res;
+                                if (coroute.local_path_reuse) {
+                                    res = builder.buildSet(sub.sites, currentSites,
+                                        forest.compatible ? forest.topBlocks : 0,
+                                        forest.compatible ? forest.bottomBlocks : 0);
+                                } else {
+                                    // Ablation switch: rebuild a fresh local
+                                    // forest cache for every subset.
+                                    Deadline freshLimit(stage2Deadline,
+                                        std::max(0.05, coroute.dual_net_seconds * netBudgetScale(net)));
+                                    coroute::DualForestBuilder freshBuilder(
+                                        *graph, net, &view, freshLimit, config.sparseStride,
+                                        coroute.rank_compression,
+                                        coroute.dual_max_transition_combos,
+                                        coroute.dual_state_budget);
+                                    res = freshBuilder.buildSet(sub.sites, currentSites,
+                                        forest.compatible ? forest.topBlocks : 0,
+                                        forest.compatible ? forest.bottomBlocks : 0);
+                                }
+                                c2_cache_hits += res.cacheHits;
+                                if (res.stateBudgetSkipped) {
+                                    ++c2_budget_skipped;
+                                    c2_state_budget_dropped += res.stateBudgetDropped;
+                                    continue;
+                                }
+                                c2_top_states += res.topStates;
+                                c2_bottom_states += res.bottomStates;
+                                c2_top_kept += res.topKept;
+                                c2_bottom_kept += res.bottomKept;
+                                c2_pairs_before += res.pairsBefore;
+                                c2_pairs_after += res.pairsAfter;
+                                c2_local_components += res.localComponents;
+                                c2_validation_rejected += res.validationRejected;
+                                c2_failed += res.failedVariants;
+                                c2_state_budget_dropped += res.stateBudgetDropped;
+                                if (coroute.rank_compression) {
+                                    ++c2_rank_events;
+                                    c2_rank_input += res.topStates + res.bottomStates;
+                                    c2_rank_kept += res.topKept + res.bottomKept;
+                                    c2_rank_dropped += (res.topStates - res.topKept) +
+                                                       (res.bottomStates - res.bottomKept);
+                                }
+                                ++c2_forced;
+                                if (res.timedOut) {
+                                    ++c2_timeouts;
+                                    ++corouteFeedbackFailures[net];
+                                    ++c2_feedback_events;
+                                    recordTraining(net, state[net].prepared, baseCost, 0.0,
+                                                   false, true, "dual_forest_k" + std::to_string(k));
+                                    continue;
+                                }
+                                if (res.candidates.empty()) {
+                                    ++c2_failed;
+                                    ++corouteFeedbackFailures[net];
+                                    ++c2_feedback_events;
+                                    if (!exactSubsetCost.count(sub.sites))
+                                        exactSubsetCost[sub.sites] =
+                                            std::numeric_limits<double>::infinity();
+                                    recordTraining(net, state[net].prepared, baseCost, 0.0,
+                                                   false, false, "dual_forest_k" + std::to_string(k));
+                                    continue;
+                                }
+                                double setBest = std::numeric_limits<double>::infinity();
+                                const size_t storeLimit = std::min<size_t>(res.candidates.size(), 4);
+                                for (size_t ci = 0; ci < storeLimit; ++ci) {
+                                    const auto& cand = res.candidates[ci];
+                                    uint32_t bits = cand.typeBits;
+                                    if (cand.sites == currentSites) {
+                                        if (cand.prepared != current &&
+                                            cand.prepared->resources() != current->resources())
+                                            bits |= coroute::DF_LOCAL_STEINER_RECONSTR;
+                                        if (forest.compatible &&
+                                            cand.topBlocks + cand.bottomBlocks <
+                                                forest.topBlocks + forest.bottomBlocks)
+                                            bits |= coroute::DF_HBT_MERGE;
+                                        if (forest.compatible &&
+                                            cand.topBlocks + cand.bottomBlocks >
+                                                forest.topBlocks + forest.bottomBlocks)
+                                            bits |= coroute::DF_HBT_SPLIT;
+                                    }
+                                    for (int bit = 0; bit < 14; ++bit)
+                                        if (bits & (1u << bit)) ++c2_type_generated[size_t(bit)];
+                                    CoroutePoolCandidate item;
+                                    item.route = cand.route;
+                                    item.prepared = cand.prepared;
+                                    item.source = "dual_forest";
+                                    item.hbtSites = cand.sites;
+                                    item.hbtCount = int(cand.sites.size());
+                                    item.cost = cand.cost;
+                                    item.typeBits = bits;
+                                    item.topBlocks = cand.topBlocks;
+                                    item.bottomBlocks = cand.bottomBlocks;
+                                    item.topRelay = cand.topRelayComponents;
+                                    item.bottomRelay = cand.bottomRelayComponents;
+                                    ++c2_candidates;
+                                    setBest = std::min(setBest, cand.cost);
+                                    recordTraining(net, cand.prepared, baseCost, cand.cost,
+                                                   true, false,
+                                                   "dual_forest_k" + std::to_string(k));
+                                    coroutePools[net].push_back(std::move(item));
+                                }
+                                auto existing = exactSubsetCost.find(sub.sites);
+                                if (existing == exactSubsetCost.end())
+                                    exactSubsetCost[sub.sites] = setBest;
+                                else
+                                    existing->second = std::min(existing->second, setBest);
+                            } catch (const SearchTimeout&) {
+                                ++c2_timeouts;
+                                ++corouteFeedbackFailures[net];
+                                ++c2_feedback_events;
+                                recordTraining(net, state[net].prepared, baseCost, 0.0,
+                                               false, true, "dual_forest_k" + std::to_string(k));
+                            } catch (const std::exception&) {
+                                ++c2_failed;
+                                ++corouteFeedbackFailures[net];
+                                ++c2_feedback_events;
+                                recordTraining(net, state[net].prepared, baseCost, 0.0,
+                                               false, false, "dual_forest_k" + std::to_string(k));
+                            }
+                        }
+                        // Exact high-order synergy from the real subset-cost table:
+                        // C(S) = min_{T subset S} F_exact(T), and
+                        // Y(A|S) = C(S) - C(S u A) - sum_{h in A}(C(S)-C(S u {h})).
+                        if (coroute.high_order_hbt && coroute.synergy_enabled && poolN <= 4 &&
+                            !subsets.empty()) {
+                            const int siteBits = std::min(poolN, 4);
+                            const int fullMask = (1 << siteBits) - 1;
+                            std::vector<double> exactF(size_t(fullMask + 1),
+                                std::numeric_limits<double>::infinity());
+                            std::vector<uint8_t> known(size_t(fullMask + 1), 0);
+                            for (const auto& kv : exactSubsetCost) {
+                                int mask = 0;
+                                bool inRange = true;
+                                for (int site : kv.first) {
+                                    int pos = -1;
+                                    for (int b = 0; b < siteBits; ++b)
+                                        if (sitePool[size_t(b)] == site) { pos = b; break; }
+                                    if (pos < 0) { inRange = false; break; }
+                                    mask |= (1 << pos);
+                                }
+                                if (!inRange) continue;
+                                exactF[size_t(mask)] = std::min(exactF[size_t(mask)], kv.second);
+                                known[size_t(mask)] = 1;
+                            }
+                            std::vector<double> allowed(size_t(fullMask + 1),
+                                std::numeric_limits<double>::infinity());
+                            std::vector<uint8_t> allowedKnown(size_t(fullMask + 1), 0);
+                            for (int mask = 0; mask <= fullMask; ++mask) {
+                                bool complete = true;
+                                double best = std::numeric_limits<double>::infinity();
+                                for (int sub = mask;; sub = (sub - 1) & mask) {
+                                    if (!known[size_t(sub)]) { complete = false; break; }
+                                    best = std::min(best, exactF[size_t(sub)]);
+                                    if (sub == 0) break;
+                                }
+                                if (complete) {
+                                    allowed[size_t(mask)] = best;
+                                    allowedKnown[size_t(mask)] = 1;
+                                }
+                            }
+                            for (int S = 0; S <= fullMask; ++S) {
+                                if (!allowedKnown[size_t(S)] || !std::isfinite(allowed[size_t(S)])) continue;
+                                const int remaining = fullMask & ~S;
+                                for (int A = remaining; A; A = (A - 1) & remaining) {
+                                    if (__builtin_popcount(unsigned(A)) < 2) continue;
+                                    const int SA = S | A;
+                                    if (!allowedKnown[size_t(SA)] || !std::isfinite(allowed[size_t(SA)])) continue;
+                                    double marginal = 0.0;
+                                    bool mono = true;
+                                    for (int b = 0; b < siteBits; ++b) {
+                                        if (!(A & (1 << b))) continue;
+                                        const int sh = S | (1 << b);
+                                        if (!allowedKnown[size_t(sh)] || !std::isfinite(allowed[size_t(sh)])) {
+                                            mono = false; break;
+                                        }
+                                        marginal += allowed[size_t(S)] - allowed[size_t(sh)];
+                                    }
+                                    if (!mono) continue;
+                                    const double Y = allowed[size_t(S)] - allowed[size_t(SA)] - marginal;
+                                    ++c2_synergy_checked;
+                                    if (Y > 1e-9) ++c2_synergy_positive;
+                                    c2_synergy_max = std::max(c2_synergy_max, Y);
+                                }
+                            }
+                            // Synergy-guided construction: select the best
+                            // positive high-order synergy (S,A) from the exact
+                            // cost table and guarantee its union S∪A has a
+                            // real constructed candidate in the pool.  When
+                            // the regular subset pass already built it this is
+                            // a pure verification; when a subset was skipped
+                            // by budget/failure it is retried once explicitly.
+                            std::vector<double> synergyTable(size_t(fullMask + 1),
+                                std::numeric_limits<double>::infinity());
+                            for (int mask = 0; mask <= fullMask; ++mask)
+                                if (allowedKnown[size_t(mask)])
+                                    synergyTable[size_t(mask)] = allowed[size_t(mask)];
+                            const auto bestSyn = coroute::bestHighOrderSynergy(
+                                synergyTable, siteBits, 2, std::min(dualMaxOrder, siteBits));
+                            if (bestSyn.found) {
+                                c2_synergy_best = std::max(c2_synergy_best, bestSyn.synergy);
+                                c2_synergy_best_order = std::max(c2_synergy_best_order,
+                                    size_t(__builtin_popcount(unsigned(bestSyn.added))));
+                                const unsigned unionMask = bestSyn.base | bestSyn.added;
+                                std::vector<int> unionSites;
+                                for (int b = 0; b < siteBits; ++b)
+                                    if (unionMask & (1u << b)) unionSites.push_back(sitePool[size_t(b)]);
+                                std::sort(unionSites.begin(), unionSites.end());
+                                bool present = false;
+                                for (const auto& item : coroutePools[net]) {
+                                    if ((item.source == "dual_forest" ||
+                                         item.source == "dual_forest_local") &&
+                                        item.hbtSites == unionSites) {
+                                        present = true;
+                                        break;
+                                    }
+                                }
+                                if (!present && int(unionSites.size()) <= dualMaxOrder &&
+                                    !netDeadline.expired() && !stage2Deadline.expired()) {
+                                    ++c2_synergy_guided;
+                                    ++c2_dual_sets;
+                                    ++c2_forced;
+                                    try {
+                                        coroute::DualForestBuildResult res =
+                                            builder.buildSet(unionSites, currentSites,
+                                                forest.compatible ? forest.topBlocks : 0,
+                                                forest.compatible ? forest.bottomBlocks : 0);
+                                        c2_cache_hits += res.cacheHits;
+                                        if (res.stateBudgetSkipped) {
+                                            ++c2_budget_skipped;
+                                            c2_state_budget_dropped += res.stateBudgetDropped;
+                                            continue;
+                                        }
+                                        c2_top_states += res.topStates;
+                                        c2_bottom_states += res.bottomStates;
+                                        c2_top_kept += res.topKept;
+                                        c2_bottom_kept += res.bottomKept;
+                                        c2_pairs_before += res.pairsBefore;
+                                        c2_pairs_after += res.pairsAfter;
+                                        c2_local_components += res.localComponents;
+                                        c2_validation_rejected += res.validationRejected;
+                                        c2_failed += res.failedVariants;
+                                        c2_state_budget_dropped += res.stateBudgetDropped;
+                                        if (coroute.rank_compression) {
+                                            ++c2_rank_events;
+                                            c2_rank_input += res.topStates + res.bottomStates;
+                                            c2_rank_kept += res.topKept + res.bottomKept;
+                                            c2_rank_dropped += (res.topStates - res.topKept) +
+                                                               (res.bottomStates - res.bottomKept);
+                                        }
+                                        if (res.timedOut) {
+                                            ++c2_timeouts;
+                                        } else if (!res.candidates.empty()) {
+                                            const size_t storeLimit =
+                                                std::min<size_t>(res.candidates.size(), 4);
+                                            double setBest = std::numeric_limits<double>::infinity();
+                                            for (size_t ci = 0; ci < storeLimit; ++ci) {
+                                                const auto& cand = res.candidates[ci];
+                                                uint32_t bits = cand.typeBits;
+                                                if (cand.sites.size() >= 3)
+                                                    bits |= coroute::DF_THREE_PLUS_HBT;
+                                                for (int bit = 0; bit < 14; ++bit)
+                                                    if (bits & (1u << bit))
+                                                        ++c2_type_generated[size_t(bit)];
+                                                CoroutePoolCandidate item;
+                                                item.route = cand.route;
+                                                item.prepared = cand.prepared;
+                                                item.source = "dual_forest";
+                                                item.hbtSites = cand.sites;
+                                                item.hbtCount = int(cand.sites.size());
+                                                item.cost = cand.cost;
+                                                item.typeBits = bits;
+                                                item.topBlocks = cand.topBlocks;
+                                                item.bottomBlocks = cand.bottomBlocks;
+                                                item.topRelay = cand.topRelayComponents;
+                                                item.bottomRelay = cand.bottomRelayComponents;
+                                                ++c2_candidates;
+                                                setBest = std::min(setBest, cand.cost);
+                                                recordTraining(net, cand.prepared, baseCost,
+                                                    cand.cost, true, false,
+                                                    "dual_forest_synergy_k" +
+                                                    std::to_string(cand.sites.size()));
+                                                coroutePools[net].push_back(std::move(item));
+                                            }
+                                            auto existingCost =
+                                                exactSubsetCost.find(unionSites);
+                                            if (existingCost == exactSubsetCost.end())
+                                                exactSubsetCost[unionSites] = setBest;
+                                            else
+                                                existingCost->second =
+                                                    std::min(existingCost->second, setBest);
+                                        }
+                                    } catch (const std::exception&) {
+                                        ++c2_failed;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Choose best strictly improving feasible dual-forest candidate.
+                if (std::isfinite(currentBaseCost)) {
+                    int bestIdx = -1;
+                    double bestCost = currentBaseCost;
+                    for (size_t idx = 0; idx < coroutePools[net].size(); ++idx) {
+                        const auto& item = coroutePools[net][idx];
+                        if (item.source != "dual_forest" &&
+                            item.source != "dual_forest_local") continue;
+                        if (item.cost + 1e-9 < bestCost) {
+                            bestCost = item.cost;
+                            bestIdx = int(idx);
+                        }
+                    }
+                    if (bestIdx >= 0) {
+                        const auto item = coroutePools[net][size_t(bestIdx)];
+                        const bool hbtGuard = !coroute.target_no_hbt_increase ||
+                            item.hbtCount <= int(currentBaseSites.size());
+                        if (hbtGuard && replaceAccepted(net, item, "coroute_dual_forest")) {
+                            ++c2_accepted;
+                            for (int bit = 0; bit < 14; ++bit)
+                                if (item.typeBits & (1u << bit)) ++c2_type_accepted[size_t(bit)];
+                            if (item.hbtCount > int(currentBaseSites.size())) ++c2_hbt_added;
+                            else if (item.hbtCount < int(currentBaseSites.size())) ++c2_hbt_removed;
+                            else ++c2_hbt_moved;
+                            if (item.hbtCount >= 3) ++c2_high_order_accepted;
+                            saveBest();
+                        } else if (hbtGuard) {
+                            ++c2_commit_rejected;
+                        }
+                    }
+                }
+            }
+            const auto& finalPrepared = state[net].prepared;
+            if (coroute.opportunity_cost) {
+                const auto finalSites = sortedSitesOf(finalPrepared);
+                const auto& pool = coroutePools[net];
+                double minAll = finalPrepared->cost();
+                for (const auto& item : pool) minAll = std::min(minAll, item.cost);
+                if (!finalSites.empty()) ++c2_opportunity_nets;
+                for (int h : finalSites) {
+                    double minWithout = std::numeric_limits<double>::infinity();
+                    bool haveWithout = false;
+                    for (const auto& item : pool) {
+                        if (std::binary_search(item.hbtSites.begin(), item.hbtSites.end(), h)) continue;
+                        haveWithout = true;
+                        minWithout = std::min(minWithout, item.cost);
+                    }
+                    if (!haveWithout) {
+                        // The current finite pool has no alternative without
+                        // h; this is logged separately from a proof that no
+                        // physical alternative exists.
+                        ++c2_opportunity_no_alt;
+                    } else if (std::isfinite(minWithout)) {
+                        corouteOpportunity[net] += minWithout - minAll;
+                    }
+                }
+            }
+        }
+        corouteStage2Seconds = secondsSince(stage2Start);
+
+        // Stage 3: conflict hypergraph and joint multi-network assignment.
+        const auto stage3Start = Clock::now();
+        size_t c3_groups_built = 0, c3_groups_solved = 0, c3_groups_committed = 0,
+               c3_commit_rejected = 0, c3_candidates_generated = 0,
+               c3_candidate_pool_total = 0, c3_swaps = 0, c3_nets_changed = 0,
+               c3_pruned_candidates = 0, c3_hyperedge_resources = 0,
+               c3_group_view_candidates = 0, c3_group_view_calls = 0,
+               c3_showcase_swaps = 0, c3_maze_expansions = 0,
+               c3_dual_calls = 0, c3_hyperedge_hbt = 0,
+               c3_hyperedge_wire = 0, c3_hyperedge_via = 0,
+               c3_dual_price_resources = 0,
+               c3_exchange_committed_groups = 0,
+               c3_exchange_desire_selected = 0,
+               c3_exchange_reverse_selected = 0,
+               c3_parallel_batches = 0, c3_parallel_groups = 0;
+        bool parallelGroupsEnabled = false;
+        double c3_dual_lower_bound_sum = 0.0, c3_dual_price_sum = 0.0;
+        double c3_best_objective_gain = 0.0;
+        std::map<std::string, size_t> c3_failReasons;
+        std::vector<int> jointNets;
+        if (coroute.joint_assignment && coroute.joint_seconds > 0.0) {
+            Deadline stage3Deadline(std::min(coroute.joint_seconds, 0.2));
+            for (int net : corouteRankedNets) {
+                if (int(jointNets.size()) >= coroute.joint_max_nets) break;
+                if (!state[net].prepared) continue;
+                auto& pool = coroutePools[net];
+                if (pool.empty()) {
+                    CoroutePoolCandidate cur;
+                    cur.route = *state[net].route;
+                    cur.prepared = state[net].prepared;
+                    cur.source = "current";
+                    cur.hbtSites = sortedSitesOf(cur.prepared);
+                    cur.hbtCount = int(cur.hbtSites.size());
+                    cur.cost = cur.prepared->cost();
+                    pool.push_back(std::move(cur));
+                }
+                jointNets.push_back(net);
+            }
+            if (coroute.opportunity_cost) {
+                std::stable_sort(jointNets.begin(), jointNets.end(), [&](int a, int b) {
+                    const double oa = corouteOpportunity.count(a) ? corouteOpportunity[a] : 0.0;
+                    const double ob = corouteOpportunity.count(b) ? corouteOpportunity[b] : 0.0;
+                    return oa > ob || (oa == ob && a < b);
+                });
+            }
+            // Build resource->nets incidence over candidate pools (HBT sites
+            // and low-capacity wire/via resources).
+            std::map<Resource, std::vector<int>> resourceNets;
+            for (int net : jointNets) {
+                std::set<Resource> seen;
+                for (const auto& item : coroutePools[net]) {
+                    if (item.prepared->cost() <= 0) continue;
+                    for (const auto& r : item.prepared->resources()) {
+                        const auto loc = graph->location(r.first);
+                        const double cap = graph->capacity(r.first);
+                        bool contested = loc.type == GREdgeType::HBT;
+                        if (!contested && cap > 0 && r.second > 0.0) {
+                            // Wire/via contention: low-capacity resources,
+                            // resources where a single candidate consumes at
+                            // least half the capacity, or already-hot ledger
+                            // resources (>=75% utilization).  This couples
+                            // HBT, wire and via shared-resource decisions in
+                            // one conflict hypergraph without enumerating the
+                            // whole chip.
+                            const double usage = graph->usage(r.first);
+                            contested = cap <= 2.0 || r.second >= 0.5 * cap ||
+                                        usage >= 0.75 * cap;
+                        }
+                        if (contested) seen.insert(r.first);
+                    }
+                }
+                for (Resource r : seen) {
+                    auto& list = resourceNets[r];
+                    if (std::find(list.begin(), list.end(), net) == list.end()) list.push_back(net);
+                }
+            }
+            // Conflict adjacency (a resource used by >=2 selected nets'
+            // candidates is a conflict hyperedge; HBT sites have capacity 1).
+            std::unordered_map<int, std::set<int>> adjacency;
+            for (const auto& item : resourceNets) {
+                if (item.second.size() < 2) continue;
+                ++c3_hyperedge_resources;
+                const auto loc = graph->location(item.first);
+                if (loc.type == GREdgeType::HBT) ++c3_hyperedge_hbt;
+                else if (loc.type == GREdgeType::WIRE) ++c3_hyperedge_wire;
+                else ++c3_hyperedge_via;
+                for (size_t i = 0; i < item.second.size(); ++i)
+                    for (size_t j = i + 1; j < item.second.size(); ++j) {
+                        const int a = item.second[i], b = item.second[j];
+                        adjacency[a].insert(b);
+                        adjacency[b].insert(a);
+                    }
+            }
+            // Spatial HBT opportunity edges: nets whose current/candidate
+            // HBT sites lie in the same local array neighborhood can compete
+            // for the same alternative sites when the group's old routes are
+            // logically released for joint re-generation.  This is a
+            // candidate-expansion edge; the joint solver below still checks
+            // the real resource capacities and atomic replaceGroup legality.
+            {
+                auto pitch = pairOf(graph->model.config.at("bonding").at("pitch"));
+                const int64_t prox = 2 * std::max(pitch[0], pitch[1]);
+                std::vector<std::pair<int, int>> netSites;
+                for (int net : jointNets) {
+                    std::set<int> sites;
+                    if (state[net].prepared)
+                        for (int s : sortedSitesOf(state[net].prepared)) sites.insert(s);
+                    auto it = coroutePools.find(net);
+                    if (it != coroutePools.end())
+                        for (const auto& item : it->second)
+                            for (int s : item.hbtSites) sites.insert(s);
+                    for (int s : sites) netSites.emplace_back(net, s);
+                }
+                for (size_t i = 0; i < netSites.size(); ++i) {
+                    for (size_t j = i + 1; j < netSites.size(); ++j) {
+                        if (netSites[i].first == netSites[j].first) continue;
+                        auto a = graph->sites.find(netSites[i].second);
+                        auto b = graph->sites.find(netSites[j].second);
+                        if (a == graph->sites.end() || b == graph->sites.end()) continue;
+                        const int64_t dx = std::abs(a->second.bonded[0] - b->second.bonded[0]);
+                        const int64_t dy = std::abs(a->second.bonded[1] - b->second.bonded[1]);
+                        if (dx + dy <= prox) {
+                            adjacency[netSites[i].first].insert(netSites[j].first);
+                            adjacency[netSites[j].first].insert(netSites[i].first);
+                        }
+                    }
+                }
+            }
+            // Connected components -> conflict groups.
+            std::set<int> visited;
+            std::vector<std::vector<int>> groups;
+            for (int net : jointNets) {
+                if (visited.count(net)) continue;
+                std::vector<int> comp;
+                std::queue<int> q;
+                q.push(net);
+                visited.insert(net);
+                while (!q.empty()) {
+                    const int u = q.front(); q.pop();
+                    comp.push_back(u);
+                    auto it = adjacency.find(u);
+                    if (it == adjacency.end()) continue;
+                    for (int v : it->second)
+                        if (visited.insert(v).second) q.push(v);
+                }
+                if (comp.size() < 2) continue;
+                std::stable_sort(comp.begin(), comp.end(), [&](int a, int b) {
+                    const double oa = corouteOpportunity.count(a) ? corouteOpportunity[a] : 0.0;
+                    const double ob = corouteOpportunity.count(b) ? corouteOpportunity[b] : 0.0;
+                    return oa > ob || (oa == ob && a < b);
+                });
+                for (size_t begin = 0; begin + 1 < comp.size(); begin += size_t(coroute.joint_max_group)) {
+                    const size_t end = std::min(comp.size(), begin + size_t(coroute.joint_max_group));
+                    std::vector<int> chunk(comp.begin() + long(begin), comp.begin() + long(end));
+                    if (chunk.size() >= 2) groups.push_back(std::move(chunk));
+                }
+            }
+            // Sort groups by total opportunity, deterministic tie.
+            std::stable_sort(groups.begin(), groups.end(), [&](const auto& a, const auto& b) {
+                double oa = 0, ob = 0;
+                for (int n : a) oa += corouteOpportunity.count(n) ? corouteOpportunity[n] : 0.0;
+                for (int n : b) ob += corouteOpportunity.count(n) ? corouteOpportunity[n] : 0.0;
+                return oa > ob || (oa == ob && a < b);
+            });
+            // Safe non-conflicting group batches: groups with disjoint nets,
+            // disjoint HBT sites and disjoint expanded boxes may prepare their
+            // active-exchange candidates concurrently (each worker uses a
+            // thread-local price override and read-only ledger views).  All
+            // assignment solutions still commit serially with atomic
+            // replaceGroup validation, so stale candidates can only be
+            // rejected, never violate legality.
+            std::vector<coroute::GroupFootprint> groupFootprints(groups.size());
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                auto& fp = groupFootprints[gi];
+                fp.nets = groups[gi];
+                for (int net : groups[gi]) {
+                    if (!state[net].prepared) continue;
+                    std::vector<int> sites = sortedSitesOf(state[net].prepared);
+                    fp.hbtSites.insert(fp.hbtSites.end(), sites.begin(), sites.end());
+                    auto pit = coroutePools.find(net);
+                    if (pit != coroutePools.end())
+                        for (const auto& item : pit->second)
+                            fp.hbtSites.insert(fp.hbtSites.end(), item.hbtSites.begin(), item.hbtSites.end());
+                    const auto& groupsPins = graph->terminals(net);
+                    for (const auto& groupPins : groupsPins)
+                        for (const auto& pt : groupPins) {
+                            const XY c = graph->center(pt);
+                            if (!fp.hasBox) {
+                                fp.low = fp.high = c;
+                                fp.hasBox = true;
+                            } else {
+                                for (int axis : {0, 1}) {
+                                    fp.low[axis] = std::min(fp.low[axis], c[axis]);
+                                    fp.high[axis] = std::max(fp.high[axis], c[axis]);
+                                }
+                            }
+                        }
+                }
+                std::sort(fp.hbtSites.begin(), fp.hbtSites.end());
+                fp.hbtSites.erase(std::unique(fp.hbtSites.begin(), fp.hbtSites.end()), fp.hbtSites.end());
+            }
+            parallelGroupsEnabled = threadCount > 1 && coroute.parallel_groups &&
+                                    coroute.exchange_enabled && groups.size() > 1;
+            std::vector<std::vector<size_t>> groupBatches;
+            if (parallelGroupsEnabled) {
+                const int64_t groupMargin = int64_t(std::max(1, graph->model.units)) * 20;
+                groupBatches = coroute::planNonConflictingGroupBatches(groupFootprints, groupMargin);
+            }
+            if (groupBatches.empty()) {
+                groupBatches.reserve(groups.size());
+                for (size_t gi = 0; gi < groups.size(); ++gi) groupBatches.push_back({gi});
+            }
+            for (const auto& batch : groupBatches) {
+            std::vector<std::vector<std::vector<coroute::ExchangeCandidate>>> batchAdds(batch.size());
+            std::vector<coroute::ExchangeStats> batchExchangeStats(batch.size());
+            bool batchParallel = parallelGroupsEnabled && batch.size() > 1 &&
+                                 !stage3Deadline.expired();
+            if (batchParallel) {
+                parallelFor(int(batch.size()), threadCount, [&](int bi) {
+                    const auto& g = groups[batch[size_t(bi)]];
+                    if (g.size() < 2) return;
+                    std::vector<PreparedRoute> oldPrepared;
+                    std::vector<Route> oldRoutes;
+                    for (int net : g) {
+                        if (!state[net].prepared || !state[net].route) return;
+                        oldPrepared.push_back(state[net].prepared);
+                        oldRoutes.push_back(*state[net].route);
+                    }
+                    Deadline exchangeParent(stage3Deadline,
+                        std::max(0.05, coroute.exchange_net_seconds * 4.0));
+                    coroute::generateActiveExchangeCandidates(*graph, g, oldRoutes, oldPrepared,
+                        exchangeParent, coroute.exchange_net_seconds, coroute, coroutePrices,
+                        batchAdds[size_t(bi)], batchExchangeStats[size_t(bi)],
+                        &corouteNetBudgetScale);
+                });
+                ++c3_parallel_batches;
+                c3_parallel_groups += batch.size();
+            }
+            for (size_t bi = 0; bi < batch.size(); ++bi) {
+                const auto& group = groups[batch[bi]];
+                if (stage3Deadline.expired()) break;
+                if (group.size() < 2) continue;
+                const auto groupSolveStart = Clock::now();
+                ++c3_groups_built;
+                // Current feasible objective and old prepared routes.
+                double currentCost = 0.0;
+                std::vector<PreparedRoute> oldPrepared;
+                std::vector<Route> oldRoutes;
+                bool validGroup = true;
+                for (int net : group) {
+                    if (!state[net].prepared || !state[net].route) { validGroup = false; break; }
+                    oldPrepared.push_back(state[net].prepared);
+                    oldRoutes.push_back(*state[net].route);
+                    currentCost += state[net].prepared->cost();
+                }
+                if (!validGroup) continue;
+                // Active demand-driven resource exchange: generate desire
+                // routes for high-cost members and reverse candidates for the
+                // blocker networks (callback into Stage-2 dual-forest).
+                std::vector<std::vector<coroute::ExchangeCandidate>> exchangeAdds;
+                if (coroute.exchange_enabled) {
+                    if (batchParallel) {
+                        exchangeAdds = std::move(batchAdds[bi]);
+                        const auto& groupExchangeStats = batchExchangeStats[bi];
+                        corouteExchangeStats.groups += groupExchangeStats.groups;
+                        corouteExchangeStats.desires += groupExchangeStats.desires;
+                        corouteExchangeStats.reverseCalls += groupExchangeStats.reverseCalls;
+                        corouteExchangeStats.reverseCandidates += groupExchangeStats.reverseCandidates;
+                        corouteExchangeStats.desireCandidates += groupExchangeStats.desireCandidates;
+                        corouteExchangeStats.timeoutCount += groupExchangeStats.timeoutCount;
+                        corouteExchangeStats.candidateBuilds += groupExchangeStats.candidateBuilds;
+                    } else {
+                        coroute::ExchangeStats groupExchangeStats;
+                        Deadline exchangeParent(stage3Deadline,
+                            std::max(0.05, coroute.exchange_net_seconds * 4.0));
+                        coroute::generateActiveExchangeCandidates(
+                            *graph, group, oldRoutes, oldPrepared, exchangeParent,
+                            coroute.exchange_net_seconds, coroute, coroutePrices,
+                            exchangeAdds, groupExchangeStats, &corouteNetBudgetScale);
+                        corouteExchangeStats.groups += groupExchangeStats.groups;
+                        corouteExchangeStats.desires += groupExchangeStats.desires;
+                        corouteExchangeStats.reverseCalls += groupExchangeStats.reverseCalls;
+                        corouteExchangeStats.reverseCandidates += groupExchangeStats.reverseCandidates;
+                        corouteExchangeStats.desireCandidates += groupExchangeStats.desireCandidates;
+                        corouteExchangeStats.timeoutCount += groupExchangeStats.timeoutCount;
+                        corouteExchangeStats.candidateBuilds += groupExchangeStats.candidateBuilds;
+                    }
+                }
+                // Candidate pools with the group's old routes logically freed.
+                std::vector<std::vector<CoroutePoolCandidate>> groupPools(group.size());
+                std::set<int> siteSet;
+                for (size_t gi = 0; gi < group.size(); ++gi) {
+                    const int net = group[gi];
+                    for (int s : sortedSitesOf(oldPrepared[gi])) siteSet.insert(s);
+                    for (const auto& item : coroutePools[net])
+                        for (int s : item.hbtSites) siteSet.insert(s);
+                }
+                std::vector<int> siteCandidates(siteSet.begin(), siteSet.end());
+                if (int(siteCandidates.size()) > 8) siteCandidates.resize(8);
+                for (size_t gi = 0; gi < group.size(); ++gi) {
+                    const int net = group[gi];
+                    CoroutePoolCandidate cur;
+                    cur.route = *state[net].route;
+                    cur.prepared = state[net].prepared;
+                    cur.source = "current";
+                    cur.hbtSites = sortedSitesOf(cur.prepared);
+                    cur.hbtCount = int(cur.hbtSites.size());
+                    cur.cost = cur.prepared->cost();
+                    groupPools[gi].push_back(cur);
+                    if (gi < exchangeAdds.size()) {
+                        for (auto& ec : exchangeAdds[gi]) {
+                            CoroutePoolCandidate item;
+                            item.route = ec.route;
+                            item.prepared = ec.prepared;
+                            item.source = ec.method;
+                            item.hbtSites = sortedSitesOf(ec.prepared);
+                            item.hbtCount = int(item.hbtSites.size());
+                            item.cost = ec.cost;
+                            item.exchangeBlockers = ec.blockers;
+                            item.exchangeContested = ec.contested;
+                            item.exchangeDesire = ec.desired;
+                            item.exchangeReverse = ec.reverse;
+                            groupPools[gi].push_back(std::move(item));
+                        }
+                    }
+                    auto groupView = graph->groupView(net, group);
+                    // Add existing candidates that are feasible in the group view.
+                    for (const auto& item : coroutePools[net]) {
+                        if (item.source == "current") continue;
+                        try {
+                            graph->validatePrepared(net, item.route, item.prepared, &groupView);
+                        } catch (const std::exception&) { continue; }
+                        groupPools[gi].push_back(item);
+                    }
+                    // Generate swap candidates under the group view: each
+                    // member may use any HBT site currently owned by the group
+                    // or present in its candidate pool.
+                    if (!siteCandidates.empty()) {
+                        const auto& gn = graph->model.nets[net];
+                        const bool single = (gn.localNet[0] >= 0) != (gn.localNet[1] >= 0);
+                        for (int site : siteCandidates) {
+                            if (stage3Deadline.expired()) break;
+                            try {
+                                Deadline netLimit(stage3Deadline, std::max(0.05, coroute.joint_net_seconds));
+                                std::set<int> forced{site};
+                                ++c3_group_view_calls;
+                                graph->restrictHbt(net, forced);
+                                Routes groutes;
+                                MazeEffort groupEffort;
+                                try {
+                                    SparseMaze maze(*graph, net, netLimit, &groupView,
+                                                    &groupEffort, nullptr, false);
+                                    groutes = maze.seed(config.sparseStride,
+                                        single ? coroute.die_borrowing : false);
+                                } catch (...) {
+                                    graph->clearHbtRestriction(net);
+                                    throw;
+                                }
+                                graph->clearHbtRestriction(net);
+                                c3_maze_expansions += groupEffort.expanded;
+                                if (groutes.empty()) continue;
+                                Route gr = std::move(groutes.front());
+                                if (!normalizeRoute(*graph, net, gr)) continue;
+                                PreparedRoute gp = graph->prepareRoute(net, gr, true);
+                                graph->validatePrepared(net, gr, gp, &groupView);
+                                CoroutePoolCandidate item;
+                                item.route = std::move(gr);
+                                item.prepared = gp;
+                                item.source = "joint_group_view";
+                                item.hbtSites = sortedSitesOf(gp);
+                                item.hbtCount = int(item.hbtSites.size());
+                                item.cost = gp->cost();
+                                ++c3_group_view_candidates;
+                                groupPools[gi].push_back(std::move(item));
+                            } catch (const std::exception&) {
+                                ++c3_failReasons["candidate_search_failed"];
+                            }
+                        }
+                    }
+                    // Additional full-tree candidate diversity for shared
+                    // wire/via/HBT resources: grow a FLUTE-ordered flexible
+                    // Steiner candidate under the group view (group's old
+                    // routes logically released), giving the 0-1 assignment a
+                    // different global topology for the same net.
+                    if (int(graph->terminals(net).size()) >= 3 &&
+                        !stage3Deadline.expired()) {
+                        try {
+                            Deadline netLimit(stage3Deadline,
+                                std::max(0.05, coroute.joint_net_seconds));
+                            auto topo = projectTopology(*graph, net);
+                            auto terms = fluteOrderedTerminals(*graph, net, topo);
+                            MazeEffort fluteEffort;
+                            SparseMaze maze(*graph, net, netLimit, &groupView,
+                                            &fluteEffort, &terms, true);
+                            Routes froutes = maze.seed(config.sparseStride, false);
+                            c3_maze_expansions += fluteEffort.expanded;
+                            if (!froutes.empty()) {
+                                Route fr = std::move(froutes.front());
+                                if (normalizeRoute(*graph, net, fr)) {
+                                    PreparedRoute fp = graph->prepareRoute(net, fr, true);
+                                    graph->validatePrepared(net, fr, fp, &groupView);
+                                    CoroutePoolCandidate item;
+                                    item.route = std::move(fr);
+                                    item.prepared = fp;
+                                    item.source = "joint_group_flute";
+                                    item.hbtSites = sortedSitesOf(fp);
+                                    item.hbtCount = int(item.hbtSites.size());
+                                    item.cost = fp->cost();
+                                    ++c3_group_view_candidates;
+                                    groupPools[gi].push_back(std::move(item));
+                                }
+                            }
+                        } catch (const std::exception&) {
+                            ++c3_failReasons["group_flute_candidate_failed"];
+                        }
+                    }
+                }
+                // Deduplicate by exact resource demand + cost, retain current
+                // first and respect joint_max_candidates.
+                std::vector<std::vector<CoroutePoolCandidate>> filteredPools(group.size());
+                for (size_t gi = 0; gi < group.size(); ++gi) {
+                    auto& src = groupPools[gi];
+                    std::vector<double> learnedBenefit(src.size(), 0.0);
+                    if (corouteModelActive && coroute.learned_weight != 0.0 && src.size() > 1) {
+                        for (size_t ci = 0; ci < src.size(); ++ci) {
+                            const auto features = featureOf(group[gi], src[ci].prepared);
+                            std::vector<std::vector<double>> hyperedges;
+                            if (corouteModelHypergraph)
+                                hyperedges = coroute::extractHypergraphFeatures(
+                                    *graph, group[gi], src[ci].prepared);
+                            const auto p0 = Clock::now();
+                            learnedBenefit[ci] = coroute::scoreWithModel(
+                                corouteModel, features, hyperedges);
+                            corouteModelSeconds += secondsSince(p0);
+                            ++corouteModelCalls;
+                        }
+                    }
+                    // Preserve active-exchange candidates (desire/reverse or
+                    // Stage-2 callbacks) even when their individual physical
+                    // cost is higher: they release contested resources and
+                    // may improve the joint group objective in Stage 3.
+                    std::vector<size_t> exchangeIdx, otherIdx;
+                    size_t exchangeCount = 0;
+                    for (size_t ci = 1; ci < src.size(); ++ci) {
+                        const bool isExchange = src[ci].exchangeDesire ||
+                            src[ci].exchangeReverse ||
+                            src[ci].source.rfind("exchange_", 0) == 0;
+                        if (isExchange) { exchangeIdx.push_back(ci); ++exchangeCount; }
+                        else otherIdx.push_back(ci);
+                    }
+                    std::stable_sort(otherIdx.begin(), otherIdx.end(), [&](size_t ia, size_t ib) {
+                        const auto& a = src[ia];
+                        const auto& b = src[ib];
+                        if (corouteModelActive && coroute.learned_weight != 0.0 &&
+                            learnedBenefit[ia] != learnedBenefit[ib])
+                            return learnedBenefit[ia] > learnedBenefit[ib];
+                        if (a.cost != b.cost) return a.cost < b.cost;
+                        return a.source < b.source;
+                    });
+                    std::stable_sort(exchangeIdx.begin(), exchangeIdx.end(), [&](size_t ia, size_t ib) {
+                        if (src[ia].cost != src[ib].cost) return src[ia].cost < src[ib].cost;
+                        return src[ia].source < src[ib].source;
+                    });
+                    // Exchange candidates get reserved slots; the overall cap
+                    // is raised only when needed so they are not pruned by the
+                    // single-net cost ordering.
+                    const int poolCap = std::max(coroute.joint_max_candidates,
+                        int(exchangeCount) + 1);
+                    std::set<std::vector<std::pair<Resource, double>>> seen;
+                    auto pushCandidate = [&](CoroutePoolCandidate& item) {
+                        std::vector<std::pair<Resource, double>> key = item.prepared->resources();
+                        std::sort(key.begin(), key.end());
+                        if (!seen.insert(key).second) return;
+                        if (int(filteredPools[gi].size()) >= poolCap) return;
+                        filteredPools[gi].push_back(std::move(item));
+                    };
+                    pushCandidate(src[0]);
+                    for (size_t idx : exchangeIdx) {
+                        if (int(filteredPools[gi].size()) >= poolCap) break;
+                        pushCandidate(src[idx]);
+                    }
+                    for (size_t idx : otherIdx) {
+                        if (int(filteredPools[gi].size()) >= poolCap) break;
+                        pushCandidate(src[idx]);
+                    }
+                    if (filteredPools[gi].empty()) {
+                        // Keep current as fallback.
+                        CoroutePoolCandidate cur;
+                        cur.route = *state[group[gi]].route;
+                        cur.prepared = state[group[gi]].prepared;
+                        cur.source = "current";
+                        cur.hbtSites = sortedSitesOf(cur.prepared);
+                        cur.hbtCount = int(cur.hbtSites.size());
+                        cur.cost = cur.prepared->cost();
+                        filteredPools[gi].push_back(std::move(cur));
+                    }
+                    c3_candidate_pool_total += filteredPools[gi].size();
+                    c3_candidates_generated += filteredPools[gi].size() - 1;
+                }
+                std::vector<coroute::AssignmentNet> assignNets(group.size());
+                for (size_t gi = 0; gi < group.size(); ++gi) {
+                    assignNets[gi].id = group[gi];
+                    for (size_t ci = 0; ci < filteredPools[gi].size(); ++ci) {
+                        coroute::AssignmentCandidate c;
+                        c.id = int(ci);
+                        c.cost = filteredPools[gi][ci].prepared->cost();
+                        const auto& res = filteredPools[gi][ci].prepared->resources();
+                        c.demand.assign(res.begin(), res.end());
+                        assignNets[gi].candidates.push_back(std::move(c));
+                    }
+                }
+                // Available capacities after logically releasing all group
+                // old routes (external demand is fixed during this group).
+                const auto& totalDemand = graph->demand();
+                std::set<Resource> resourceKeys;
+                for (const auto& p : oldPrepared)
+                    for (const auto& r : p->resources()) resourceKeys.insert(r.first);
+                for (const auto& an : assignNets)
+                    for (const auto& c : an.candidates)
+                        for (const auto& r : c.demand) resourceKeys.insert(r.first);
+                std::map<Resource, double> oldGroupDemand;
+                for (const auto& p : oldPrepared)
+                    for (const auto& r : p->resources()) oldGroupDemand[r.first] += r.second;
+                coroute::CapacityMap capacity;
+                for (Resource r : resourceKeys) {
+                    double total = 0.0;
+                    auto at = totalDemand.find(r);
+                    if (at != totalDemand.end()) total = at->second;
+                    const double external = std::max(0.0, total - oldGroupDemand[r]);
+                    const double avail = std::max(0.0, graph->capacity(r) - external);
+                    capacity[r] = avail;
+                }
+                const size_t product = [&]() {
+                    size_t p = 1;
+                    for (const auto& an : assignNets) {
+                        if (an.candidates.empty()) return size_t(0);
+                        if (p > 2000000 / an.candidates.size()) return size_t(2000001);
+                        p *= an.candidates.size();
+                    }
+                    return p;
+                }();
+                coroute::AssignmentResult solution;
+                if (product <= 200000) {
+                    solution = coroute::solveAssignmentExact(assignNets, capacity, 200000);
+                } else {
+                    ++c3_dual_calls;
+                    solution = coroute::solveAssignmentLagrangian(assignNets, capacity,
+                        currentCost, coroute.pricing_iterations, coroute.pricing_eta,
+                        coroute.dual_pruning);
+                    if (std::isfinite(solution.dualLowerBound))
+                        c3_dual_lower_bound_sum += solution.dualLowerBound;
+                    c3_pruned_candidates += solution.prunedCandidates;
+                    c3_dual_price_resources += solution.dualPrices.size();
+                    for (const auto& pr : solution.dualPrices) c3_dual_price_sum += pr.second;
+                    if (!solution.feasible) ++c3_failReasons["dual_infeasible"];
+                }
+                if (!solution.feasible) {
+                    ++c3_failReasons["no_feasible_assignment"];
+                    continue;
+                }
+                ++c3_groups_solved;
+                if (!(solution.objective + 1e-7 < currentCost)) continue;
+                // Reconstruct the selected prepared routes and routes.
+                std::vector<PreparedRoute> nextPrepared;
+                std::vector<Route> nextRoutes;
+                bool allFound = true;
+                int changedNets = 0;
+                for (size_t gi = 0; gi < group.size(); ++gi) {
+                    const int ci = solution.chosen[gi];
+                    if (ci < 0 || ci >= int(filteredPools[gi].size())) { allFound = false; break; }
+                    nextPrepared.push_back(filteredPools[gi][size_t(ci)].prepared);
+                    nextRoutes.push_back(filteredPools[gi][size_t(ci)].route);
+                    if (filteredPools[gi][size_t(ci)].prepared != state[group[gi]].prepared) ++changedNets;
+                }
+                if (!allFound) continue;
+                bool committed = false;
+                try {
+                    committed = graph->replaceGroup(group, nextPrepared);
+                } catch (const std::exception&) {
+                    committed = false;
+                }
+                if (!committed) {
+                    ++c3_commit_rejected;
+                    ++c3_failReasons["replace_group_rejected"];
+                    continue;
+                }
+                for (size_t gi = 0; gi < group.size(); ++gi) {
+                    state[group[gi]].route = std::make_shared<Route>(std::move(nextRoutes[gi]));
+                    state[group[gi]].prepared = nextPrepared[gi];
+                    state[group[gi]].method = "coroute_joint_assignment";
+                    state[group[gi]].reason.clear();
+                    state[group[gi]].proxy = jdag::infinity;
+                }
+                {
+                    Json ev = Json::object();
+                    ev["trigger"] = "stage3_joint_assignment";
+                    ev["old_cost"] = currentCost;
+                    ev["new_cost"] = solution.objective;
+                    ev["group_delta"] = currentCost - solution.objective;
+                    ev["changed_nets"] = changedNets;
+                    Json netsJson = Json::array();
+                    Json blockersJson = Json::array();
+                    Json contestedJson = Json::array();
+                    bool activeExchange = false;
+                    size_t desireUsed = 0, reverseUsed = 0;
+                    for (size_t gi = 0; gi < group.size(); ++gi) {
+                        const int ci = solution.chosen[gi];
+                        if (ci < 0 || ci >= int(filteredPools[gi].size())) continue;
+                        const auto& chosen = filteredPools[gi][size_t(ci)];
+                        const bool isExchange =
+                            chosen.source.rfind("exchange_", 0) == 0 ||
+                            chosen.exchangeDesire || chosen.exchangeReverse;
+                        if (isExchange) activeExchange = true;
+                        if (chosen.exchangeDesire) { ++desireUsed; }
+                        if (chosen.exchangeReverse) { ++reverseUsed; }
+                        auto siteJson = [](const PreparedRoute& p) {
+                            std::vector<int> sites = p->hbtSites();
+                            std::sort(sites.begin(), sites.end());
+                            Json arr = Json::array();
+                            for (int s : sites) arr.push_back(s);
+                            return arr;
+                        };
+                        Json netEvent = Json::object();
+                        netEvent["net"] = group[gi];
+                        netEvent["name"] = globalNetName(group[gi]);
+                        netEvent["method"] = chosen.source;
+                        netEvent["old_cost"] = oldPrepared[gi]->cost();
+                        netEvent["new_cost"] = chosen.prepared->cost();
+                        netEvent["old_wire_um"] = oldPrepared[gi]->wirelength();
+                        netEvent["new_wire_um"] = chosen.prepared->wirelength();
+                        netEvent["old_vias"] = oldPrepared[gi]->vias();
+                        netEvent["new_vias"] = chosen.prepared->vias();
+                        netEvent["old_hbt_sites"] = siteJson(oldPrepared[gi]);
+                        netEvent["new_hbt_sites"] = siteJson(chosen.prepared);
+                        netEvent["exchange_desire"] = chosen.exchangeDesire;
+                        netEvent["exchange_reverse"] = chosen.exchangeReverse;
+                        netEvent["changed"] = chosen.prepared != oldPrepared[gi];
+                        netsJson.push_back(std::move(netEvent));
+                        for (int bn : chosen.exchangeBlockers) blockersJson.push_back(bn);
+                        size_t emit = 0;
+                        for (Resource r : chosen.exchangeContested) {
+                            if (emit++ >= 64) break;
+                            contestedJson.push_back(static_cast<uint64_t>(r));
+                        }
+                    }
+                    ev["active_exchange"] = activeExchange;
+                    ev["nets"] = std::move(netsJson);
+                    ev["blockers"] = std::move(blockersJson);
+                    ev["contested_resources"] = std::move(contestedJson);
+                    writeExchangeEvent(ev);
+                    if (activeExchange) {
+                        ++c3_exchange_committed_groups;
+                        ++corouteExchangeCommittedGroups;
+                        c3_exchange_desire_selected += desireUsed;
+                        c3_exchange_reverse_selected += reverseUsed;
+                        corouteExchangeCommittedNetsChanged += size_t(std::max(0, changedNets));
+                    }
+                }
+                for (size_t gi = 0; gi < group.size(); ++gi)
+                    if (state[group[gi]].prepared != oldPrepared[gi])
+                        corouteAcceptedNets.insert(group[gi]);
+                ++c3_groups_committed;
+                ++c3_swaps;
+                c3_nets_changed += size_t(std::max(0, changedNets));
+                // Stage-3 outcome feedback into the ML training stream: real
+                // joint group gain over real group search/solve time.
+                const double groupSolveSeconds = secondsSince(groupSolveStart);
+                const double groupGain = std::max(0.0, currentCost - solution.objective);
+                for (size_t gi = 0; gi < group.size(); ++gi) {
+                    const int ci = solution.chosen[gi];
+                    if (ci < 0 || ci >= int(filteredPools[gi].size())) continue;
+                    const auto& chosen = filteredPools[gi][size_t(ci)];
+                    recordTraining(group[gi], chosen.prepared,
+                                   oldPrepared[gi]->cost(), chosen.prepared->cost(),
+                                   true, false, "stage3_joint_assignment",
+                                   groupSolveSeconds, groupGain);
+                }
+                c3_best_objective_gain = std::max(c3_best_objective_gain, currentCost - solution.objective);
+                if (changedNets >= 2) ++c3_showcase_swaps;
+                saveBest();
+            }
+            }
+        }
+        corouteStage3Seconds = secondsSince(stage3Start);
+        corouteStage2Stats = Json::object();
+        corouteStage2Stats["seconds"] = corouteStage2Seconds;
+        corouteStage2Stats["nets_considered"] = c2_considered;
+        corouteStage2Stats["subsets_generated_nets"] = c2_subsets_generated;
+        corouteStage2Stats["candidates_generated"] = c2_candidates;
+        corouteStage2Stats["forced_joint_evaluations"] = c2_forced;
+        corouteStage2Stats["failed"] = c2_failed;
+        corouteStage2Stats["timeouts"] = c2_timeouts;
+        corouteStage2Stats["accepted"] = c2_accepted;
+        corouteStage2Stats["commit_rejected"] = c2_commit_rejected;
+        corouteStage2Stats["hbt_added"] = c2_hbt_added;
+        corouteStage2Stats["hbt_removed"] = c2_hbt_removed;
+        corouteStage2Stats["hbt_moved"] = c2_hbt_moved;
+        corouteStage2Stats["high_order_evaluated"] = c2_high_order_evaluated;
+        corouteStage2Stats["high_order_accepted"] = c2_high_order_accepted;
+        corouteStage2Stats["forest_partitions_checked"] = c2_forest_checked;
+        corouteStage2Stats["forest_partitions_compatible"] = c2_forest_compatible;
+        corouteStage2Stats["die_borrow_attempted"] = c2_die_borrow_attempted;
+        corouteStage2Stats["die_borrow_accepted"] = c2_die_borrow_accepted;
+        corouteStage2Stats["budget_skipped_subsets"] = c2_budget_skipped;
+        corouteStage2Stats["no_site_pool"] = c2_no_sites;
+        corouteStage2Stats["rank_compression_events"] = c2_rank_events;
+        corouteStage2Stats["rank_compression_input_states"] = c2_rank_input;
+        corouteStage2Stats["rank_compression_kept_states"] = c2_rank_kept;
+        corouteStage2Stats["rank_compression_dropped_states"] = c2_rank_dropped;
+        corouteStage2Stats["rank_compression_state_budget"] = stateBudget;
+        corouteStage2Stats["skipped_large_nets"] = c2_skipped_large;
+        corouteStage2Stats["skipped_single_die_nets"] = c2_skipped_single;
+        corouteStage2Stats["maze_expansions"] = c2_maze_expansions;
+        corouteStage2Stats["opportunity_nets"] = c2_opportunity_nets;
+        corouteStage2Stats["opportunity_no_pool_alternative"] = c2_opportunity_no_alt;
+        corouteStage2Stats["dual_sets"] = c2_dual_sets;
+        corouteStage2Stats["dual_top_states"] = c2_top_states;
+        corouteStage2Stats["dual_bottom_states"] = c2_bottom_states;
+        corouteStage2Stats["dual_top_kept_states"] = c2_top_kept;
+        corouteStage2Stats["dual_bottom_kept_states"] = c2_bottom_kept;
+        corouteStage2Stats["dual_pairs_before_rank"] = c2_pairs_before;
+        corouteStage2Stats["dual_pairs_after_rank"] = c2_pairs_after;
+        corouteStage2Stats["dual_local_components"] = c2_local_components;
+        corouteStage2Stats["dual_validation_rejected"] = c2_validation_rejected;
+        corouteStage2Stats["dual_cache_hits"] = c2_cache_hits;
+        corouteStage2Stats["dual_local_built"] = c2_local_built;
+        corouteStage2Stats["dual_local_candidates"] = c2_local_candidates;
+        corouteStage2Stats["feedback_failure_events"] = c2_feedback_events;
+        corouteStage2Stats["feedback_failed_nets"] = corouteFeedbackFailures.size();
+        corouteStage2Stats["high_order_synergy_checked"] = c2_synergy_checked;
+        corouteStage2Stats["high_order_synergy_positive"] = c2_synergy_positive;
+        corouteStage2Stats["high_order_synergy_max"] = c2_synergy_max;
+        corouteStage2Stats["high_order_synergy_best"] = c2_synergy_best;
+        corouteStage2Stats["high_order_synergy_best_order"] = c2_synergy_best_order;
+        corouteStage2Stats["high_order_synergy_guided_evaluations"] = c2_synergy_guided;
+        corouteStage2Stats["state_budget_dropped_states"] = c2_state_budget_dropped;
+        {
+            Json gen = Json::object();
+            Json acc = Json::object();
+            for (int bit = 0; bit < 14; ++bit) {
+                if (c2_type_generated[size_t(bit)])
+                    gen[coroute::dualForestTypeName(bit)] = c2_type_generated[size_t(bit)];
+                if (c2_type_accepted[size_t(bit)])
+                    acc[coroute::dualForestTypeName(bit)] = c2_type_accepted[size_t(bit)];
+            }
+            corouteStage2Stats["candidate_types_generated"] = gen;
+            corouteStage2Stats["candidate_types_accepted"] = acc;
+        }
+        double opportunityTotal = 0.0, opportunityMax = 0.0;
+        size_t opportunityPositive = 0;
+        for (const auto& item : corouteOpportunity) {
+            if (item.second > 1e-12) ++opportunityPositive;
+            opportunityTotal += item.second;
+            opportunityMax = std::max(opportunityMax, item.second);
+        }
+        corouteStage3Stats = Json::object();
+        corouteStage3Stats["seconds"] = corouteStage3Seconds;
+        corouteStage3Stats["joint_nets"] = jointNets.size();
+        corouteStage3Stats["opportunity_cost_nets"] = opportunityPositive;
+        corouteStage3Stats["opportunity_cost_total"] = opportunityTotal;
+        corouteStage3Stats["opportunity_cost_max"] = opportunityMax;
+        corouteStage3Stats["conflict_hyperedge_resources"] = c3_hyperedge_resources;
+        corouteStage3Stats["conflict_hyperedge_hbt"] = c3_hyperedge_hbt;
+        corouteStage3Stats["conflict_hyperedge_wire"] = c3_hyperedge_wire;
+        corouteStage3Stats["conflict_hyperedge_via"] = c3_hyperedge_via;
+        corouteStage3Stats["groups_built"] = c3_groups_built;
+        corouteStage3Stats["groups_solved"] = c3_groups_solved;
+        corouteStage3Stats["groups_committed"] = c3_groups_committed;
+        corouteStage3Stats["commit_rejected_rollback"] = c3_commit_rejected;
+        corouteStage3Stats["candidate_pool_total"] = c3_candidate_pool_total;
+        corouteStage3Stats["candidates_generated"] = c3_candidates_generated;
+        corouteStage3Stats["group_view_search_calls"] = c3_group_view_calls;
+        corouteStage3Stats["group_view_candidates"] = c3_group_view_candidates;
+        corouteStage3Stats["multi_net_exchanges"] = c3_swaps;
+        corouteStage3Stats["nets_changed"] = c3_nets_changed;
+        corouteStage3Stats["showcase_swaps"] = c3_showcase_swaps;
+        corouteStage3Stats["pruned_candidates"] = c3_pruned_candidates;
+        corouteStage3Stats["best_objective_gain"] = c3_best_objective_gain;
+        corouteStage3Stats["maze_expansions"] = c3_maze_expansions;
+        corouteStage3Stats["dual_calls"] = c3_dual_calls;
+        corouteStage3Stats["dual_lower_bound_sum"] = c3_dual_lower_bound_sum;
+        corouteStage3Stats["dual_price_resources"] = c3_dual_price_resources;
+        corouteStage3Stats["dual_price_sum"] = c3_dual_price_sum;
+        corouteStage3Stats["exchange_groups_attempted"] = corouteExchangeStats.groups;
+        corouteStage3Stats["exchange_desires"] = corouteExchangeStats.desires;
+        corouteStage3Stats["exchange_desire_candidates"] = corouteExchangeStats.desireCandidates;
+        corouteStage3Stats["exchange_reverse_calls"] = corouteExchangeStats.reverseCalls;
+        corouteStage3Stats["exchange_reverse_candidates"] = corouteExchangeStats.reverseCandidates;
+        corouteStage3Stats["exchange_candidate_builds"] = corouteExchangeStats.candidateBuilds;
+        corouteStage3Stats["exchange_timeouts"] = corouteExchangeStats.timeoutCount;
+        corouteStage3Stats["exchange_committed_groups"] = c3_exchange_committed_groups;
+        corouteStage3Stats["exchange_desire_selected"] = c3_exchange_desire_selected;
+        corouteStage3Stats["exchange_reverse_selected"] = c3_exchange_reverse_selected;
+        corouteStage3Stats["parallel_group_batches"] = c3_parallel_batches;
+        corouteStage3Stats["parallel_groups"] = c3_parallel_groups;
+        corouteStage3Stats["parallel_groups_enabled"] = parallelGroupsEnabled;
+    } else if (corouteActive) {
+        report["coroute_skipped_incomplete"] = true;
+    }
+    report["coroute_model_calls"] = corouteModelCalls;
+    report["coroute_model_seconds"] = corouteModelSeconds;
+    report["coroute_initial_route_seconds"] = corouteInitialRouteSeconds;
+    report["coroute_stage1_prep_seconds"] = corouteStage1PrepSeconds;
+    report["coroute_stage1_seconds"] = corouteStage1PrepSeconds;
+    report["coroute_stage2_seconds"] = corouteStage2Seconds;
+    report["coroute_stage3_seconds"] = corouteStage3Seconds;
+    report["coroute_stage2"] = corouteStage2Stats;
+    report["coroute_stage3"] = corouteStage3Stats;
+
+    // Stage 4a: complete the initial solution for nets not covered by the
+    // Stage-1 fast pattern/JointDP paths and repair wire/via overflow under
+    // strict capacity.  This replaces the legacy full-baseline strict-maze
+    // pipeline before CoRoute: Stages 2/3 have already run on the prepared
+    // subset, and Stage 4 now feeds back into local topology/exchange below.
+    if (corouteActive) {
+        const auto completionStart = Clock::now();
+        if (coroute.dynamic_prices) {
+            coroutePrices.update(*graph, coroute.price_eta, coroute.price_decay,
+                                 coroute.price_ceiling, coroute.price_saturation);
+            coroutePrices.apply(*graph);
+        }
+        graph->capacityPolicy(CapacityPolicy::JDAGFinalStrict);
+        graph->enableStage3CapacityCache();
+        graph->setDeferGridDemand(true);
+        Deadline completionDeadline(std::max(0.5, stage3Seconds));
+        graph->synchronizeGridDemand();
+        // Experimental relaxed initial completion: route unprepared nets with
+        // negotiable wire/via capacity first (HBT remains exclusive), then
+        // strict-repair only pressured routes.  Disabled by default.
+        if (cfg.value("jdag_relaxed_completion", false)) {
+            graph->capacityPolicy(CapacityPolicy::JDAGIntermediate);
+            for (int net : order) {
+                if (completionDeadline.expired()) break;
+                if (!state[net].prepared) mazeAttempt(net, completionDeadline);
+            }
+            graph->capacityPolicy(CapacityPolicy::JDAGFinalStrict);
+            graph->enableStage3CapacityCache();
+        }
+        // Completion is a physical feasibility/quality finish; dynamic prices
+        // remain active in Stages 1-3 and in Stage-4 feedback/FST/reconnect
+        // repair, but are temporarily overridden to zero on this thread so
+        // they do not inflate A* effort/via choices while finishing routes.
+        graph->setThreadSearchPrices(Occupancy{});
+        size_t patternPolishAttempts = 0, patternPolishAccepted = 0;
+        for (int pass = 0; pass < 8 && !completionDeadline.expired(); ++pass) {
+            std::vector<int> work;
+            work.reserve(order.size());
+            for (int net : order)
+                if (!state[net].prepared) work.push_back(net);
+            if (work.size() < order.size()) {
+                for (int net : order) {
+                    if (!state[net].prepared) continue;
+                    if (pressured(*graph, state[net])) work.push_back(net);
+                }
+            }
+            if (work.empty()) break;
+            bool changed = false;
+            for (int net : work) {
+                if (completionDeadline.expired()) break;
+                ++corouteStage4CompletionAttempts;
+                if (mazeAttempt(net, completionDeadline)) {
+                    ++corouteStage4CompletionAccepted;
+                    changed = true;
+                }
+            }
+            if (!changed) break;
+            saveBest();
+        }
+        // Selective unified-cost polish of fast PatternRoute candidates:
+        // prioritize pattern routes with the most vias (the main quality gap
+        // versus SparseMaze) under a dedicated small budget; a maze replacement
+        // is accepted only when the fixed physical cost decreases.  Prices are
+        // temporarily zeroed so this physical cleanup is not distorted.
+        if (coroute.local_pattern_all && coroute.pattern_polish_seconds > 0.0 &&
+            coroute.pattern_polish_max_nets > 0 && !completionDeadline.expired()) {
+            std::vector<std::pair<long long, int>> polishWork;
+            for (int net : order) {
+                if (!state[net].prepared) continue;
+                const bool polishable = state[net].method == "local_pattern" ||
+                    (state[net].method == "coroute_dual_forest" &&
+                     state[net].prepared->hbtSites().empty());
+                if (!polishable) continue;
+                const long long vias = (long long)state[net].prepared->vias();
+                if (vias <= 0) continue;
+                polishWork.emplace_back(vias, net);
+            }
+            std::stable_sort(polishWork.begin(), polishWork.end(),
+                [](const auto& a, const auto& b) {
+                    return a.first > b.first || (a.first == b.first && a.second < b.second);
+                });
+            if (int(polishWork.size()) > coroute.pattern_polish_max_nets)
+                polishWork.resize(size_t(coroute.pattern_polish_max_nets));
+            Deadline polishDeadline(std::max(0.01, coroute.pattern_polish_seconds));
+            for (const auto& item : polishWork) {
+                if (polishDeadline.expired() || completionDeadline.expired()) break;
+                const int net = item.second;
+                if (!state[net].prepared) continue;
+                const bool stillPolishable = state[net].method == "local_pattern" ||
+                    (state[net].method == "coroute_dual_forest" &&
+                     state[net].prepared->hbtSites().empty());
+                if (!stillPolishable) continue;
+                ++patternPolishAttempts;
+                if (mazeAttempt(net, polishDeadline)) ++patternPolishAccepted;
+            }
+        }
+        graph->clearThreadSearchPrices();
+        graph->setDeferGridDemand(false);
+        graph->synchronizeGridDemand();
+        if (coroute.dynamic_prices) {
+            coroutePrices.update(*graph, coroute.price_eta, coroute.price_decay,
+                                 coroute.price_ceiling, coroute.price_saturation);
+            coroutePrices.apply(*graph);
+        }
+        corouteStage4CompletionSeconds = secondsSince(completionStart);
+        report["coroute_stage4_completion_seconds"] = corouteStage4CompletionSeconds;
+        report["coroute_stage4_completion_attempts"] = corouteStage4CompletionAttempts;
+        report["coroute_stage4_completion_accepted"] = corouteStage4CompletionAccepted;
+        report["coroute_pattern_polish_attempts"] = patternPolishAttempts;
+        report["coroute_pattern_polish_accepted"] = patternPolishAccepted;
+        size_t remainingUnrouted = 0;
+        for (const auto& st : state) if (!st.prepared) ++remainingUnrouted;
+        report["coroute_stage4_unrouted"] = remainingUnrouted;
+        report["coroute_stage4_overflow_squared"] = graph->overflowSquared();
+    }
+
+    // Record Stage-4 outcomes into the same real training JSONL stream as
+    // Stage-2 evaluations (features + real hyperedges + observed delta).
+    auto corouteRecordStage4Sample = [&](int net, const PreparedRoute& samplePrepared,
+                                         double baseCost, double candidateCost,
+                                         bool feasible, bool timedOut,
+                                         const std::string& source,
+                                         double searchSeconds = 0.0,
+                                         double groupGain = 0.0) {
+        if (!corouteActive || coroute.training_path.empty() || !samplePrepared) return;
+        coroute::TrainingSample sample;
+        sample.benchmark = corouteBenchmarkName.empty()
+            ? std::string("unknown") : corouteBenchmarkName;
+        sample.net = net;
+        sample.features = coroute::extractNetFeatures(*graph, net, samplePrepared,
+            corouteStageSlack, corouteStageHbtWeight,
+            corouteStageAnalysisReady ? &corouteStageAnalysis : nullptr);
+        sample.hyperedge_features = coroute::extractHypergraphFeatures(*graph, net, samplePrepared);
+        sample.base_cost = baseCost;
+        sample.candidate_cost = candidateCost;
+        sample.delta = (feasible && std::isfinite(candidateCost))
+            ? (baseCost - candidateCost) : 0.0;
+        const double elapsed = searchSeconds > 0.0
+            ? searchSeconds : secondsSince(corouteTrainingStart);
+        sample.search_seconds = elapsed;
+        sample.joint_gain = groupGain > 0.0 ? groupGain : std::max(0.0, sample.delta);
+        sample.utility = (feasible && !timedOut && elapsed > 0.0)
+            ? sample.joint_gain / (elapsed + 1e-3) : 0.0;
+        sample.feasible = feasible;
+        sample.timed_out = timedOut;
+        sample.source = source;
+        coroute::appendTrainingSample(coroute.training_path, sample);
+    };
+
+    // FLUTE-guided flexible 3D Steiner refinement (gated, Pareto-preserving).
+    // For multi-pin nets whose current route has meaningful FLUTE-gap exposure,
+    // grow a strict-ledger 3D tree guided by the projected FLUTE skeleton:
+    // Steiner branch points are flexible targets on any layer/die of the net's
+    // dies, original terminals stay authoritative, and the candidate replaces
+    // the committed route only if wire, vias, HBT and weighted cost all do not
+    // worsen (wire/vias/HBT nonincrease, at least wire strictly improves).
+    {
+        const double legacyFstSeconds = cfg.value("jdag_fst_seconds", 0.0);
+        const double fstSeconds = corouteActive
+            ? (coroute.subtree_refinement ? std::min(coroute.subtree_seconds, 1.0) : 0.0)
+            : legacyFstSeconds;
+        if (!std::isfinite(fstSeconds) || fstSeconds < 0)
+            throw std::invalid_argument("Invalid FLUTE-guided refinement budget");
+        if (fstSeconds > 0 && graph->overflowSquared() <= 1e-20) {
+            const auto start = Clock::now();
+            const int minPins = std::max(3, corouteActive ? coroute.subtree_min_pins :
+                cfg.value("jdag_fst_min_pins", Json(3)).get<int>());
+            const int maxPins = std::max(minPins, corouteActive ? coroute.subtree_max_pins :
+                cfg.value("jdag_fst_max_pins", Json(63)).get<int>());
+            const int maxNets = std::max(1, corouteActive ? coroute.subtree_max_nets :
+                cfg.value("jdag_fst_max_nets", Json(1000)).get<int>());
+            const double minLbRatio = std::max(0., corouteActive ? coroute.subtree_min_lb_ratio :
+                cfg.value<double>("jdag_fst_min_lb_ratio", 1.02));
+            const double netSeconds = corouteActive ? coroute.subtree_net_seconds :
+                positive(cfg, "jdag_fst_net_seconds", 2.0);
+            const bool requireVia = corouteActive ? coroute.subtree_require_via :
+                cfg.value("jdag_fst_require_via", true);
+            const bool requireHbt = corouteActive ? coroute.subtree_require_hbt :
+                cfg.value("jdag_fst_require_hbt", true);
+            const bool doReconnect = corouteActive && coroute.incremental_reconnect &&
+                                     coroute.local_path_reuse && fstSeconds > 0.0;
+            const double fstBudget = doReconnect ? fstSeconds * 0.7 : fstSeconds;
+            Deadline deadline(fstBudget);
+            graph->capacityPolicy(CapacityPolicy::JDAGFinalStrict);
+            std::vector<std::pair<double,int>> work;
+            for (int net : order) {
+                if (!state[net].prepared) continue;
+                const int pins = int(graph->terminals(net).size());
+                if (pins < minPins || pins > maxPins) continue;
+                work.emplace_back(state[net].prepared->wirelength(), net);
+            }
+            // Learned ranking for Stage-4 budget allocation: when a model is
+            // loaded, predict each net's candidate benefit from the real
+            // feature/hyperedge snapshot and prioritize the work list.  This
+            // only reorders work under the existing time budget and never
+            // changes physical legality or acceptance rules.
+            std::unordered_map<int, double> stage4LearnedScore;
+            if (corouteModelActive && coroute.learned_weight != 0.0 &&
+                corouteStageAnalysisReady && !work.empty()) {
+                for (const auto& item : work) {
+                    const int net = item.second;
+                    if (!state[net].prepared) continue;
+                    const auto features = coroute::extractNetFeatures(*graph, net,
+                        state[net].prepared, corouteStageSlack, corouteStageHbtWeight,
+                        &corouteStageAnalysis);
+                    std::vector<std::vector<double>> hyperedges;
+                    if (corouteModelHypergraph)
+                        hyperedges = coroute::extractHypergraphFeatures(
+                            *graph, net, state[net].prepared);
+                    const auto p0 = Clock::now();
+                    const double pred = coroute::scoreWithModel(
+                        corouteModel, features, hyperedges);
+                    corouteModelSeconds += secondsSince(p0);
+                    ++corouteModelCalls;
+                    stage4LearnedScore[net] = coroute.learned_weight * pred;
+                }
+            }
+            const bool useStage4Learned = corouteModelActive &&
+                coroute.learned_weight != 0.0 && !stage4LearnedScore.empty();
+            const bool useStage4Feedback = corouteActive && coroute.feedback_loop;
+            auto stage2Failures = [&](int net) {
+                if (!useStage4Feedback) return 0;
+                auto it = corouteFeedbackFailures.find(net);
+                return it == corouteFeedbackFailures.end() ? 0 : it->second;
+            };
+            std::stable_sort(work.begin(), work.end(),
+                [&](const auto& a, const auto& b) {
+                    const int fa = stage2Failures(a.second);
+                    const int fb = stage2Failures(b.second);
+                    if (fa != fb) return fa > fb;
+                    if (useStage4Learned) {
+                        const double sa = stage4LearnedScore.count(a.second)
+                            ? stage4LearnedScore[a.second] : 0.0;
+                        const double sb = stage4LearnedScore.count(b.second)
+                            ? stage4LearnedScore[b.second] : 0.0;
+                        if (sa != sb) return sa > sb;
+                    }
+                    return a.first > b.first || (a.first == b.first && a.second < b.second);
+                });
+            if (int(work.size()) > maxNets) work.resize(size_t(maxNets));
+            size_t attempted = 0, accepted = 0, gated = 0, failed = 0;
+            double wireSaved = 0., costSaved = 0.;
+            long long viaSaved = 0, hbtSaved = 0;
+            uint64_t fstWindowExpansions = 0, fstUnboundedFallbacks = 0;
+            uint64_t reconnWindowExpansions = 0, reconnUnboundedFallbacks = 0;
+            uint64_t fstFailureBoundsUsed = 0, reconnFailureBoundsUsed = 0;
+            std::unordered_set<int> fstFailedNets;
+            for (const auto& item : work) {
+                if (deadline.expired()) break;
+                const int net = item.second;
+                if (!state[net].prepared) continue;
+                const double oldCost = state[net].prepared->cost();
+                const double oldWire = state[net].prepared->wirelength();
+                const long long oldVia = (long long)state[net].prepared->vias();
+                const long long oldHbt = (long long)state[net].prepared->hbtSites().size();
+                corouteTrainingStart = Clock::now();
+                try {
+                    std::shared_ptr<const ProjectedTopology> topo;
+                    double fluteLb = 0.;
+                    try {
+                        topo = projectTopology(*graph, net);
+                        double len = 0.;
+                        for (const auto& adj : topo->adjacent)
+                            for (const auto& other : adj.second)
+                                len += std::abs(double(adj.first[0]) - double(other[0])) +
+                                       std::abs(double(adj.first[1]) - double(other[1]));
+                        fluteLb = 0.5 * len / double(graph->model.units);
+                    } catch (const std::exception&) {
+                        ++failed;
+                        fstFailedNets.insert(net);
+                        continue;
+                    }
+                    if (fluteLb > 0. && oldWire + 1e-9 < fluteLb * minLbRatio) {
+                        ++gated; continue;
+                    }
+                    ++attempted;
+                    std::vector<std::vector<GRPoint>> terminals =
+                        fluteOrderedTerminals(*graph, net, topo);
+                    Deadline limit(deadline, netSeconds);
+                    auto view = graph->readView(net);
+                    MazeEffort fstEffort;
+                    SparseMaze maze(*graph, net, limit, &view, &fstEffort,
+                                    &terminals, true);
+                    Routes routes = maze.seed(config.sparseStride, false);
+                    fstMazeExpansions += fstEffort.expanded;
+                    fstWindowExpansions += fstEffort.windowExpansions;
+                    fstUnboundedFallbacks += fstEffort.unboundedFallbacks;
+                    fstFailureBoundsUsed += fstEffort.failureBoundsUsed;
+                    if (routes.empty()) {
+                        ++failed;
+                        fstFailedNets.insert(net);
+                        corouteRecordStage4Sample(net, state[net].prepared, oldCost,
+                            oldCost, false, false, "fst_failed");
+                        continue;
+                    }
+                    Route route = std::move(routes.front());
+                    if (!normalizeRoute(*graph, net, route)) {
+                        ++failed;
+                        fstFailedNets.insert(net);
+                        corouteRecordStage4Sample(net, state[net].prepared, oldCost,
+                            oldCost, false, false, "fst_failed");
+                        continue;
+                    }
+                    PreparedRoute prepared = graph->prepareRoute(net, route, true);
+                    graph->validatePrepared(net, route, prepared, &view);
+                    {
+                        auto sig = prepared->resources();
+                        std::sort(sig.begin(), sig.end());
+                        if (!corouteStage4SeenStates[net].insert(std::move(sig)).second) {
+                            ++corouteFstRepeatedStates;
+                            continue;
+                        }
+                    }
+                    const double newWire = prepared->wirelength();
+                    const long long newVia = (long long)prepared->vias();
+                    const long long newHbt = (long long)prepared->hbtSites().size();
+                    const double newCost = prepared->cost();
+                    corouteRecordStage4Sample(net, prepared, oldCost, newCost,
+                        true, false, "fst");
+                    if (!(newCost + 1e-9 < oldCost) ||
+                        (requireVia && newVia > oldVia) ||
+                        (requireHbt && newHbt > oldHbt)) {
+                        continue;
+                    }
+                    if (!graph->replacePrepared(net, prepared, false)) continue;
+                    wireSaved += oldWire - newWire;
+                    costSaved += oldCost - newCost;
+                    viaSaved += oldVia - newVia;
+                    hbtSaved += oldHbt - newHbt;
+                    state[net].route = std::make_shared<Route>(std::move(route));
+                    state[net].prepared = prepared;
+                    state[net].method = "flute_steiner_refine";
+                    state[net].reason.clear();
+                    state[net].proxy = jdag::infinity;
+                    corouteAcceptedNets.insert(net);
+                    ++accepted;
+                } catch (const SearchTimeout&) {
+                    ++failed;
+                    fstFailedNets.insert(net);
+                    corouteRecordStage4Sample(net, state[net].prepared, oldCost,
+                        oldCost, false, true, "fst_timeout");
+                } catch (const std::exception&) {
+                    ++failed;
+                    fstFailedNets.insert(net);
+                    corouteRecordStage4Sample(net, state[net].prepared, oldCost,
+                        oldCost, false, false, "fst_failed");
+                }
+            }
+            const double fstWall = secondsSince(start);
+            // Stage 4b: incremental subtree reconnect with local path reuse.
+            // Remove one leaf terminal branch of the current route, keep the
+            // rest as a fixed base tree (all base edges are reused as zero-cost
+            // multi-source seeds), and reconnect only the removed terminal
+            // group under the strict ledger.  Failed/no-improvement attempts
+            // feed back to the next leaf branch when feedback_loop is enabled.
+            size_t reconnAttempted = 0, reconnAccepted = 0, reconnFailed = 0,
+                   reconnReusedEdges = 0, reconnExpansions = 0,
+                   reconnFeedbackRetries = 0, reconnFeedbackNets = 0,
+                   reconnRepeatedStates = 0;
+            double reconnWireSaved = 0., reconnCostSaved = 0.;
+            if (doReconnect) {
+                const double reconnBudget = std::max(0.0, fstSeconds - fstBudget);
+                Deadline reconnectDeadline(std::max(0.001, reconnBudget));
+                std::vector<std::pair<double, int>> reconnWork;
+                for (int net : order) {
+                    if (!state[net].prepared || !state[net].route) continue;
+                    const int pins = int(graph->terminals(net).size());
+                    if (pins < minPins || pins > maxPins) continue;
+                    int failureCount = 0;
+                    if (corouteActive && coroute.feedback_loop) {
+                        auto fb = corouteFeedbackFailures.find(net);
+                        if (fb != corouteFeedbackFailures.end())
+                            failureCount += std::min(fb->second, 8);
+                        if (fstFailedNets.count(net)) failureCount += 4;
+                    }
+                    const double failureBonus = double(failureCount) * 1e9;
+                    reconnWork.emplace_back(failureBonus + state[net].prepared->wirelength(), net);
+                }
+                std::stable_sort(reconnWork.begin(), reconnWork.end(),
+                    [](const auto& a, const auto& b) {
+                        return a.first > b.first || (a.first == b.first && a.second < b.second);
+                    });
+                if (int(reconnWork.size()) > maxNets) reconnWork.resize(size_t(maxNets));
+                for (const auto& item : reconnWork) {
+                    if (reconnectDeadline.expired()) break;
+                    const int net = item.second;
+                    if (!state[net].prepared || !state[net].route) continue;
+                    const Route route = *state[net].route;
+                    if (route.edges.empty()) continue;
+                    const std::vector<Edge> edgeList(route.edges.begin(), route.edges.end());
+                    std::map<GRPoint, std::vector<int>> adj;
+                    for (size_t ei = 0; ei < edgeList.size(); ++ei) {
+                        adj[edgeList[ei].a].push_back(int(ei));
+                        adj[edgeList[ei].b].push_back(int(ei));
+                    }
+                    const auto& groups = graph->terminals(net);
+                    std::set<GRPoint> termPoints;
+                    for (const auto& group : groups)
+                        for (const auto& p : group) termPoints.insert(p);
+                    std::vector<std::pair<int, GRPoint>> leaves;
+                    for (size_t gi = 0; gi < groups.size(); ++gi) {
+                        for (const auto& p : groups[gi]) {
+                            auto at = adj.find(p);
+                            if (at != adj.end() && at->second.size() == 1) {
+                                leaves.emplace_back(int(gi), p);
+                                break;
+                            }
+                        }
+                    }
+                    if (leaves.empty()) continue;
+                    const size_t maxBranches = std::min<size_t>(leaves.size(),
+                        size_t(1 + (coroute.feedback_loop ? std::max(0, coroute.feedback_retries) : 0)));
+                    std::set<std::vector<std::pair<Resource, double>>> triedStates;
+                    {
+                        auto curSig = state[net].prepared->resources();
+                        std::sort(curSig.begin(), curSig.end());
+                        triedStates.insert(std::move(curSig));
+                    }
+                    for (size_t bi = 0; bi < maxBranches; ++bi) {
+                        if (reconnectDeadline.expired()) break;
+                        if (bi > 0) { ++reconnFeedbackRetries; ++reconnFeedbackNets; }
+                        ++reconnAttempted;
+                        const int leafGroup = leaves[bi].first;
+                        const GRPoint leafPoint = leaves[bi].second;
+                        try {
+                            // Walk the leaf branch until the first junction or
+                            // another terminal point; those edges are removed.
+                            std::set<int> removed;
+                            GRPoint cur = leafPoint;
+                            int prevEdge = -1;
+                            while (true) {
+                                if (cur != leafPoint && termPoints.count(cur)) break;
+                                auto at = adj.find(cur);
+                                if (at == adj.end()) break;
+                                if (cur != leafPoint && at->second.size() != 2) break;
+                                int nextEdge = -1;
+                                for (int ei : at->second)
+                                    if (ei != prevEdge && !removed.count(ei)) { nextEdge = ei; break; }
+                                if (nextEdge < 0) break;
+                                const Edge& e = edgeList[size_t(nextEdge)];
+                                const GRPoint nxt = (e.a == cur ? e.b : e.a);
+                                if (termPoints.count(nxt)) break;
+                                removed.insert(nextEdge);
+                                prevEdge = nextEdge;
+                                cur = nxt;
+                                if (adj[cur].size() < 2) break;
+                            }
+                            if (removed.empty()) { ++reconnFailed; continue; }
+                            Edges baseEdges;
+                            GRPoint baseRoot{0, 0, 0, 0};
+                            bool haveRoot = false;
+                            for (size_t ei = 0; ei < edgeList.size(); ++ei) {
+                                if (removed.count(int(ei))) continue;
+                                baseEdges.insert(edgeList[ei]);
+                                if (!haveRoot) { baseRoot = edgeList[ei].a; haveRoot = true; }
+                            }
+                            if (baseEdges.empty() || !haveRoot) { ++reconnFailed; continue; }
+                            // Verify the base subgraph is connected and still
+                            // contains at least one access point of every other
+                            // terminal group before invoking the maze.
+                            std::map<GRPoint, std::vector<GRPoint>> baseAdj;
+                            for (const auto& e : baseEdges) {
+                                baseAdj[e.a].push_back(e.b);
+                                baseAdj[e.b].push_back(e.a);
+                            }
+                            std::set<GRPoint> visited;
+                            std::vector<GRPoint> stack{baseRoot};
+                            visited.insert(baseRoot);
+                            while (!stack.empty()) {
+                                GRPoint p = stack.back(); stack.pop_back();
+                                for (const GRPoint& q : baseAdj[p])
+                                    if (visited.insert(q).second) stack.push_back(q);
+                            }
+                            if (visited.size() != baseAdj.size()) { ++reconnFailed; continue; }
+                            bool coversOthers = true;
+                            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                                if (int(gi) == leafGroup) continue;
+                                bool hit = false;
+                                for (const auto& p : groups[gi])
+                                    if (visited.count(p)) { hit = true; break; }
+                                if (!hit) { coversOthers = false; break; }
+                            }
+                            if (!coversOthers) { ++reconnFailed; continue; }
+                            std::vector<std::vector<GRPoint>> custom{groups[size_t(leafGroup)]};
+                            Deadline limit(reconnectDeadline, netSeconds);
+                            auto view = graph->readView(net);
+                            MazeEffort reconnectEffort;
+                            corouteTrainingStart = Clock::now();
+                            SparseMaze maze(*graph, net, limit, &view,
+                                            &reconnectEffort, &custom, false);
+                            Route baseRoute{baseRoot, baseEdges};
+                            maze.setBaseTree(&baseRoute);
+                            const auto& gnet = graph->model.nets[net];
+                            const bool singleDie = (gnet.localNet[0] >= 0) != (gnet.localNet[1] >= 0);
+                            Routes routes = maze.seed(config.sparseStride,
+                                                      singleDie && coroute.die_borrowing);
+                            reconnExpansions += reconnectEffort.expanded;
+                            reconnReusedEdges += reconnectEffort.reusedBaseEdges;
+                            reconnWindowExpansions += reconnectEffort.windowExpansions;
+                            reconnUnboundedFallbacks += reconnectEffort.unboundedFallbacks;
+                            reconnFailureBoundsUsed += reconnectEffort.failureBoundsUsed;
+                            if (routes.empty()) { ++reconnFailed; continue; }
+                            Route candRoute = std::move(routes.front());
+                            if (!normalizeRoute(*graph, net, candRoute)) {
+                                ++reconnFailed; continue;
+                            }
+                            PreparedRoute prepared = graph->prepareRoute(net, candRoute, true);
+                            graph->validatePrepared(net, candRoute, prepared, &view);
+                            // Repeat-state guard: do not reconsider a resource
+                            // state already evaluated/tried for this net in the
+                            // same Stage-4 reconnect loop.
+                            {
+                                auto sig = prepared->resources();
+                                std::sort(sig.begin(), sig.end());
+                                if (!triedStates.insert(std::move(sig)).second) {
+                                    ++reconnFailed;
+                                    ++reconnRepeatedStates;
+                                    continue;
+                                }
+                            }
+                            const double oldCost = state[net].prepared->cost();
+                            const double oldWire = state[net].prepared->wirelength();
+                            const long long oldVia = (long long)state[net].prepared->vias();
+                            const long long oldHbt = (long long)state[net].prepared->hbtSites().size();
+                            const double newCost = prepared->cost();
+                            const double newWire = prepared->wirelength();
+                            const long long newVia = (long long)prepared->vias();
+                            const long long newHbt = (long long)prepared->hbtSites().size();
+                            corouteRecordStage4Sample(net, prepared, oldCost, newCost,
+                                true, false, "reconnect");
+                            if (!(newCost + 1e-9 < oldCost) ||
+                                (requireVia && newVia > oldVia) ||
+                                (requireHbt && newHbt > oldHbt)) {
+                                ++reconnFailed; continue;
+                            }
+                            if (!graph->replacePrepared(net, prepared, false)) {
+                                ++reconnFailed; continue;
+                            }
+                            reconnWireSaved += oldWire - newWire;
+                            reconnCostSaved += oldCost - newCost;
+                            state[net].route = std::make_shared<Route>(std::move(candRoute));
+                            state[net].prepared = prepared;
+                            state[net].method = "coroute_incremental_reconnect";
+                            state[net].reason.clear();
+                            state[net].proxy = jdag::infinity;
+                            corouteAcceptedNets.insert(net);
+                            ++reconnAccepted;
+                            saveBest();
+                            break;
+                        } catch (const SearchTimeout&) {
+                            ++reconnFailed;
+                            if (state[net].prepared)
+                                corouteRecordStage4Sample(net, state[net].prepared,
+                                    state[net].prepared->cost(),
+                                    state[net].prepared->cost(),
+                                    false, true, "reconnect_timeout");
+                        } catch (const std::exception&) {
+                            ++reconnFailed;
+                            if (state[net].prepared)
+                                corouteRecordStage4Sample(net, state[net].prepared,
+                                    state[net].prepared->cost(),
+                                    state[net].prepared->cost(),
+                                    false, false, "reconnect_failed");
+                        }
+                    }
+                }
+            }
+            report["reconnect_seconds"] = doReconnect ? secondsSince(start) - fstWall : 0.0;
+            report["reconnect_attempted"] = reconnAttempted;
+            report["reconnect_accepted"] = reconnAccepted;
+            report["reconnect_failed"] = reconnFailed;
+            report["reconnect_reused_base_edges"] = reconnReusedEdges;
+            report["reconnect_maze_expansions"] = reconnExpansions;
+            report["reconnect_feedback_retries"] = reconnFeedbackRetries;
+            report["reconnect_feedback_nets"] = reconnFeedbackNets;
+            report["reconnect_wire_saved"] = reconnWireSaved;
+            report["reconnect_cost_saved"] = reconnCostSaved;
+            report["fst_seconds"] = fstWall;
+            report["fst_attempted"] = attempted;
+            report["fst_gated"] = gated;
+            report["fst_accepted"] = accepted;
+            report["fst_failed"] = failed;
+            report["fst_wire_saved"] = wireSaved;
+            report["fst_cost_saved"] = costSaved;
+            report["fst_via_saved"] = viaSaved;
+            report["fst_hbt_saved"] = hbtSaved;
+            report["fst_repeat_states_skipped"] = corouteFstRepeatedStates;
+            report["coroute_stage4_repeat_states_skipped"] =
+                corouteFstRepeatedStates + corouteFeedbackRepeatedStates +
+                report.value("reconnect_repeat_states_skipped", size_t(0));
+            report["coroute_stage4_subtree_seconds"] = secondsSince(start);
+            report["fst_maze_expansions"] = fstMazeExpansions;
+            report["fst_window_expansions"] = fstWindowExpansions;
+            report["fst_unbounded_fallbacks"] = fstUnboundedFallbacks;
+            report["fst_failure_bounds_used"] = fstFailureBoundsUsed;
+            report["reconnect_window_expansions"] = reconnWindowExpansions;
+            report["reconnect_unbounded_fallbacks"] = reconnUnboundedFallbacks;
+            report["reconnect_failure_bounds_used"] = reconnFailureBoundsUsed;
+            report["reconnect_repeat_states_skipped"] = reconnRepeatedStates;
+            saveBest();
+        }
+    }
+
+    // Stage 4c: feedback-driven local topology regeneration and multi-network
+    // exchange.  Maze/refinement feedback selects high-cost / pressured nets,
+    // groups them with nearby networks, invokes Stage-2/active-exchange
+    // candidate construction, solves a joint 0-1 assignment and atomically
+    // commits improving groups, followed by incremental strict maze repair on
+    // changed nets.  Only selected local groups are touched.
+    size_t fbExchangeGroupsCommitted = 0, fbExchangeNetsChanged = 0,
+           fbExchangeRepairAttempts = 0, fbExchangeRepairAccepted = 0,
+           fbExchangeActiveGroups = 0;
+    if (corouteActive && coroute.exchange_enabled &&
+        coroute.feedback_exchange_seconds > 0.0 && coroute.feedback_max_groups > 0 &&
+        graph->overflowSquared() <= 1e-20) {
+        const auto fbStart = Clock::now();
+        Deadline fbDeadline(coroute.feedback_exchange_seconds);
+        if (coroute.dynamic_prices) {
+            coroutePrices.update(*graph, coroute.price_eta, coroute.price_decay,
+                                 coroute.price_ceiling, coroute.price_saturation);
+            coroutePrices.apply(*graph);
+        }
+        struct RankedNet { double score; int net; XY cx; XY cy; };
+        std::vector<RankedNet> ranked;
+        for (int net : order) {
+            if (!state[net].prepared) continue;
+            const auto& p = state[net].prepared;
+            double score = p->cost() + 2.0 * double(p->vias()) +
+                           10.0 * double(p->hbtSites().size());
+            auto fbi = corouteFeedbackFailures.find(net);
+            if (fbi != corouteFeedbackFailures.end())
+                score += 50.0 * double(fbi->second);
+            if (corouteModelActive && coroute.learned_weight != 0.0 &&
+                corouteStageAnalysisReady) {
+                const auto features = coroute::extractNetFeatures(*graph, net, p,
+                    corouteStageSlack, corouteStageHbtWeight, &corouteStageAnalysis);
+                std::vector<std::vector<double>> hyperedges;
+                if (corouteModelHypergraph)
+                    hyperedges = coroute::extractHypergraphFeatures(*graph, net, p);
+                const auto p0 = Clock::now();
+                const double pred = coroute::scoreWithModel(corouteModel, features, hyperedges);
+                corouteModelSeconds += secondsSince(p0);
+                ++corouteModelCalls;
+                score += coroute.learned_weight * pred;
+            }
+            XY lo = graph->center(graph->terminals(net).front().front());
+            XY hi = lo;
+            for (const auto& group : graph->terminals(net))
+                for (const auto& pt : group) {
+                    const XY c = graph->center(pt);
+                    for (int a : {0, 1}) { lo[a] = std::min(lo[a], c[a]); hi[a] = std::max(hi[a], c[a]); }
+                }
+            ranked.push_back({score, net, lo, hi});
+        }
+        std::stable_sort(ranked.begin(), ranked.end(),
+            [](const RankedNet& a, const RankedNet& b) {
+                return a.score > b.score || (a.score == b.score && a.net < b.net);
+            });
+        const size_t poolLimit = std::min<size_t>(ranked.size(),
+            size_t(std::max(8, coroute.feedback_max_groups * 3)));
+        if (ranked.size() > poolLimit) ranked.resize(poolLimit);
+        auto boxDist = [](const RankedNet& a, const RankedNet& b) {
+            int64_t d = 0;
+            for (int axis = 0; axis < 2; ++axis) {
+                const int64_t alo = axis == 0 ? a.cx[0] : a.cx[1];
+                const int64_t ahi = axis == 0 ? a.cy[0] : a.cy[1];
+                const int64_t blo = axis == 0 ? b.cx[0] : b.cx[1];
+                const int64_t bhi = axis == 0 ? b.cy[0] : b.cy[1];
+                d += std::max<int64_t>({0, alo - bhi, blo - ahi});
+            }
+            return d;
+        };
+        std::vector<uint8_t> used(ranked.size(), 0);
+        std::vector<std::vector<int>> groups;
+        for (size_t i = 0; i < ranked.size() && groups.size() < size_t(coroute.feedback_max_groups); ++i) {
+            if (used[i]) continue;
+            std::vector<size_t> members{i};
+            used[i] = 1;
+            const size_t targetSize = std::min<size_t>(size_t(std::max(2, coroute.joint_max_group)),
+                                                       ranked.size());
+            while (members.size() < targetSize) {
+                size_t bestJ = ranked.size();
+                int64_t bestD = std::numeric_limits<int64_t>::max();
+                for (size_t j = 0; j < ranked.size(); ++j) {
+                    if (used[j]) continue;
+                    const int64_t d = boxDist(ranked[i], ranked[j]);
+                    if (d < bestD || (d == bestD && ranked[j].net < (bestJ < ranked.size() ? ranked[bestJ].net : INT_MAX))) {
+                        bestD = d;
+                        bestJ = j;
+                    }
+                }
+                if (bestJ >= ranked.size()) break;
+                // avoid forcing far-away unrelated nets into one group
+                if (!members.empty() && bestD > int64_t(graph->model.units) * 500) break;
+                used[bestJ] = 1;
+                members.push_back(bestJ);
+            }
+            if (members.size() < 2) continue;
+            std::vector<int> group;
+            for (size_t idx : members) group.push_back(ranked[idx].net);
+            groups.push_back(std::move(group));
+        }
+        for (const auto& group : groups) {
+            if (fbDeadline.expired()) break;
+            const auto fbGroupStart = Clock::now();
+            double currentCost = 0.0;
+            std::vector<PreparedRoute> oldPrepared;
+            std::vector<Route> oldRoutes;
+            bool valid = true;
+            for (int net : group) {
+                if (!state[net].prepared || !state[net].route) { valid = false; break; }
+                oldPrepared.push_back(state[net].prepared);
+                oldRoutes.push_back(*state[net].route);
+                currentCost += state[net].prepared->cost();
+            }
+            if (!valid) continue;
+            std::vector<std::vector<coroute::ExchangeCandidate>> adds;
+            coroute::ExchangeStats groupStats;
+            double groupScale = 1.0;
+            for (int gn : group) groupScale = std::max(groupScale, corouteNetBudgetScaleOf(gn));
+            Deadline groupLimit(fbDeadline, std::max(0.05,
+                coroute.exchange_net_seconds * 4.0 * groupScale));
+            coroute::generateActiveExchangeCandidates(*graph, group, oldRoutes, oldPrepared,
+                groupLimit, coroute.exchange_net_seconds, coroute, coroutePrices,
+                adds, groupStats, &corouteNetBudgetScale);
+            corouteExchangeStats.groups += groupStats.groups;
+            corouteExchangeStats.desires += groupStats.desires;
+            corouteExchangeStats.reverseCalls += groupStats.reverseCalls;
+            corouteExchangeStats.reverseCandidates += groupStats.reverseCandidates;
+            corouteExchangeStats.desireCandidates += groupStats.desireCandidates;
+            corouteExchangeStats.timeoutCount += groupStats.timeoutCount;
+            corouteExchangeStats.candidateBuilds += groupStats.candidateBuilds;
+            bool hasAdd = false;
+            for (const auto& list : adds) if (!list.empty()) hasAdd = true;
+            if (!hasAdd) continue;
+            std::vector<std::vector<PreparedRoute>> pools(group.size());
+            std::vector<std::vector<Route>> poolRoutes(group.size());
+            std::vector<std::vector<std::string>> poolSources(group.size());
+            std::vector<std::vector<bool>> poolDesire(group.size()), poolReverse(group.size());
+            std::vector<std::vector<std::vector<int>>> poolBlockers(group.size());
+            std::vector<std::vector<std::vector<Resource>>> poolContested(group.size());
+            for (size_t gi = 0; gi < group.size(); ++gi) {
+                pools[gi].push_back(oldPrepared[gi]);
+                poolRoutes[gi].push_back(oldRoutes[gi]);
+                poolSources[gi].push_back("current");
+                poolDesire[gi].push_back(false);
+                poolReverse[gi].push_back(false);
+                poolBlockers[gi].push_back({});
+                poolContested[gi].push_back({});
+                for (const auto& ec : adds[gi]) {
+                    // dedup exact resource demand
+                    bool dup = false;
+                    for (const auto& existing : pools[gi])
+                        if (existing->resources() == ec.prepared->resources()) { dup = true; break; }
+                    if (dup) continue;
+                    pools[gi].push_back(ec.prepared);
+                    poolRoutes[gi].push_back(ec.route);
+                    poolSources[gi].push_back(ec.method.empty() ? "exchange" : ec.method);
+                    poolDesire[gi].push_back(ec.desired);
+                    poolReverse[gi].push_back(ec.reverse);
+                    poolBlockers[gi].push_back(ec.blockers);
+                    poolContested[gi].push_back(ec.contested);
+                }
+            }
+            std::vector<coroute::AssignmentNet> assignNets(group.size());
+            for (size_t gi = 0; gi < group.size(); ++gi) {
+                assignNets[gi].id = group[gi];
+                for (size_t ci = 0; ci < pools[gi].size(); ++ci) {
+                    coroute::AssignmentCandidate c;
+                    c.id = int(ci);
+                    c.cost = pools[gi][ci]->cost();
+                    const auto& res = pools[gi][ci]->resources();
+                    c.demand.assign(res.begin(), res.end());
+                    assignNets[gi].candidates.push_back(std::move(c));
+                }
+            }
+            const auto& totalDemand = graph->demand();
+            std::set<Resource> resourceKeys;
+            std::map<Resource, double> oldGroupDemand;
+            for (const auto& p : oldPrepared) {
+                for (const auto& r : p->resources()) {
+                    resourceKeys.insert(r.first);
+                    oldGroupDemand[r.first] += r.second;
+                }
+            }
+            for (const auto& an : assignNets)
+                for (const auto& c : an.candidates)
+                    for (const auto& r : c.demand) resourceKeys.insert(r.first);
+            coroute::CapacityMap capacity;
+            for (Resource r : resourceKeys) {
+                double total = 0.0;
+                auto at = totalDemand.find(r);
+                if (at != totalDemand.end()) total = at->second;
+                const double external = std::max(0.0, total - oldGroupDemand[r]);
+                capacity[r] = std::max(0.0, graph->capacity(r) - external);
+            }
+            const auto solution = coroute::solveAssignmentExact(assignNets, capacity, 200000);
+            if (!solution.feasible || !(solution.objective + 1e-7 < currentCost)) continue;
+            std::vector<PreparedRoute> nextPrepared;
+            std::vector<Route> nextRoutes;
+            bool allFound = true;
+            int changed = 0;
+            for (size_t gi = 0; gi < group.size(); ++gi) {
+                const int ci = solution.chosen[gi];
+                if (ci < 0 || ci >= int(pools[gi].size())) { allFound = false; break; }
+                nextPrepared.push_back(pools[gi][size_t(ci)]);
+                nextRoutes.push_back(poolRoutes[gi][size_t(ci)]);
+                if (pools[gi][size_t(ci)] != oldPrepared[gi]) ++changed;
+            }
+            if (!allFound) continue;
+            {
+                // Repeat-state guard for feedback allocation: identical group
+                // resource allocation does not need another atomic commit.
+                std::vector<std::pair<Resource, double>> allocSig;
+                for (const auto& p : nextPrepared)
+                    for (const auto& r : p->resources()) allocSig.push_back(r);
+                std::sort(allocSig.begin(), allocSig.end());
+                std::vector<std::pair<Resource, double>> merged;
+                for (const auto& r : allocSig) {
+                    if (!merged.empty() && merged.back().first == r.first)
+                        merged.back().second += r.second;
+                    else merged.push_back(r);
+                }
+                if (!corouteFeedbackAllocSeen.insert(std::move(merged)).second) {
+                    ++corouteFeedbackRepeatedStates;
+                    continue;
+                }
+            }
+            bool committed = false;
+            try { committed = graph->replaceGroup(group, nextPrepared); }
+            catch (const std::exception&) { committed = false; }
+            if (!committed) continue;
+            for (size_t gi = 0; gi < group.size(); ++gi) {
+                const bool changedNet = nextPrepared[gi] != oldPrepared[gi];
+                state[group[gi]].route = std::make_shared<Route>(std::move(nextRoutes[gi]));
+                state[group[gi]].prepared = nextPrepared[gi];
+                if (changedNet) {
+                    state[group[gi]].method = "coroute_feedback_exchange";
+                    corouteAcceptedNets.insert(group[gi]);
+                }
+                state[group[gi]].reason.clear();
+                state[group[gi]].proxy = jdag::infinity;
+            }
+            ++fbExchangeGroupsCommitted;
+            ++corouteExchangeCommittedGroups;
+            fbExchangeNetsChanged += size_t(std::max(0, changed));
+            corouteExchangeCommittedNetsChanged += size_t(std::max(0, changed));
+            {
+                Json ev = Json::object();
+                ev["trigger"] = "stage4_feedback_exchange";
+                ev["old_cost"] = currentCost;
+                ev["new_cost"] = solution.objective;
+                ev["group_delta"] = currentCost - solution.objective;
+                ev["changed_nets"] = changed;
+                Json netsJson = Json::array();
+                Json blockersJson = Json::array();
+                Json contestedJson = Json::array();
+                bool activeExchange = false;
+                size_t desireUsed = 0, reverseUsed = 0;
+                for (size_t gi = 0; gi < group.size(); ++gi) {
+                    const int ci = solution.chosen[gi];
+                    if (ci < 0 || ci >= int(pools[gi].size())) continue;
+                    auto siteJson = [](const PreparedRoute& p) {
+                        std::vector<int> sites = p->hbtSites();
+                        std::sort(sites.begin(), sites.end());
+                        Json arr = Json::array();
+                        for (int s : sites) arr.push_back(s);
+                        return arr;
+                    };
+                    const auto& chosen = pools[gi][size_t(ci)];
+                    const bool isExchange = poolSources[gi][size_t(ci)] != "current";
+                    if (isExchange) activeExchange = true;
+                    if (poolDesire[gi][size_t(ci)]) ++desireUsed;
+                    if (poolReverse[gi][size_t(ci)]) ++reverseUsed;
+                    Json netEvent = Json::object();
+                    netEvent["net"] = group[gi];
+                    netEvent["name"] = globalNetName(group[gi]);
+                    netEvent["method"] = poolSources[gi][size_t(ci)];
+                    netEvent["exchange_desire"] = bool(poolDesire[gi][size_t(ci)]);
+                    netEvent["exchange_reverse"] = bool(poolReverse[gi][size_t(ci)]);
+                    netEvent["old_cost"] = oldPrepared[gi]->cost();
+                    netEvent["new_cost"] = chosen->cost();
+                    netEvent["old_wire_um"] = oldPrepared[gi]->wirelength();
+                    netEvent["new_wire_um"] = chosen->wirelength();
+                    netEvent["old_vias"] = oldPrepared[gi]->vias();
+                    netEvent["new_vias"] = chosen->vias();
+                    netEvent["old_hbt_sites"] = siteJson(oldPrepared[gi]);
+                    netEvent["new_hbt_sites"] = siteJson(chosen);
+                    netEvent["changed"] = chosen != oldPrepared[gi];
+                    netsJson.push_back(std::move(netEvent));
+                    for (int bn : poolBlockers[gi][size_t(ci)]) blockersJson.push_back(bn);
+                    size_t emit = 0;
+                    for (Resource r : poolContested[gi][size_t(ci)]) {
+                        if (emit++ >= 64) break;
+                        contestedJson.push_back(static_cast<uint64_t>(r));
+                    }
+                }
+                ev["active_exchange"] = activeExchange;
+                ev["exchange_desire_selected"] = desireUsed;
+                ev["exchange_reverse_selected"] = reverseUsed;
+                ev["nets"] = std::move(netsJson);
+                ev["blockers"] = std::move(blockersJson);
+                ev["contested_resources"] = std::move(contestedJson);
+                writeExchangeEvent(ev);
+                if (activeExchange) ++fbExchangeActiveGroups;
+                const double fbGroupSeconds = secondsSince(fbGroupStart);
+                const double fbGroupGain = std::max(0.0, currentCost - solution.objective);
+                for (size_t gi = 0; gi < group.size(); ++gi) {
+                    const int ci = solution.chosen[gi];
+                    if (ci < 0 || ci >= int(pools[gi].size())) continue;
+                    const auto& chosen = pools[gi][size_t(ci)];
+                    corouteRecordStage4Sample(group[gi], chosen, oldPrepared[gi]->cost(),
+                        chosen->cost(), true, false, "stage4_feedback_exchange",
+                        fbGroupSeconds, fbGroupGain);
+                }
+            }
+            // Incremental repair feedback on changed group nets: retry strict
+            // maze with updated dynamic prices; only improvements are accepted.
+            for (size_t gi = 0; gi < group.size(); ++gi) {
+                if (fbDeadline.expired()) break;
+                const int net = group[gi];
+                if (!state[net].prepared) continue;
+                if (nextPrepared[gi] == oldPrepared[gi]) continue;
+                ++fbExchangeRepairAttempts;
+                if (mazeAttempt(net, fbDeadline)) ++fbExchangeRepairAccepted;
+            }
+            saveBest();
+        }
+        corouteStage4FeedbackSeconds = secondsSince(fbStart);
+        report["coroute_stage4_feedback_seconds"] = corouteStage4FeedbackSeconds;
+        report["coroute_feedback_exchange_groups_committed"] = fbExchangeGroupsCommitted;
+        report["coroute_feedback_exchange_nets_changed"] = fbExchangeNetsChanged;
+        report["coroute_feedback_exchange_repair_attempts"] = fbExchangeRepairAttempts;
+        report["coroute_feedback_exchange_repair_accepted"] = fbExchangeRepairAccepted;
+        report["coroute_feedback_exchange_active_groups"] = fbExchangeActiveGroups;
+        report["coroute_feedback_repeat_states_skipped"] = corouteFeedbackRepeatedStates;
+        report["coroute_stage4_repeat_states_skipped"] =
+            corouteFstRepeatedStates + corouteFeedbackRepeatedStates +
+            report.value("reconnect_repeat_states_skipped", size_t(0));
+    }
+
+    // Final safety fallback: only runs if any net is still unrouted or any
+    // resource is still over capacity (normally zero work after Stage4).
+    if (corouteActive) {
+        bool incomplete = graph->overflowSquared() > 1e-20;
+        for (const auto& st : state) if (!st.prepared) { incomplete = true; break; }
+        if (incomplete) {
+            const auto finalStart = Clock::now();
+            graph->capacityPolicy(CapacityPolicy::JDAGFinalStrict);
+            graph->enableStage3CapacityCache();
+            graph->setDeferGridDemand(true);
+            const double legacyBudget = std::max(0.5,
+                cfg.value("jdag_repair_seconds", Json(30.0)).get<double>());
+            Deadline finalDeadline(legacyBudget);
+            for (int pass = 0; pass < 8 && !finalDeadline.expired(); ++pass) {
+                std::vector<int> work;
+                for (int net : order) if (!state[net].prepared) work.push_back(net);
+                for (int net : order)
+                    if (state[net].prepared && pressured(*graph, state[net]))
+                        work.push_back(net);
+                if (work.empty()) break;
+                bool changed = false;
+                for (int net : work) {
+                    if (finalDeadline.expired()) break;
+                    if (mazeAttempt(net, finalDeadline)) changed = true;
+                }
+                if (!changed) break;
+            }
+            graph->setDeferGridDemand(false);
+            graph->synchronizeGridDemand();
+            report["coroute_final_repair_seconds"] = secondsSince(finalStart);
+            saveBest();
+        }
+    }
+
     if (!best.empty()) {
         // Publish the best complete zero-overflow snapshot as one transaction.
         // If every committed route is already the same shared PreparedRoute
@@ -2841,8 +5555,28 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     report["hbt_capacity_overflow"] = hbtOverflow;
     report["via_capacity_violations"] = viaOverflow > 1e-12 ? 1 : 0;
     report["hbt_violations"] = hbtOverflow > 1e-12 ? 1 : 0;
-    report["hbt_conflict_count"] = 0;
-    report["illegal_hbt_count"] = 0;
+    size_t hbtConflictCount = 0, illegalHbtCount = 0;
+    {
+        std::map<int, std::set<int>> siteUsers;
+        for (int net = 0; net < int(state.size()); ++net) {
+            if (!state[net].route) continue;
+            std::set<int> userSites;
+            for (const auto& e : state[net].route->edges) {
+                if (e.type != GREdgeType::HBT) continue;
+                if (!graph->physicalEdge(net, e)) ++illegalHbtCount;
+                const auto siteIt = graph->sites.find(e.site);
+                if (siteIt == graph->sites.end() ||
+                    (siteIt->second.owner >= 0 && siteIt->second.owner != net))
+                    ++illegalHbtCount;
+                userSites.insert(e.site);
+            }
+            for (int site : userSites) siteUsers[site].insert(net);
+        }
+        for (const auto& item : siteUsers)
+            if (item.second.size() > 1) ++hbtConflictCount;
+    }
+    report["hbt_conflict_count"] = hbtConflictCount;
+    report["illegal_hbt_count"] = illegalHbtCount;
     report["max_overflow"] = maxOverflow;
     report["base_objective"] = quality.base;
     report["overflow_penalty"] = alphaO * quality.overflow;
@@ -3026,17 +5760,148 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     const double moduleSeconds = initializationSeconds + fluteSeconds + dagBuildSeconds +
         dpSeconds + traceSeconds + validationSeconds + commitSeconds + mazeSeconds;
     report["module_worker_seconds"] = moduleSeconds;
-    report["global_routing_seconds"] = threadCount > 1 ? routingWallSeconds : moduleSeconds;
+    if (corouteActive) {
+        const double subtreeSeconds = report.count("coroute_stage4_subtree_seconds")
+            ? report["coroute_stage4_subtree_seconds"].get<double>() : 0.0;
+        const double finalRepairSeconds = report.count("coroute_final_repair_seconds")
+            ? report["coroute_final_repair_seconds"].get<double>() : 0.0;
+        const double stage4Total = subtreeSeconds + corouteStage4CompletionSeconds +
+                                   corouteStage4FeedbackSeconds + finalRepairSeconds;
+        report["coroute_stage4_seconds"] = stage4Total;
+        report["coroute_stage4_feedback_seconds"] = corouteStage4FeedbackSeconds;
+        if (!report.count("coroute_final_repair_seconds"))
+            report["coroute_final_repair_seconds"] = 0.0;
+        if (!report.count("coroute_feedback_exchange_groups_committed")) {
+            report["coroute_feedback_exchange_groups_committed"] = 0;
+            report["coroute_feedback_exchange_nets_changed"] = 0;
+            report["coroute_feedback_exchange_repair_attempts"] = 0;
+            report["coroute_feedback_exchange_repair_accepted"] = 0;
+            report["coroute_feedback_exchange_active_groups"] = 0;
+        }
+        report["global_routing_seconds"] = routingWallSeconds;
+        report["coroute_total_seconds"] = corouteInitialRouteSeconds +
+            corouteStage1PrepSeconds + corouteStage2Seconds + corouteStage3Seconds +
+            stage4Total;
+        report["coroute_dynamic_price_updates"] = coroutePrices.updates;
+        report["coroute_dynamic_priced_resources"] = coroutePrices.pricedResources;
+        report["coroute_dynamic_price_max"] = coroutePrices.maxPrice;
+        report["coroute_dynamic_scan_seconds"] = coroutePrices.lastUpdateSeconds;
+        report["coroute_exchange_committed_groups"] = corouteExchangeCommittedGroups;
+        report["coroute_exchange_committed_nets_changed"] =
+            corouteExchangeCommittedNetsChanged;
+        report["coroute_exchange_desires_total"] = corouteExchangeStats.desires;
+        report["coroute_exchange_reverse_calls_total"] = corouteExchangeStats.reverseCalls;
+        report["coroute_exchange_reverse_candidates_total"] = corouteExchangeStats.reverseCandidates;
+        report["coroute_exchange_candidate_builds_total"] = corouteExchangeStats.candidateBuilds;
+        report["timing_scope"] =
+            "F2F-CoRoute collaborative router: routing_total_seconds/routing_wall_seconds "
+            "and global_routing_seconds are the same wall time from router entry through "
+            "the final commit, excluding guide output and input import; coroute_total_seconds "
+            "sums the explicit initial-route, Stage-1 prep, Stage-2, Stage-3 and Stage-4 "
+            "(completion/polish, subtree/reconnect, feedback exchange and final repair) walls";
+    } else {
+        report["global_routing_seconds"] = threadCount > 1 ? routingWallSeconds : moduleSeconds;
+        report["timing_scope"] = threadCount > 1
+            ? "global_routing_seconds is wall time from router entry through the final commit; "
+              "module_worker_seconds sums per-worker candidate time and may exceed wall time"
+            : "global_routing_seconds sums flat module timers; walls of phases measured "
+              "separately (local pattern pass, pre-Stage-3 fallback) and ordering overhead "
+              "are not included; routing_total_seconds is wall time from router entry "
+              "through the final commit, excluding guide output and input import";
+    }
     report["routing_total_seconds"] = routingWallSeconds;
     report["routing_wall_seconds"] = routingWallSeconds;
     report["process_wall_seconds"] = processWall;
-    report["timing_scope"] = threadCount > 1
-        ? "global_routing_seconds is wall time from router entry through the final commit; "
-          "module_worker_seconds sums per-worker candidate time and may exceed wall time"
-        : "global_routing_seconds sums flat module timers; walls of phases measured "
-          "separately (local pattern pass, pre-Stage-3 fallback) and ordering overhead "
-          "are not included; routing_total_seconds is wall time from router entry "
-          "through the final commit, excluding guide output and input import";
+    if (!report.count("coroute_stage4_subtree_seconds")) report["coroute_stage4_subtree_seconds"] = 0.0;
+    {
+        size_t finalDual = 0, finalBorrow = 0, finalJoint = 0, finalFst = 0, finalReconnect = 0;
+        size_t finalFeedbackExchange = 0;
+        size_t finalLocalPattern = 0, finalJointDp = 0, finalMaze = 0, finalFallback = 0;
+        for (const auto& st : state) {
+            if (st.method == "coroute_dual_forest") ++finalDual;
+            else if (st.method == "coroute_die_borrow") ++finalBorrow;
+            else if (st.method == "coroute_joint_assignment") ++finalJoint;
+            else if (st.method == "coroute_incremental_reconnect") ++finalReconnect;
+            else if (st.method == "coroute_feedback_exchange") ++finalFeedbackExchange;
+            else if (st.method == "flute_steiner_refine") ++finalFst;
+            else if (st.method == "local_pattern") ++finalLocalPattern;
+            else if (st.method == "joint_DP_stage1" || st.method == "joint_DP_stage2" ||
+                     st.method == "joint_DP_hbt_local" || st.method == "joint_DP_hbt_adaptive" ||
+                     st.method == "joint_DP_hbt_probe") ++finalJointDp;
+            else if (st.method == "sparse_maze") ++finalMaze;
+            else if (!st.method.empty()) ++finalFallback;
+        }
+        Json methods = Json::object();
+        methods["local_pattern"] = finalLocalPattern;
+        methods["joint_DP"] = finalJointDp;
+        methods["sparse_maze"] = finalMaze;
+        methods["coroute_dual_forest"] = finalDual;
+        methods["coroute_die_borrow"] = finalBorrow;
+        methods["coroute_joint_assignment"] = finalJoint;
+        methods["flute_steiner_refine"] = finalFst;
+        methods["coroute_incremental_reconnect"] = finalReconnect;
+        methods["coroute_feedback_exchange"] = finalFeedbackExchange;
+        methods["fallback_or_other"] = finalFallback;
+        report["coroute_final_methods"] = methods;
+        auto statSize = [](const Json& j, const char* key) -> size_t {
+            if (!j.count(key)) return 0;
+            const auto& v = j[key];
+            if (v.is_number_unsigned()) return v.get<size_t>();
+            if (v.is_number_integer()) return size_t(std::max<long long>(0, v.get<long long>()));
+            if (v.is_number_float()) return size_t(std::max(0.0, v.get<double>()));
+            return 0;
+        };
+        const size_t finalCoroute = finalDual + finalBorrow + finalJoint;
+        size_t retainedTracked = 0;
+        for (int net : corouteAcceptedNets) {
+            if (net < 0 || net >= int(state.size())) continue;
+            const std::string& m = state[size_t(net)].method;
+            if (m == "coroute_dual_forest" || m == "coroute_die_borrow" ||
+                m == "coroute_joint_assignment" || m == "coroute_incremental_reconnect" ||
+                m == "coroute_feedback_exchange" || m == "flute_steiner_refine")
+                ++retainedTracked;
+        }
+        report["coroute_accepted_unique_nets"] = corouteAcceptedNets.size();
+        report["coroute_retained_unique_nets"] = retainedTracked;
+        report["final_topology_retention_rate"] = corouteAcceptedNets.empty() ? 0.0
+            : std::min(1.0, double(retainedTracked) / double(corouteAcceptedNets.size()));
+        report["final_coroute_method_share"] = state.empty() ? 0.0
+            : double(finalCoroute + finalFst + finalReconnect + finalFeedbackExchange) /
+              double(state.size());
+        report["fst_final_net_count"] = finalFst;
+        report["die_borrow_net_count"] = finalBorrow;
+        report["die_borrow_accepted_count"] = statSize(corouteStage2Stats, "die_borrow_accepted");
+        report["high_order_hbt_migration_count"] = statSize(corouteStage2Stats, "high_order_accepted");
+        report["multi_net_exchange_count"] = statSize(report["coroute_stage3"], "multi_net_exchanges");
+        report["topology_candidates_generated"] =
+            statSize(corouteStage2Stats, "candidates_generated") +
+            statSize(corouteStage3Stats, "group_view_candidates");
+        report["rank_compression_input_states"] = statSize(corouteStage2Stats, "rank_compression_input_states");
+        report["rank_compression_kept_states"] = statSize(corouteStage2Stats, "rank_compression_kept_states");
+        report["rank_compression_dropped_states"] = statSize(corouteStage2Stats, "rank_compression_dropped_states");
+        report["safe_pruning_count"] = statSize(corouteStage3Stats, "pruned_candidates");
+        report["dual_pricing_calls"] = statSize(corouteStage3Stats, "dual_calls");
+        report["fst_maze_expansions"] = report.count("fst_maze_expansions")
+            ? report["fst_maze_expansions"].get<size_t>() : 0;
+        report["cold_start_maze_expansions"] = mazeExpansions;
+        report["total_maze_expansions"] = mazeExpansions +
+            statSize(corouteStage2Stats, "maze_expansions") +
+            statSize(corouteStage3Stats, "maze_expansions") +
+            report["fst_maze_expansions"].get<size_t>() +
+            report.value("reconnect_maze_expansions", size_t(0));
+        report["coroute_feedback_events"] =
+            statSize(corouteStage2Stats, "feedback_failure_events") +
+            report.value("reconnect_feedback_retries", size_t(0));
+        report["ml_inference_calls"] = corouteModelCalls;
+        report["ml_inference_seconds"] = corouteModelSeconds;
+        if (corouteStage2Stats.count("candidates_generated")) {
+            const size_t cands = corouteStage2Stats["candidates_generated"].get<size_t>();
+            const size_t accepted = corouteStage2Stats["accepted"].get<size_t>();
+            report["candidate_accept_rate"] = cands ? double(accepted) / double(cands) : 0.0;
+        } else {
+            report["candidate_accept_rate"] = 0.0;
+        }
+    }
     for (const auto& stage : report["stages"])
         report["stage" + std::to_string(stage["stage"].get<int>()) + "_seconds"] = stage["seconds"];
     rusage usage{};

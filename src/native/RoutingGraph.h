@@ -242,18 +242,26 @@ public:
         if(edge.type==GREdgeType::WIRE) {
             const Resource id=resourceId(edge);
             if(!add(id,1.,capacityFast(id))) return inf;
+            if(!activeSearchPrices().empty()) value+=extraPrice(id,1.);
             return value;
         }
         const Resource viaId=resourceId(edge);
         if(!add(viaId,1.,capacityFast(viaId))) return inf;
+        if(!activeSearchPrices().empty()) value+=extraPrice(viaId,1.);
         for(auto p:{edge.a,edge.b}) {
             const auto footprint=landingFootprint(p);
             if(!footprint.low && !footprint.high) return inf;
             if(footprint.demand<=0) continue;
-            if(footprint.high && !add(pointId(p),footprint.demand,capacityFast(pointId(p)))) return inf;
+            if(footprint.high) {
+                const Resource pid=pointId(p);
+                if(!add(pid,footprint.demand,capacityFast(pid))) return inf;
+                if(!activeSearchPrices().empty()) value+=extraPrice(pid,footprint.demand);
+            }
             if(footprint.low) {
                 --p[model.dies[p.dieIdx]->grid.getLayerDirection(p.layerIdx)];
-                if(!add(pointId(p),footprint.demand,capacityFast(pointId(p)))) return inf;
+                const Resource pid=pointId(p);
+                if(!add(pid,footprint.demand,capacityFast(pid))) return inf;
+                if(!activeSearchPrices().empty()) value+=extraPrice(pid,footprint.demand);
             }
         }
         return value;
@@ -289,18 +297,26 @@ public:
         if(edge.type==GREdgeType::WIRE) {
             const Resource id=resourceId(edge);
             if(!add(id,1.,capacityFast(id))) return inf;
+            if(!activeSearchPrices().empty()) value+=extraPrice(id,1.);
             return value;
         }
         const Resource viaId=resourceId(edge);
         if(!add(viaId,1.,capacityFast(viaId))) return inf;
+        if(!activeSearchPrices().empty()) value+=extraPrice(viaId,1.);
         for(auto p:{edge.a,edge.b}) {
             const auto footprint=landingFootprint(p);
             if(!footprint.low && !footprint.high) return inf;
             if(footprint.demand<=0) continue;
-            if(footprint.high && !add(pointId(p),footprint.demand,capacityFast(pointId(p)))) return inf;
+            if(footprint.high) {
+                const Resource pid=pointId(p);
+                if(!add(pid,footprint.demand,capacityFast(pid))) return inf;
+                if(!activeSearchPrices().empty()) value+=extraPrice(pid,footprint.demand);
+            }
             if(footprint.low) {
                 --p[model.dies[p.dieIdx]->grid.getLayerDirection(p.layerIdx)];
-                if(!add(pointId(p),footprint.demand,capacityFast(pointId(p)))) return inf;
+                const Resource pid=pointId(p);
+                if(!add(pid,footprint.demand,capacityFast(pid))) return inf;
+                if(!activeSearchPrices().empty()) value+=extraPrice(pid,footprint.demand);
             }
         }
         return value;
@@ -366,8 +382,45 @@ public:
     uint64_t hbtRejectOccupied() const {return hbtOccupied.load(std::memory_order_relaxed);}
     uint64_t hbtRejectSpacing() const {return hbtSpacing.load(std::memory_order_relaxed);}
     std::vector<int> spacingNeighbors(int site) const;
+    // Base dynamic prices are shared by all threads (updated by
+    // DynamicPriceState::apply between stages).  A per-thread override lets
+    // parallel non-conflicting group searches apply exchange penalties without
+    // disturbing other workers or the main pipeline; the override falls back
+    // to the shared base price when absent.
+    struct ThreadPriceState {
+        const RoutingGraph* graph = nullptr;
+        const Occupancy* price = nullptr;
+    };
+    static std::unordered_map<const RoutingGraph*, Occupancy>& threadPriceOverrides() {
+        static thread_local std::unordered_map<const RoutingGraph*, Occupancy> overrides;
+        return overrides;
+    }
+    static ThreadPriceState& threadPriceState() {
+        static thread_local ThreadPriceState state;
+        return state;
+    }
     void searchPrices(Occupancy prices) {dynamicPrice=std::move(prices);}
-    const Occupancy& searchPrices() const {return dynamicPrice;}
+    void setThreadSearchPrices(Occupancy prices) const {
+        auto& overrides = threadPriceOverrides();
+        auto& slot = overrides[this];
+        slot = std::move(prices);
+        auto& state = threadPriceState();
+        state.graph = this;
+        state.price = &slot;
+    }
+    void clearThreadSearchPrices() const {
+        auto& state = threadPriceState();
+        if (state.graph == this) { state.graph = nullptr; state.price = nullptr; }
+        threadPriceOverrides().erase(this);
+    }
+    const Occupancy& activeSearchPrices() const {
+        const auto& state = threadPriceState();
+        if (state.graph == this && state.price) return *state.price;
+        return dynamicPrice;
+    }
+    const Occupancy& searchPrices() const {
+        return activeSearchPrices();
+    }
     void restoreCheckpointDemand(const Occupancy& recorded);
     void priceBlockedRequests(const std::map<Resource,unsigned>&,double step,double decay,double ceiling);
     const std::vector<std::vector<GRPoint>>& terminals(int net) const {return access.at(net);}

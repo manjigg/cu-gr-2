@@ -149,5 +149,14 @@ if(CUGR_NATIVE_3D)
         target_include_directories(paper4_dp_microbench PRIVATE ${PATH_CUGR})
         add_test(NAME paper4_dp_microbench
             COMMAND paper4_dp_microbench ${CMAKE_BINARY_DIR}/paper4_dp_microbench.csv)
+        add_executable(coroute_math_test
+            ../tests/coroute/coroute_math_test.cpp
+            native/CorouteMath.cpp)
+        target_include_directories(coroute_math_test PRIVATE ${PATH_CUGR})
+        add_test(NAME coroute_math_test COMMAND coroute_math_test)
+        add_executable(coroute_train
+            ../tests/coroute/coroute_train.cpp
+            native/CorouteMath.cpp)
+        target_include_directories(coroute_train PRIVATE ${PATH_CUGR})
     endif()
 endif()

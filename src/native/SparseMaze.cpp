@@ -216,7 +216,8 @@ public:
     }
 };
 }
-bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) const {
+void SparseMaze::setBaseTree(const Route* base) { baseTree=base; }
+bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded,int expansionLevel) const {
     // Line membership and the connected set are sorted vectors / generation
     // flags rather than node-allocating std::sets.  Only membership is used,
     // so the search result is unchanged.
@@ -226,11 +227,20 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         lines[p.dieIdx][0].push_back(p.x);
         lines[p.dieIdx][1].push_back(p.y);
     };
-    const auto& pins=graph.terminals(net);
+    const auto& pins=terminalsOverride ? *terminalsOverride : graph.terminals(net);
     bool cross=false;
     for(const auto& pin:pins) for(auto p:pin) {
         mark(p);
         cross|=p.dieIdx!=tree.root.dieIdx;
+    }
+    if(!tree.edges.empty()) {
+        // Reused base tree vertices are already part of the connected set;
+        // any cross-die edge/off-root vertex makes HBT edges relevant.
+        for(const auto& e:tree.edges) {
+            mark(e.a); mark(e.b);
+            if(e.type==GREdgeType::HBT) cross=true;
+            if(e.a.dieIdx!=tree.root.dieIdx || e.b.dieIdx!=tree.root.dieIdx) cross=true;
+        }
     }
     for(int d=0;d<2;++d) for(int a=0;a<2;++a) {
         int size=graph.model.dies[d]->grid.getSize(a);
@@ -417,17 +427,61 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
     Demand treeDemand;
     std::vector<int> chosenSites;
     XY treeLow=graph.center(tree.root),treeHigh=treeLow;
+    if(!tree.edges.empty()) {
+        // Local path reuse: every base-tree vertex becomes a zero-cost source
+        // and the base edges' real resource demand is loaded once into the
+        // cumulative demand map; A* only adds the new connecting path.
+        treeDemand=graph.resources(tree.edges);
+        chosenSites.clear();
+        for(const auto& e:tree.edges) {
+            if(e.type==GREdgeType::HBT) chosenSites.push_back(e.site);
+            for(auto p:{e.a,e.b}) if(addConnected(p)) indexVertex(p);
+        }
+        std::sort(chosenSites.begin(),chosenSites.end());
+        chosenSites.erase(std::unique(chosenSites.begin(),chosenSites.end()),chosenSites.end());
+        for(int i=0;i<int(indexPoints.size());++i) {
+            const auto& c=indexCenters[i];
+            for(unsigned axis:{0,1}) {
+                treeLow[axis]=std::min(treeLow[axis],c[axis]);
+                treeHigh[axis]=std::max(treeHigh[axis],c[axis]);
+            }
+        }
+        if(effort) effort->reusedBaseEdges+=tree.edges.size();
+    }
     const bool astarActive=!(graph.jdagMode() &&
         !graph.model.config.value("jdag_maze_astar",false));
     const bool strictStage3=graph.capacityPolicy()==CapacityPolicy::JDAGFinalStrict;
     const bool profileActive=Profile::current()!=nullptr;
     const double bondDistancePrice=graph.minimumCostPerBondDbu();
     const int die0Layers=int(graph.model.dies[0]->grid.getNumLayers());
-    const int64_t mazeMargin=int64_t(graph.model.units)*12;
+    const int64_t mazeMargin=int64_t(graph.model.units)*12*(int64_t(1)<<std::min(4,std::max(0,expansionLevel)));
     thread_local std::vector<GRPoint> targets;
     // Pins selected for this multi-target phase; the A* keeps growing the
     // tree until all of them are connected.
     thread_local std::vector<int> multiTargetPins;
+    int64_t searchLow[2]={INT64_MAX,INT64_MAX},searchHigh[2]={INT64_MIN,INT64_MIN};
+    bool searchedAny=false;
+    auto noteFailureRegion=[&](const GRPoint& p) {
+        if(!effort || !bounded) return;
+        const auto xy=graph.center(p);
+        for(unsigned a:{0,1}) {
+            searchLow[a]=std::min(searchLow[a],xy[a]);
+            searchHigh[a]=std::max(searchHigh[a],xy[a]);
+        }
+        searchedAny=true;
+    };
+    auto pushFailureBounds=[&]() {
+        if(!effort || !bounded || !searchedAny) return;
+        if(!effort->haveFailBounds) {
+            for(int a:{0,1}) {effort->failLow[a]=searchLow[a];effort->failHigh[a]=searchHigh[a];}
+            effort->haveFailBounds=true;
+        } else {
+            for(int a:{0,1}) {
+                effort->failLow[a]=std::min(effort->failLow[a],searchLow[a]);
+                effort->failHigh[a]=std::max(effort->failHigh[a],searchHigh[a]);
+            }
+        }
+    };
     while(true) {
         time.check();
         const auto sectionStart=std::chrono::steady_clock::now();
@@ -483,7 +537,17 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
             giantScanned=indexPoints.size();
             if(bestPin>=0) {nextPin=&pins[bestPin];nearestL1=bestL1;usedGpu=true;}
         }
-        if(usedGpu) {
+        if(prescribedOrder) {
+            // FLUTE-skeleton guided order: connect the next prescribed target
+            // group from the whole current tree.
+            for(int pi=0;pi<int(pins.size());++pi) {
+                const auto& pin=pins[pi];
+                if(std::any_of(pin.begin(),pin.end(),isConnected)) continue;
+                targets.insert(targets.end(),pin.begin(),pin.end());
+                nearestL1=0;
+                break;
+            }
+        } else if(usedGpu) {
             targets.insert(targets.end(),nextPin->begin(),nextPin->end());
         } else if(queued) {
             while(!pendingPins.empty() &&
@@ -610,7 +674,11 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
             }
             if(accessible) break;
         }
-        if(!accessible) return false;
+        if(!accessible) {
+            for(const auto& t:targets) noteFailureRegion(t);
+            pushFailureBounds();
+            return false;
+        }
         XY lo=graph.center(*targets.begin()),hi=lo;
         const int nLayers=graph.model.dies[0]->grid.getNumLayers()+graph.model.dies[1]->grid.getNumLayers();
         std::vector<double> layerBound(nLayers,std::numeric_limits<double>::infinity());
@@ -633,13 +701,19 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         };
         auto remaining=[&](GRPoint p) { return remainingXY(p,graph.center(p)); };
         int64_t insideLow[2],insideHigh[2];
+        const bool useFailBounds=bounded && expansionLevel>0 && effort && effort->haveFailBounds;
         auto refreshInsideBounds=[&]() {
             for(unsigned a:{0,1}) {
                 insideLow[a]=std::min(lo[a],treeLow[a])-mazeMargin;
                 insideHigh[a]=std::max(hi[a],treeHigh[a])+mazeMargin;
+                if(useFailBounds) {
+                    insideLow[a]=std::min(insideLow[a],effort->failLow[a]-mazeMargin);
+                    insideHigh[a]=std::max(insideHigh[a],effort->failHigh[a]+mazeMargin);
+                }
             }
         };
         refreshInsideBounds();
+        if(useFailBounds) ++effort->failureBoundsUsed;
         auto insideXY=[&](const XY& xy) {
             if(!bounded) return true;
             return xy[0]>=insideLow[0] && xy[0]<=insideHigh[0] &&
@@ -738,6 +812,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
             const auto u=unpackPoint(current.point);
             const auto from=-current.negG;
             if(from!=workspace.distance(graph.nodeId(u))) continue;
+            if(effort && bounded && (deadlineChecks & 63u)==1u) noteFailureRegion(u);
             if(isTarget(u)) {
                 Edges path;
                 GRPoint v=u;
@@ -858,7 +933,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded) c
         }
         mazeSections.search+=elapsed(seedEnd,std::chrono::steady_clock::now());
         if(restart) continue;
-        if(!reached) return false;
+        if(!reached) {pushFailureBounds(); return false;}
     }
     // In cached (JDAG) mode every accepted path segment was already checked
     // incrementally by extendPath against the same cumulative treeDemand and
@@ -984,17 +1059,116 @@ bool exportMazeTask(const RoutingGraph& graph,int net,const ResourceReadView* vi
 Routes SparseMaze::seed(int stride,bool allowDieDetour) const {
     Measured measured(Timing::Maze);
     if(stride<1) throw std::invalid_argument("Sparse pitch must be positive");
-    const auto& pins=graph.terminals(net);
+    const auto& pins=terminalsOverride ? *terminalsOverride : graph.terminals(net);
     if(pins.empty()) throw std::invalid_argument("Empty net");
     const auto& cfg=graph.model.config;
     const bool window=(graph.jdagMode() || cfg.value("routing_mode",std::string("exact"))=="fast") && cfg.value("enable_bounded_maze",true);
+    // Multi-access cooperative root selection: a terminal owns several legal
+    // access points; historical code returned on the first successful root.
+    bool bestAccess=cfg.value("jdag_seed_best_access",false);
+    int bestAccessMax=std::max(1,cfg.value(
+        "jdag_seed_best_access_max",Json(8)).get<int>());
+    int bestAccessMaxPins=std::max(1,cfg.value(
+        "jdag_seed_best_access_max_pins",Json(1<<30)).get<int>());
+    if(cfg.count("coroute") && cfg.at("coroute").is_object()) {
+        const auto& co=cfg.at("coroute");
+        if(co.value("enabled",false) && co.value("landing_access",false))
+            bestAccess=true;
+        bestAccessMax=std::max(1,co.value("max_access",Json(bestAccessMax)).get<int>());
+        bestAccessMaxPins=std::max(1,co.value("max_access_pins",Json(bestAccessMaxPins)).get<int>());
+    }
+    if(int(pins.size())>bestAccessMaxPins) bestAccess=false;
+    const bool hasBase=baseTree && !baseTree->edges.empty();
+    if(hasBase && effort) ++effort->baseTreeCalls;
+    const bool swapTwoPinSource = !hasBase && bestAccess && pins.size()==2 && pins[1].size()<pins[0].size();
+    const auto& seedSources = swapTwoPinSource ? pins[1] : pins.front();
     while(true) {
-        for(auto source:pins.front()) {
-            Route tree{source,{}};
-            if(window && grow(tree,stride,allowDieDetour,true)) return {std::move(tree)};
-            tree={source,{}};
-            if(grow(tree,stride,allowDieDetour,false)) return {std::move(tree)};
+        Route best{GRPoint(0,0,0,0),{}};
+        double bestCost=std::numeric_limits<double>::infinity();
+        double bestWire=std::numeric_limits<double>::infinity();
+        bool haveBest=false;
+        int tried=0;
+        // Deterministic source order for multi-access selection.  The lower
+        // bound is the same admissible XY+layer bound used by the A* search;
+        // a source whose lower bound is not below the best complete tree can
+        // never improve the unified cost and is skipped.
+        std::vector<std::pair<double,GRPoint>> orderedSources;
+        if(bestAccess) {
+            auto sourceBound=[&](GRPoint p) {
+                XY pc=graph.center(p);
+                XY lo{{INT64_MAX,INT64_MAX}},hi{{INT64_MIN,INT64_MIN}};
+                double layer=std::numeric_limits<double>::infinity();
+                bool any=false;
+                for(size_t pi=0;pi<pins.size();++pi) {
+                    if(pins.size()==2 ? (swapTwoPinSource ? pi==1 : pi==0) : pi==0) continue;
+                    for(const auto& q:pins[pi]) {
+                    any=true;
+                    const XY qc=graph.center(q);
+                    for(int a:{0,1}) {lo[a]=std::min(lo[a],qc[a]);hi[a]=std::max(hi[a],qc[a]);}
+                    layer=std::min(layer,graph.layerDistance(
+                        graph.stateIndex(p),graph.stateIndex(q)));
+                    }
+                }
+                if(!any) return 0.0;
+                int64_t dist=0;
+                for(int a:{0,1}) dist+=std::max<int64_t>({0,lo[a]-pc[a],pc[a]-hi[a]});
+                if(!std::isfinite(layer)) layer=0.0;
+                return double(dist)*graph.minimumCostPerBondDbu()+layer;
+            };
+            for(const auto& source:seedSources)
+                orderedSources.emplace_back(sourceBound(source),source);
+            std::stable_sort(orderedSources.begin(),orderedSources.end(),
+                [](const auto& a,const auto& b){return a.first<b.first;});
         }
+        const int sourceCount=hasBase?1:(bestAccess?int(orderedSources.size()):int(seedSources.size()));
+        for(int si=0;si<sourceCount;++si) {
+            if(!hasBase && bestAccess && tried>=bestAccessMax) break;
+            if(!hasBase && bestAccess && haveBest && orderedSources[size_t(si)].first>=bestCost-1e-9) break;
+            const GRPoint source=hasBase?baseTree->root:
+                (bestAccess?orderedSources[size_t(si)].second:seedSources[size_t(si)]);
+            ++tried;
+            Route tree = hasBase ? *baseTree : Route{source,{}};
+            bool ok=false;
+            if(window) {
+                int expandLevels=0;
+                if(cfg.count("coroute") && cfg.at("coroute").is_object()) {
+                    const auto& co=cfg.at("coroute");
+                    if(co.value("enabled",false) && co.value("failure_expansion",true))
+                        expandLevels=std::max(0,co.value("failure_expansion_levels",Json(2)).get<int>());
+                    else if(co.value("enabled",false)) expandLevels=0;
+                }
+                expandLevels=std::min(expandLevels,4);
+                for(int level=0;level<=expandLevels;++level) {
+                    if(effort) ++effort->windowAttempts;
+                    if(grow(tree,stride,allowDieDetour,true,level)) {
+                        ok=true;
+                        if(level>0 && effort) ++effort->windowExpansions;
+                        break;
+                    }
+                    tree = hasBase ? *baseTree : Route{source,{}};
+                }
+            }
+            if(!ok) {
+                tree = hasBase ? *baseTree : Route{source,{}};
+                if(effort) ++effort->unboundedFallbacks;
+                ok=grow(tree,stride,allowDieDetour,false,0);
+            }
+            if(!ok) continue;
+            if(hasBase || !bestAccess) return {std::move(tree)};
+            const double cost=graph.cost(tree.edges);
+            double wire=0.;
+            for(const auto& e:tree.edges)
+                if(e.type==GREdgeType::WIRE) wire+=graph.wireUm(e);
+            if(!haveBest || cost+1e-9<bestCost ||
+               (std::abs(cost-bestCost)<=1e-9 && wire<bestWire-1e-9)) {
+                haveBest=true;
+                bestCost=cost;
+                bestWire=wire;
+                best=std::move(tree);
+            }
+            if(bestCost<=1e-12) break;
+        }
+        if(haveBest) return {std::move(best)};
         if(stride==1) {Profile::count(Event::MazeFailed);return {};}
         Profile::retry();
         Profile::count(Event::MazeRetries);

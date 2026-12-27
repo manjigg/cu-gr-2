@@ -30,9 +30,13 @@ GridGraph::GridGraph(const Design& design, const Parameters& params): libDBU(des
     
     unit_length_wire_cost = design.getUnitLengthWireCost();
     unit_via_cost = design.getUnitViaCost();
+    original_unit_length_wire_cost = unit_length_wire_cost;
+    original_unit_via_cost = unit_via_cost;
     unit_length_short_costs.resize(nLayers);
+    original_unit_length_short_costs.resize(nLayers);
     for (int layerIndex = 0; layerIndex < nLayers; layerIndex++) {
         unit_length_short_costs[layerIndex] = design.getUnitLengthShortCost(layerIndex);
+        original_unit_length_short_costs[layerIndex] = unit_length_short_costs[layerIndex];
     }
     
     // Init grid graph edges
