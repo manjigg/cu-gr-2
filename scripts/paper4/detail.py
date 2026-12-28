@@ -125,6 +125,46 @@ def derive(original, components, cuts, half):
     return text, physical
 
 
+def filter_single_endpoint_guides(guide_path, components, out_path):
+    """Drop guide blocks for local nets with fewer than two endpoints.
+
+    Place-LoL synthesized netlists contain dangling cell outputs that are
+    legal one-terminal local nets. TritonRoute raises DRT-0222 if such a net
+    carries a guide block; nets with no guide are skipped by the detailed
+    router. Kept guide blocks are copied byte-for-byte.
+    """
+    single = {c['name'] for c in components
+              if len(c.get('pins', [])) + len(c.get('landings', [])) < 2}
+    stats = {'single_endpoint_nets': len(single), 'dropped_guide_blocks': 0,
+             'filtered': False}
+    if not single:
+        stats['guide_path'] = str(guide_path)
+        return guide_path, stats
+    lines = guide_path.read_bytes().splitlines(keepends=True)
+    out, dropped = [], set()
+    i = 0
+    while i < len(lines):
+        if not lines[i].strip():
+            out.append(lines[i]); i += 1; continue
+        name = lines[i].rstrip(b'\r\n').decode('utf-8')
+        if i + 1 >= len(lines) or lines[i + 1].rstrip(b'\r\n') != b'(':
+            raise ValueError(f'Malformed guide block at {guide_path}: {name}')
+        j = i + 2
+        while j < len(lines) and lines[j].rstrip(b'\r\n') != b')':
+            j += 1
+        if j >= len(lines):
+            raise ValueError(f'Unterminated guide block at {guide_path}: {name}')
+        if name in single:
+            dropped.add(name)
+        else:
+            out.extend(lines[i:j + 1])
+        i = j + 1
+    out_path.write_bytes(b''.join(out))
+    stats.update({'filtered': True, 'dropped_guide_blocks': len(dropped),
+                  'guide_path': str(out_path)})
+    return out_path, stats
+
+
 TCL = '''if {[catch {
     read_lef $::env(CUGR_LEF)
     read_def $::env(CUGR_DEF)
@@ -215,13 +255,15 @@ def main():
         job = output/side
         job.mkdir()
         (job/'placed.def').write_text(text)
+        guide_path, guide_filter = filter_single_endpoint_guides(
+            gr/(side+'.guide'), selected, job/'filtered.guide')
         (job/'physical_ports.json').write_text(json.dumps([dict(net=n,site=s,component=v[0],port=v[1],
             layer=v[2],x=v[3],y=v[4]) for (n,s),v in pins.items()], indent=2))
         (job/'route.tcl').write_text(TCL.replace('__OR_SEED__',str(args.or_seed))
                                      .replace('__DRT_EXTRA__',args.drt_extra))
         layers = re.findall(r'^LAYER (\S+)\s+TYPE ROUTING', lef.read_text(), re.M)
         env = dict(os.environ, CUGR_THREADS=str(args.threads), CUGR_LEF=str(lef), CUGR_DEF=str(job/'placed.def'),
-                   CUGR_GUIDE=str(gr/(side+'.guide')), CUGR_LAYERS=layers[0]+'-'+layers[-1])
+                   CUGR_GUIDE=str(guide_path), CUGR_LAYERS=layers[0]+'-'+layers[-1])
         with (job/'router.log').open('w') as log:
             proc = subprocess.run([exe,'-no_init','-exit','route.tcl'], cwd=job,env=env,stdout=log,stderr=subprocess.STDOUT)
         log = (job/'router.log').read_text(errors='replace')
@@ -230,7 +272,8 @@ def main():
         vias=re.findall(r'^Total number of vias = (\d+)',log,re.M)
         result = dict(wall_seconds=time.perf_counter()-started,wirelength_um=float(length[-1]) if length else None,
                             via_count=int(vias[-1]) if vias else None, landing_half_width_dbu=half, exit_code=proc.returncode, routed='NATIVE_DESIGN_ROUTED=1' in log,
-                            drc=int(drc[-1]) if drc else None, hbt_endpoints=len(pins))
+                            drc=int(drc[-1]) if drc else None, hbt_endpoints=len(pins),
+                            single_endpoint_guides=guide_filter)
         if args.geometry_tool and proc.returncode==0 and (job/'routed.def').is_file():
             with (job/'geometry.log').open('w') as log:
                 replay=subprocess.run([sys.executable,'-B',Path(__file__).resolve().with_name('native_geometry.py'),

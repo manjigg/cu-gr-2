@@ -49,7 +49,14 @@ def parse_def(path):
         xy=re.search(r'\+\s*(?:FIXED|PLACED)\s*\(\s*(-?\d+)\s+(-?\d+)\s*\)', body)
         lay=re.search(r'LAYER\s+(\S+)', body)
         if not xy or not lay: raise ValueError(f'bad pin {name} in {path}')
-        pins[name]={'net':net,'xy':(int(xy.group(1)),int(xy.group(2))),'layer':lay.group(1)}
+        rect=re.search(r'LAYER\s+\S+\s+\(\s*(-?\d+)\s+(-?\d+)\s*\)\s+\(\s*(-?\d+)\s+(-?\d+)\s*\)', body)
+        direction=re.search(r'DIRECTION\s+(\S+)', body)
+        mode=re.search(r'\+\s*(FIXED|PLACED)\s*\(\s*-?\d+\s+-?\d+\s*\)\s*(\S+)', body)
+        pins[name]={'net':net,'xy':(int(xy.group(1)),int(xy.group(2))),'layer':lay.group(1),
+                    'rect':tuple(int(v) for v in rect.groups()) if rect else None,
+                    'direction':direction.group(1) if direction else 'INOUT',
+                    'mode':mode.group(1) if mode else 'PLACED',
+                    'orient':mode.group(2) if mode else 'N'}
     if len(pins)!=npin: raise ValueError(f'pin count mismatch {path}: {len(pins)}!={npin}')
     nnet,nbody=section(s,'NETS')
     nets=collections.OrderedDict()
@@ -103,15 +110,30 @@ def main():
                         raise ValueError(f'{side} unknown pin {a}.{b} master {master}')
     # original local names for our side
     our_local_names={}
+    landing_pin_names=set()
     if ns.components_jsonl:
         for line in ns.components_jsonl.read_text().splitlines():
             c=json.loads(line)
             our_local_names.setdefault((c['die'],c['name']),c['local_net'])
+            for h in c.get('landings',[]):
+                landing_pin_names.add(h['name'])
         # net_id -> local names
         our_netid_names=collections.defaultdict(set)
         for line in ns.components_jsonl.read_text().splitlines():
             c=json.loads(line)
             our_netid_names[c['net_id']].add(c['local_net'])
+    else:
+        # Preserve legacy behavior (all input PINS were virtual HBT landings).
+        landing_pin_names = set(T['pins']) | set(B['pins'])
+    # Real primary PINS preserved from converted Place-LoL DEFs (if any).
+    real_pins_by_net={'T':{}, 'B':{}}
+    for side,D in [('T',T),('B',B)]:
+        for pname,pin in D['pins'].items():
+            if pname in landing_pin_names:
+                continue
+            if pin['net'] not in D['nets']:
+                raise ValueError(f'{side} real PIN {pname} declares unknown net {pin["net"]}')
+            real_pins_by_net[side].setdefault(pin['net'],[]).append((pname,pin))
     def orig_name(side, net):
         if ns.components_jsonl:
             m=re.match(r'^NC3D_(\d+)_\d+$', net)
@@ -182,9 +204,25 @@ def main():
             drv,loads=(RT if side=='T' else RB)[n]
             if drv: drv_verts.append(v)
             if loads: load_verts.append(v)
-        # Choose port if no drivers
+        # Choose port: preserve real DEF PINS (name/direction/geometry) when
+        # the routed DEF carries primary ports; otherwise keep the historical
+        # reconstruction from undriven global nets.
         port=None
-        if not drv_verts:
+        group_real_pins=[]
+        for vside,vnet in sorted(verts):
+            for pname,pin in real_pins_by_net[vside].get(vnet,[]):
+                group_real_pins.append((vside,vnet,pname,pin))
+        if group_real_pins:
+            primary_side,primary_net,primary_name,primary_pin=group_real_pins[0]
+            port={'name':primary_name,'vertex':(primary_side,primary_net),
+                  'orig_name':primary_name,'dir':primary_pin['direction'],
+                  'source':'def_pin',
+                  'pins':[{'name':pname,'layer':pin['layer'],'xy':pin['xy'],
+                           'rect':pin['rect'],'mode':pin['mode'],
+                           'orient':pin['orient'],'direction':pin['direction']}
+                          for _,_,pname,pin in group_real_pins]}
+            ports.append(port)
+        elif not drv_verts:
             # candidate original names among verts
             cands=[]
             for side,n in verts:
@@ -274,23 +312,42 @@ def main():
         return lay,int(m.group(2)),int(m.group(3))
     # Name the host local net of each primary port exactly like the port so that
     # OpenROAD's write_verilog keeps the top-level port connected to the net.
+    port_names={q['name'] for q in ports}
+    if len(port_names)!=len(ports):
+        raise ValueError('Duplicate primary port name')
     for p in ports:
         side,net=p['vertex']
         if side=='T':
-            if tnet_map[net] in {q['name'] for q in ports}: raise ValueError('port net name collision')
+            if tnet_map[net] in port_names and tnet_map[net]!=p['name']:
+                raise ValueError('port net name collision')
             tnet_map[net]=p['name']
         else:
-            if bnet_map[net] in {q['name'] for q in ports}: raise ValueError('port net name collision')
+            if bnet_map[net] in port_names and bnet_map[net]!=p['name']:
+                raise ValueError('port net name collision')
             bnet_map[net]=p['name']
     # PINS entries
     pin_entries=[]
     for p in ports:
         side,net=p['vertex']
+        mapped_net=p['name']
+        if p.get('source')=='def_pin':
+            # Real primary DEF PINS: preserve name, direction, layer, shape and
+            # placement from the routed bottom/top DEF.
+            for q in p['pins']:
+                r0,r1,r2,r3=q['rect'] if q['rect'] is not None else (-400,-400,400,400)
+                x,y=q['xy']
+                pin_entries.append(
+                    f'- {q["name"]} + NET {mapped_net} + DIRECTION {q["direction"]} + USE SIGNAL '
+                    f'+ LAYER {q["layer"]} ( {r0} {r1} ) ( {r2} {r3} ) '
+                    f'+ {q["mode"]} ( {x} {y} ) {q["orient"]} ;')
+            q=p['pins'][0]
+            x,y=q['xy']
+            p['net']=mapped_net; p['layer']=q['layer']; p['xy']=(x,y)
+            continue
         rp=first_route_point(side,net)
         if rp is None:
             raise ValueError(f'no route point for port net {side}:{net}')
         lay,x,y=rp
-        mapped_net=p['name']
         p['net']=mapped_net; p['layer']=lay; p['xy']=(x,y)
         pin_entries.append(f'- {p["name"]} + NET {mapped_net} + DIRECTION INPUT + USE SIGNAL + LAYER {lay} ( -400 -400 ) ( 400 400 ) + FIXED ( {x} {y} ) N ;')
     # transform route text
@@ -336,7 +393,10 @@ def main():
         inst_map=tinst_map if side=='T' else binst_map
         for a,b in nd['terms']:
             if a=='PIN':
-                continue  # cut pin replaced by HBT cell terminal or dropped
+                if b in landing_pin_names:
+                    continue  # HBT landing pin replaced by virtual HBT cell
+                terms.append(('PIN',b))  # real primary port preserved
+                continue
             terms.append((inst_map[a],b))
         if side=='T':
             terms += top_hbt_terms.get(orig,[])
