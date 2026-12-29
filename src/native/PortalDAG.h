@@ -56,6 +56,8 @@ struct PortalDAG {
 PortalDAG buildPortalDAG(const RoutingGraph&, int net, const ProjectedTopology&,
                          size_t portalWidth, unsigned expansion,
                          const ResourceReadView*, const Deadline&,
-                         const std::set<int>* forcedSites = nullptr);
+                         const std::set<int>* forcedSites = nullptr,
+                         const std::vector<std::vector<GRPoint>>* terminalOverride = nullptr,
+                         size_t maxNodesOverride = 0);
 
 }  // namespace native3d

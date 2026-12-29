@@ -55,6 +55,8 @@ struct ProjectedTopology {
 };
 
 std::shared_ptr<const ProjectedTopology> projectTopology(const RoutingGraph&, int net);
+std::shared_ptr<const ProjectedTopology> projectTopologyForTerminals(
+    const RoutingGraph&, const std::vector<std::vector<GRPoint>>& pins);
 
 inline int unifiedLayerCount(const RoutingGraph& graph) {
     return int(graph.model.dies[0]->grid.getNumLayers()) +

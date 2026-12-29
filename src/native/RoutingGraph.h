@@ -207,6 +207,28 @@ public:
     bool evaluateIncrement(int net,const std::vector<Edge>& parent,const Demand& parentDemand,
         const std::vector<Edge>& combined,Demand& result,PathQuality& quality) const;
     double cost(const Edges& edges) const;
+    // Exact physical metrics without building a resource-demand map or checking
+    // connectivity.  Used only as a cheap prefilter; committed candidates still
+    // require the full PreparedRoute and capacity/validity pipeline.
+    PathQuality physicalQuality(const Edges& edges) const {
+        PathQuality quality;
+        for (const auto& edge : edges) {
+            if (edge.type == GREdgeType::WIRE) {
+                const double length = wireUm(edge);
+                quality.wire += length;
+                quality.cost += wireWeight * length;
+            } else if (edge.type == GREdgeType::VIA) {
+                ++quality.vias;
+                quality.cost += viaWeight;
+            } else {
+                quality.cost += hbtWeight;
+                quality.hbt.push_back(edge.site);
+            }
+        }
+        std::sort(quality.hbt.begin(), quality.hbt.end());
+        quality.hbt.erase(std::unique(quality.hbt.begin(), quality.hbt.end()), quality.hbt.end());
+        return quality;
+    }
     // 对已由 neighbors() 给出的合法单位边，直接查询余量和静态价格。
     double stepCost(int net,const Edge&,const ResourceReadView* view=nullptr,bool allowChecked=false) const;
     // Stage-3 inlined fast path: identical to stepCost(net, edge, view, true)

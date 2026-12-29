@@ -75,10 +75,12 @@ void PortalDAG::validate(size_t count) const {
 }
 PortalDAG buildPortalDAG(const RoutingGraph& g,int net,const ProjectedTopology& topo,size_t width,
                             unsigned expansion,const ResourceReadView* view,const Deadline& time,
-                            const std::set<int>* forcedSites) {
+                            const std::set<int>* forcedSites,
+                            const std::vector<std::vector<GRPoint>>* terminalOverride,
+                            size_t maxNodesOverride) {
     Measured profile(Timing::JdagDAG);
     PortalDAG dag;dag.expansion=expansion;
-    const auto& pins=g.terminals(net);
+    const auto& pins=terminalOverride ? *terminalOverride : g.terminals(net);
     dag.requiredTerminals=pins.size();
     bool cross=false;
     const int die=pins.front().front().dieIdx;
@@ -88,6 +90,7 @@ PortalDAG buildPortalDAG(const RoutingGraph& g,int net,const ProjectedTopology& 
     if(perPin && pins.size()>maxNodes/perPin) maxNodes=pins.size()*perPin;
     else maxNodes=std::max(maxNodes,perPin*pins.size());
     if(maxNodes<1) throw std::invalid_argument("Invalid DAG node work budget");
+    if(maxNodesOverride) maxNodes=maxNodesOverride;
     auto push=[&](DAGNode node) {
         if(dag.nodes.size()>=maxNodes) throw DAGWorkLimit();
         dag.nodes.push_back(std::move(node));return int(dag.nodes.size()-1);

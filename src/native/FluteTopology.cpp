@@ -26,8 +26,8 @@ void initializeFlute() {
 // Pin identity, die and access layer are preserved in graph.terminals() and are
 // attached later by the portal-embedded DAG.  This function never deduplicates
 // two real pins beyond the geometric projection required by FLUTE.
-std::shared_ptr<const ProjectedTopology> projectTopology(const RoutingGraph& graph, int net) {
-    const auto& pins = graph.terminals(net);
+std::shared_ptr<const ProjectedTopology> projectTopologyForTerminals(
+    const RoutingGraph& graph, const std::vector<std::vector<GRPoint>>& pins) {
     if (pins.empty()) throw std::invalid_argument("Cannot route an empty physical terminal set");
     auto output = std::make_shared<ProjectedTopology>();
     auto& projection = output->projection;
@@ -92,6 +92,10 @@ std::shared_ptr<const ProjectedTopology> projectTopology(const RoutingGraph& gra
         }
     }
     return output;
+}
+
+std::shared_ptr<const ProjectedTopology> projectTopology(const RoutingGraph& graph, int net) {
+    return projectTopologyForTerminals(graph, graph.terminals(net));
 }
 
 }  // namespace native3d
