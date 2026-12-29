@@ -1882,5 +1882,43 @@ R_r2 完整输出保存在 `/dev/shm/v3_10run_best/`；小文件在 `result-3/f2
   validator 7/7 `PASSED`。
 - 回归测试：`paper4_dp_equivalence` PASSED、`coroute_math_test` PASSED；
   `tests/coroute/route_ops_test.cpp` 单独编译运行 PASSED。
-- 详细布线已于 2026-12-29 使用 `GR/selected_R10` 启动，输出位于
-  `result-3/realization-coroute/DR/`；本补录仅记录已完成的总体布线结果，详细结果待运行结束后补录。
+- 详细布线完整 7-case 结果见 §31.4。
+
+### 31.4 完整 7-case 详细布线（基于 `GR/selected_R10`）
+
+详细布线使用 OpenROAD/TritonRoute（`/home/wanghh/h3d/OpenROAD/detailroute-3dchange/bin/openroad`，
+SHA-256 `5d70e3bb581451c436721b66017e51aaf5fcede96cc94f9c9671b0808ec043e7`），
+参数 `--jobs 7 --threads 8 --or-seed 0 --geometry-tool /home/wanghh/h3d/OpenROAD/detailroute-3dchange`，
+输入为 `result-3/realization-coroute/GR/selected_R10`（选中的第 10 轮完整 GR 输出，
+其 GR RT 合计 92.999548 s；分支 10 轮最快 GR RT 为 R2 的 92.293429 s）。
+批次运行时间：2026-12-29 21:12 → 2026-12-30 01:03，批次 wall **3 小时 51 分 09 秒（13,869 s）**；
+各 case `detail_wall_seconds` 合计 45,458.5 s（12.63 h）。
+
+| case | Detailed WL (µm) | Detailed Via | HBT | DRC | joint | geometry | provenance | 状态 |
+|---|---:|---:|---:|---:|---|---|---|---|
+| aes | 151,505 | 122,096 | 409 | 0 | passed | passed | PASSED | PASSED |
+| tinyRocket | 329,241 | 201,424 | 1,965 | 0 | passed | passed | PASSED | PASSED |
+| ethmac | 395,651 | 208,967 | 3,779 | 0 | passed | passed | PASSED | PASSED |
+| mor1kx | 1,327,485 | 518,965 | 4,669 | 0 | passed | passed | PASSED | PASSED |
+| jpegencode | 2,478,771 | 1,382,077 | 17,447 | 0 | passed | passed | PASSED | PASSED |
+| ariane | 3,077,450 | 1,323,897 | 15,814 | 0 | passed | passed | PASSED | PASSED |
+| bp | 4,402,255 | 1,862,395 | 17,195 | 0 | passed | passed | PASSED | PASSED |
+| **合计** | **12,162,358** | **5,619,821** | **61,278** | **0** | **7/7 passed** | **7/7 passed** | **7/7 PASSED** | **7/7 PASSED** |
+
+与已有完整 7-case 详细结果对比：
+
+| 版本 | Detailed WL (µm) | Detailed Via | HBT | DRC | 详细验证 | 相对 W_r6 dWL | dVia | dHBT |
+|---|---:|---:|---:|---:|---|---:|---:|---:|
+| `finaltry-time3` W_r6 | 12,192,065 | 5,644,613 | 61,175 | 0 | 7/7 PASSED | — | — | — |
+| `f2f-coroute` v3 R_r2 | 12,182,988 | 5,643,157 | 61,207 | 0 | 7/7 PASSED | -0.074% | -0.026% | +0.052% |
+| `realization-coroute`（R10 GR） | **12,162,358** | **5,619,821** | 61,278 | 0 | 7/7 PASSED | **-0.244%** | **-0.439%** | +0.168% |
+
+- 相对 `finaltry-time3` W_r6：detailed WL **−29,707 µm（−0.244%）**、via **−24,792（−0.439%）**、HBT **+103（+0.168%）**；
+- 相对 `f2f-coroute` v3：detailed WL **−20,630 µm（−0.169%）**、via **−23,336（−0.414%）**、HBT **+71（+0.116%）**；
+- 按固定成本 WL + via + 4×HBT：`realization-coroute` 为 **18,027,291**，比 W_r6 低 54,087（−0.299%），
+  比 `f2f-coroute` 低 43,682（−0.242%）；
+- 详细布线直接结果保存在 `result-3/realization-coroute/DR/<case>/`，汇总表为
+  `result-3/realization-coroute/DR/DR_results.xlsx`（`DR_summary`/`totals`/`info` 三个 sheet，
+  含 top/bottom 线长、via、HBT、GR 对比、DRC、joint/geometry/provenance、运行耗时）及
+  `final_dr_summary.json`；详细布线 7/7 均 DRC 0、joint/geometry/provenance passed，
+  临时中间结果未另行存档。
