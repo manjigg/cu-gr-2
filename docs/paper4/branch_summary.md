@@ -1804,3 +1804,83 @@ R_r2 完整输出保存在 `/dev/shm/v3_10run_best/`；小文件在 `result-3/f2
 - 因此综合结论：**主结果/性价比与稳健性选 `finaltry-time3` W_r6（62.657 s）；`f2f-coroute`
   v3 作为四阶段协同创新点完整、GR 质量略优但更慢的对照分支结果。**
 - W_r6 的 10 轮数据与完整三阶段时间占比见 §24；`f2f-coroute` 10 轮与详细数据见 §30.1–30.3。
+
+---
+
+## 31. `realization-coroute`（2026-12-29 补录）：实现空间协同优化与并行严格补全
+
+分支 `realization-coroute`，代码提交 `0e5d280`（`feat: 加入实现空间协同优化与并行严格补全`）。
+本分支在 `f2f-coroute` 的四阶段框架上，重点增加实现空间优化器并压缩 Stage 4 严格补全时间。
+实验配置与过程记录见 `docs/realization-coroute/README.md`。
+
+### 31.1 算法改动与配置
+
+- **Portal-Cut FLUTE-DP**：沿 HBT 边将三维路由树切成 die-local components，按
+  `当前组件 WL − FLUTE 投影 WL` 选高潜力组件，再用 `buildPortalDAG + JdagSolver`
+  联合决定平面实现、层与 via；同网组件组合提交，失败组按单组件收益恢复，每次提交
+  均通过最新账本的连通、容量、HBT 与物理收益检查。
+- **Realization-DP**：将实际 route 的 via/HBT 连通分量压缩成 realization DAG，
+  保留 pin/via/HBT/拐弯/分支点，联合优化层、via 栈和 access；仅当 wire/via/HBT
+  不回退且固定成本严格下降时提交；`RoutingGraph::physicalQuality()` 做轻量预筛。
+- **Stage 4 严格补全并行化（R15）**：常驻线程池 `ReusableParallelFor` 按固定小批次
+  并行执行 `computeMaze`；批内候选若因同批更早提交导致快照失效，延迟到下一轮基于
+  新账本重算，最后对残余未布线网做串行严格补全。配置 `completion_threads=8`、
+  `completion_batch=32`、`completion_passes=3`，严格容量/HBT 独占/物理成本验收条件不变。
+- 修复 `normalizeRouteSlow()` 并查集未真正 union 的错误；新增多 access 精修与
+  `tests/coroute/route_ops_test.cpp`；`saveBest()` 只在完整合法解物理目标严格改善时更新快照。
+- 最终配置：`docs/realization-coroute/configs/R15_parallel_completion.json`；
+  二进制：`build-gpu/route`（SHA-256 `df5c667cd6027fd13d7152a71cae4415f510cb3ed530e7757c37ee10495f7b70`）。
+  改动前基线为 `R14_balanced_parallel.json`。
+
+### 31.2 10 轮总体布线（fair-B 阵列，7 case 并行，每 case `-threads 1`）
+
+所有 10 轮均为 7/7 `SUCCESS`、validator `PASSED`、0 unrouted、0 wire/via/HBT overflow：
+
+| round | RT 合计 (s) | batch wall (s) | WL (µm) | Via | HBT | 状态 |
+|---|---:|---:|---:|---:|---:|---|
+| R1 | 96.447 | 62.95 | 11,357,481.87 | 3,632,092 | 61,327 | OK |
+| **R2（最快）** | **92.293** | **57.61** | **11,359,306.72** | **3,631,762** | **61,263** | **OK** |
+| R3 | 94.223 | 62.12 | 11,358,139.12 | 3,631,998 | 61,239 | OK |
+| R4 | 94.117 | 61.17 | 11,358,697.72 | 3,631,193 | 61,288 | OK |
+| R5 | 94.940 | 59.18 | 11,358,771.22 | 3,631,276 | 61,261 | OK |
+| R6 | 94.051 | 56.66 | 11,360,417.62 | 3,631,114 | 61,244 | OK |
+| R7 | 95.770 | 60.54 | 11,359,109.32 | 3,631,351 | 61,304 | OK |
+| R8 | 98.000 | 65.16 | 11,359,203.82 | 3,632,932 | 61,321 | OK |
+| R9 | 93.315 | 58.49 | 11,358,706.12 | 3,631,367 | 61,248 | OK |
+| R10 | 93.000 | 60.47 | 11,358,918.22 | 3,631,963 | 61,278 | OK |
+
+统计：
+
+- RT 合计：最快 **92.293429 s（R2）**，中位数 **94.169692 s**，均值 94.615589 s，范围 92.293429–98.000410 s；
+- 批次 wall：最快 **56.663768 s（R6）**，中位数 **60.506407 s**，均值 60.434427 s，范围 56.663768–65.155144 s；
+- WL 中位数 **11,358,844.72 µm**（范围 11,357,481.87–11,360,417.62）；via 中位数 3,631,564.5；HBT 中位数 61,270.5；
+- 相对 R14 基线 10 轮中位数（RT 110.303 s、批次 wall 66.355 s、WL 11,356,518.97 µm、via 3,630,595.5、HBT 61,246）：
+  RT **−16.133 s（−14.6%）**，批次 wall **−5.849 s（−8.8%）**，WL **+0.020%**，via **+0.027%**，HBT **+0.04%**。
+  质量有极小上浮，原因是批内冲突延迟到后续轮次后路由顺序变化；R14 质量点仍作为对照配置保留。
+
+最快轮 R2 逐案例结果：
+
+| case | RT (s) | WL (µm) | Via | HBT | validator |
+|---|---:|---:|---:|---:|---|
+| aes | 2.520 | 130,666.2 | 71,832 | 409 | PASSED |
+| tinyRocket | 4.003 | 302,175.2 | 135,573 | 1,965 | PASSED |
+| ethmac | 4.481 | 368,810.8 | 149,648 | 3,782 | PASSED |
+| mor1kx | 8.894 | 1,251,206.6 | 343,883 | 4,667 | PASSED |
+| jpegencode | 15.864 | 2,282,078.4 | 947,191 | 17,443 | PASSED |
+| ariane | 20.079 | 2,874,963.0 | 879,898 | 15,802 | PASSED |
+| bp | 36.453 | 4,149,406.5 | 1,103,737 | 17,195 | PASSED |
+| **合计** | **92.293** | **11,359,306.7** | **3,631,762** | **61,263** | **7/7 PASSED** |
+
+### 31.3 产物与验证状态
+
+- GR 结果已保存到 `result-3/realization-coroute/GR/`：`GR_summary.xlsx`（10run_summary、
+  case_stats、cases_by_round、algorithm_stage_savings、run_info）、`run_info.json`、
+  `config.json`、`10run_summaries/summary_r1..r10.json`、`selected_R10/<case>/`。
+- `selected_R10/` 保存第 10 轮完整 7-case GR 输出（第 10 轮 RT 合计 92.999548 s、批次
+  wall 60.470658 s；10 轮驱动复用临时 work 目录，因此最快的 R2 完整 guide 未保留，
+  `run_info.json` 同时记录分支最快轮 R2 的 92.293429 s）。复制后已重新通过 output
+  validator 7/7 `PASSED`。
+- 回归测试：`paper4_dp_equivalence` PASSED、`coroute_math_test` PASSED；
+  `tests/coroute/route_ops_test.cpp` 单独编译运行 PASSED。
+- 详细布线已于 2026-12-29 使用 `GR/selected_R10` 启动，输出位于
+  `result-3/realization-coroute/DR/`；本补录仅记录已完成的总体布线结果，详细结果待运行结束后补录。
