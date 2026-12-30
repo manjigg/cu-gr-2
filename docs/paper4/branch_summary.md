@@ -2085,3 +2085,59 @@ SHA-256 `5d70e3bb581451c436721b66017e51aaf5fcede96cc94f9c9671b0808ec043e7`），
   DRC、joint/geometry/provenance、耗时）及 `final_dr_summary.json`；
 - 详细布线直接结果：`result-3/timeopt-realization-coroute/DR/<case>/`；
 - 7/7 均 top/bottom DRC 0、joint connectivity passed、geometry passed、provenance PASSED。
+
+### 32.6 各阶段处理的线网占比（R16 R10 输出统计）
+
+这里区分两个口径，避免把“最终归属”和“尝试处理”混在一起：
+
+1. **最终路由归属（互斥，合计 100%）**：读取每个 case 的
+   `routing_statistics.json` 中 `coroute_final_methods`（等价于 `net_methods.tsv`），
+   按方法归入四个阶段：
+   - Stage 1 初始布线：`local_pattern` + `joint_DP`
+   - Stage 2 双森林 / HBT 变换：`coroute_dual_forest` + `coroute_die_borrow`
+   - Stage 3 交换 / 联合分配：`coroute_joint_assignment`
+   - Stage 4 补全 / polish / 子树 / component / realization：
+     `sparse_maze` + `portal_cut_flute_dp` + `realization_layer_dp` +
+     `flute_steiner_refine` + `coroute_incremental_reconnect` +
+     `coroute_feedback_exchange` + `fallback_or_other`
+2. **阶段实际处理量（可重复）**：读取 `coroute_stage2` / `coroute_stage3` /
+   `coroute_stage4_completion_*` 等计数；同一个网可能被多个阶段尝试或替换。
+
+**7 个 case 最终路由归属汇总（合计 749,239 个网）：**
+
+| 阶段 | 最终保留方法 | 网数 | 占总网数 |
+|---|---|---:|---:|
+| Stage 1 初始布线 | `local_pattern` + `joint_DP` | 689,786 | **92.06%** |
+| Stage 2 双森林 / HBT 变换 | `coroute_dual_forest` + `coroute_die_borrow` | 51 | **0.01%** |
+| Stage 3 交换 / 联合分配 | `coroute_joint_assignment` | 23 | **0.00%**（0.003%） |
+| Stage 4 补全 / 精修 | `sparse_maze` + `portal_cut_flute_dp` + `realization_layer_dp` + `flute_steiner_refine` 等 | 59,379 | **7.93%** |
+
+逐案例最终归属占比：
+
+| case | 总网数 | Stage 1 初始 | Stage 2 | Stage 3 | Stage 4 补全/精修 |
+|---|---:|---:|---:|---:|---:|
+| aes | 13,158 | 90.10% | 0.07% | 0.10% | 9.73% |
+| tinyRocket | 26,084 | 88.48% | 0.05% | 0.02% | 11.46% |
+| ethmac | 23,900 | 83.73% | 0.12% | 0.00% | 16.15% |
+| mor1kx | 57,521 | 94.14% | 0.00% | 0.00% | 5.86% |
+| jpegencode | 205,921 | 89.38% | 0.00% | 0.00% | 10.62% |
+| ariane | 157,126 | 88.91% | 0.00% | 0.00% | 11.09% |
+| bp | 265,529 | 96.76% | 0.00% | 0.00% | 3.24% |
+
+补充说明：
+
+- **Stage 1 的 92.06% 中，绝大多数来自单 die `local_pattern` 快速路径**，最终由
+  `local_pattern` 保留的网占各 case 的 83%–97%；严格意义上的 Stage 1 联合
+  Portal-DAG DP 因 `seed_seconds=0.5` 预算每 case 只处理 19–70 个尝试，最终归属
+  `joint_DP` 的网每 case 仅 17–69 个（约 0.02%–0.29%）。
+- **Stage 2 实际候选评估**：每 case 进入 `coroute_stage2.nets_considered` 的网仅
+  7–48 个（aes 48、tinyRocket 32、ethmac 38、mor1kx 20、jpegencode 8、ariane 9、bp 7），
+  最终保留为 `coroute_dual_forest`/`coroute_die_borrow` 的更少。
+- **Stage 3 实际联合处理**：每个 case `joint_nets=30`，`nets_changed` 为 0–8 个
+  （aes 8、ariane 3、tinyRocket 2、bp 2，其余 0）。
+- **Stage 4 补全与精修**：补全尝试次数（含多轮重复尝试）每 case 约 637–16,965 次；
+  最终保留的网占 3.24%–16.15%，主要包括缺少 local-pattern 快速路径的跨 die/大网，
+  以及 polish、FST 子树、component FLUTE-DP 和 realization-DP 精修后的网。
+- 数据来源：`result-3/timeopt-realization-coroute/GR/selected_R10/<case>/output/routing_statistics.json`
+  的 `coroute_final_methods`、`total_nets`、`coroute_stage2`、`coroute_stage3` 和
+  `coroute_stage4_completion_*` 字段（同一份 `selected_R10` 也用于 §32.5 的详细布线）。
