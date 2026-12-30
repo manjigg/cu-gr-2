@@ -1281,11 +1281,133 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     // The baseline CUGR pattern candidate is much cheaper there and is still
     // submitted through the unified resource transaction and validation.
     // Cross-die nets continue to use the portal-embedded DAG and joint DP.
+    const bool localPatternPortfolioActive =
+        cfg.value("jdag_local_pattern_portfolio", false) &&
+        !cfg.count("jdag_pattern_wire_weight") && !cfg.count("jdag_pattern_via_weight");
+    const int localPatternThreads = std::max(1, std::min(64,
+        cfg.value("jdag_local_pattern_threads", Json(1)).get<int>()));
+    const int localPatternBatch = std::max(localPatternThreads, std::min(4096,
+        cfg.value("jdag_local_pattern_batch", Json(512)).get<int>()));
     if (localPatternSeconds > 0) {
         const auto start = Clock::now();
         const double patternCpuStart = cpuSeconds();
         Deadline deadline(localPatternSeconds);
         size_t committed = 0, failed = 0, localPortfolioSwitches = 0;
+        if (localPatternThreads > 1 && !localPatternPortfolioActive) {
+            for (int die : {0, 1}) {
+                auto& grid = graph->model.dies[die]->grid;
+                grid.setFixedUnitCosts(grid.legacyWireWeightPerUm(), 4.0);
+            }
+            std::vector<int> localNets;
+            localNets.reserve(order.size());
+            for (int net : order) {
+                if (state[net].prepared) continue;
+                const auto& globalNet = graph->model.nets[net];
+                const bool hasTop = globalNet.localNet[0] >= 0;
+                const bool hasBtm = globalNet.localNet[1] >= 0;
+                if (hasTop == hasBtm) continue;
+                auto access = graph->terminals(net);
+                if (access.empty()) { ++failed; continue; }
+                if (int(access.size()) < localPatternMinPins) continue;
+                localNets.push_back(net);
+            }
+            struct LocalPatternCandidate {
+                bool ok = false, failed = false;
+                int die = -1;
+                Route route{{0, 0, 0, 0}, {}};
+                PreparedRoute prepared;
+            };
+            ReusableParallelFor pool(localPatternThreads);
+            bool stop = false;
+            for (size_t begin = 0; begin < localNets.size() && !deadline.expired();
+                 begin += size_t(localPatternBatch)) {
+                const int count = int(std::min(size_t(localPatternBatch),
+                                               localNets.size() - begin));
+                std::vector<LocalPatternCandidate> batch(static_cast<size_t>(count));
+                pool.run(count, [&](int index) {
+                    const int net = localNets[begin + size_t(index)];
+                    const auto& globalNet = graph->model.nets[net];
+                    const int die = globalNet.localNet[0] >= 0 ? 0 : 1;
+                    auto& result = batch[size_t(index)];
+                    result.die = die;
+                    try {
+                        auto access = graph->terminals(net);
+                        if (localPatternAccess)
+                            access = jointPatternAccess(*graph, die, access,
+                                cfg.at("weights").value("wire_um", 1.0),
+                                cfg.at("weights").value("via", 1.0));
+                        auto& grid = graph->model.dies[die]->grid;
+                        GRNet local(net, globalNetName(net), access, nullptr);
+                        PatternRoute pattern(local, grid, graph->parameters());
+                        pattern.constructSteinerTree();
+                        pattern.constructRoutingDAG();
+                        pattern.run();
+                        const auto tree = local.getRoutingTree();
+                        if (!tree) { result.failed = true; return; }
+                        Edges edges;
+                        GRPoint root(die, tree->layerIdx, tree->x, tree->y);
+                        std::function<void(std::shared_ptr<GRTreeNode>)> collect =
+                            [&](std::shared_ptr<GRTreeNode> node) {
+                                for (const auto& child : node->children) {
+                                    if (node->layerIdx == child->layerIdx) {
+                                        const int axis = int(grid.getLayerDirection(node->layerIdx));
+                                        int l = std::min((*node)[axis], (*child)[axis]);
+                                        int h = std::max((*node)[axis], (*child)[axis]);
+                                        int r = (*node)[1 - axis];
+                                        for (int c = l; c < h; ++c) {
+                                            GRPoint a(die, node->layerIdx, axis == 0 ? c : r, axis == 0 ? r : c);
+                                            GRPoint b(die, node->layerIdx, axis == 0 ? c + 1 : r, axis == 0 ? r : c + 1);
+                                            edges.insert(Edge(a, b, GREdgeType::WIRE));
+                                        }
+                                    } else {
+                                        int l = std::min(node->layerIdx, child->layerIdx);
+                                        int h = std::max(node->layerIdx, child->layerIdx);
+                                        for (int layer = l; layer < h; ++layer) {
+                                            GRPoint a(die, layer, node->x, node->y);
+                                            GRPoint b(die, layer + 1, node->x, node->y);
+                                            edges.insert(Edge(a, b, GREdgeType::VIA));
+                                        }
+                                    }
+                                    collect(child);
+                                }
+                            };
+                        collect(tree);
+                        Route route{root, edges};
+                        if (!normalizeRoute(*graph, net, route)) {
+                            result.failed = true;
+                            return;
+                        }
+                        result.prepared = graph->prepareRoute(net, route, true);
+                        result.route = std::move(route);
+                        result.ok = true;
+                    } catch (const std::exception&) {
+                        result.failed = true;
+                    }
+                });
+                for (int index = 0; index < count; ++index) {
+                    if (deadline.expired()) { stop = true; break; }
+                    const int net = localNets[begin + size_t(index)];
+                    auto& result = batch[size_t(index)];
+                    if (result.failed) { ++failed; continue; }
+                    if (!result.ok) continue;
+                    try {
+                        const auto view = graph->readView(net);
+                        graph->validatePrepared(net, result.route, result.prepared, &view);
+                        graph->commitPrepared(net, result.prepared, true);
+                    } catch (const std::exception&) {
+                        ++failed;
+                        continue;
+                    }
+                    state[net].route = std::make_shared<Route>(std::move(result.route));
+                    state[net].prepared = result.prepared;
+                    state[net].method = "local_pattern";
+                    state[net].reason.clear();
+                    state[net].proxy = jdag::infinity;
+                    ++committed;
+                }
+                if (stop) break;
+            }
+        } else {
         for (int net : order) {
             if (deadline.expired()) break;
             if (state[net].prepared) continue;
@@ -1385,6 +1507,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                     graph->model.dies[die]->grid.legacyWireWeightPerUm(), 4.0);
                 ++failed;
             }
+        }
         }
         report["local_pattern_seconds"] = secondsSince(start);
         report["local_pattern_committed"] = committed;
@@ -5047,6 +5170,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         size_t patternPolishAttempts = 0, patternPolishAccepted = 0;
         double patternPolishWireSaved = 0.0, patternPolishCostSaved = 0.0;
         double patternPolishSeconds = 0.0;
+        double patternPolishScanSeconds = 0.0, patternPolishComputeSeconds = 0.0,
+               patternPolishCommitSeconds = 0.0;
         long long patternPolishViaSaved = 0, patternPolishHbtSaved = 0;
         const int completionThreads = std::max(1, std::min(64,
             cfg.value("completion_threads", Json(1)).get<int>()));
@@ -5054,7 +5179,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             cfg.value("completion_batch", Json(completionThreads * 4)).get<int>()));
         size_t completionBatchConflicts = 0, completionParallelBatches = 0,
                completionPasses = 0;
-        std::vector<long long> completionPassWork;
+        std::vector<long long> completionPassWork, completionPassLarge;
         double completionComputeWall = 0.0, completionCommitWall = 0.0,
                completionWorkBuildWall = 0.0;
         std::unique_ptr<ReusableParallelFor> completionPool;
@@ -5073,6 +5198,48 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 for (int net : order) {
                     if (!state[net].prepared) continue;
                     if (pressured(*graph, state[net])) work.push_back(net);
+                }
+            }
+            if (cfg.value("completion_spread_large", false)) {
+                const int largePins = std::max(1,
+                    config.largeNetPins);
+                std::vector<int> large, small;
+                large.reserve(work.size()); small.reserve(work.size());
+                for (int net : work) {
+                    if (int(graph->terminals(net).size()) >= largePins)
+                        large.push_back(net);
+                    else
+                        small.push_back(net);
+                }
+                completionPassLarge.push_back(static_cast<long long>(large.size()));
+                const int spreadMinLarge = std::max(0,
+                    cfg.value("completion_spread_large_min", Json(0)).get<int>());
+                if (int(large.size()) >= spreadMinLarge &&
+                    !large.empty() && !small.empty()) {
+                    const size_t N = work.size();
+                    const size_t B = size_t(std::max(1, completionBatch));
+                    const size_t G = (N + B - 1) / B;
+                    std::vector<std::vector<int>> groups(G);
+                    const int largeGroup = std::max(0,
+                        cfg.value("completion_large_group", Json(0)).get<int>());
+                    for (size_t i = 0; i < large.size(); ++i) {
+                        if (largeGroup > 0)
+                            groups[std::min<size_t>(i / size_t(largeGroup), G - 1)]
+                                .push_back(large[i]);
+                        else
+                            groups[i % G].push_back(large[i]);
+                    }
+                    std::vector<int> mixed;
+                    mixed.reserve(N);
+                    size_t si = 0;
+                    for (size_t g = 0; g < G; ++g) {
+                        for (int net : groups[g]) mixed.push_back(net);
+                        const size_t limit = std::min(N, (g + 1) * B);
+                        while (mixed.size() < limit && si < small.size())
+                            mixed.push_back(small[si++]);
+                    }
+                    while (si < small.size()) mixed.push_back(small[si++]);
+                    work.swap(mixed);
                 }
             }
             completionWorkBuildWall += secondsSince(workBuildStart);
@@ -5175,15 +5342,27 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         // is identical to the serial completion path.
         double completionCleanupWall = 0.0;
         size_t completionCleanupAttempts = 0;
+        size_t cleanupCrossDie = 0, cleanupLarge = 0, cleanupHbt = 0,
+               cleanupPinsSum = 0, cleanupMaxPins = 0;
         if (completionThreads > 1) {
             const auto cleanupStart = Clock::now();
             for (int net : order) {
                 if (completionDeadline.expired()) break;
                 if (state[net].prepared) continue;
+                const auto& terminals = graph->terminals(net);
                 ++completionCleanupAttempts;
+                cleanupPinsSum += terminals.size();
+                cleanupMaxPins = std::max(cleanupMaxPins, terminals.size());
+                if (int(terminals.size()) >= config.largeNetPins) ++cleanupLarge;
+                bool dies[2] = {false, false};
+                for (const auto& group : terminals)
+                    if (!group.empty() && group.front().dieIdx >= 0 && group.front().dieIdx < 2)
+                        dies[group.front().dieIdx] = true;
+                if (dies[0] && dies[1]) ++cleanupCrossDie;
                 ++corouteStage4CompletionAttempts;
                 if (mazeAttempt(net, completionDeadline)) {
                     ++corouteStage4CompletionAccepted;
+                    if (!state[net].prepared->hbtSites().empty()) ++cleanupHbt;
                     state[net].reason.clear();
                 }
             }
@@ -5214,26 +5393,93 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 });
             if (int(polishWork.size()) > coroute.pattern_polish_max_nets)
                 polishWork.resize(size_t(coroute.pattern_polish_max_nets));
+            patternPolishScanSeconds = secondsSince(polishWallStart);
             Deadline polishDeadline(std::max(0.01, coroute.pattern_polish_seconds));
-            for (const auto& item : polishWork) {
-                if (polishDeadline.expired() || completionDeadline.expired()) break;
-                const int net = item.second;
-                if (!state[net].prepared) continue;
-                const bool stillPolishable = state[net].method == "local_pattern" ||
-                    (state[net].method == "coroute_dual_forest" &&
-                     state[net].prepared->hbtSites().empty());
-                if (!stillPolishable) continue;
-                ++patternPolishAttempts;
-                const auto oldPrepared = state[net].prepared;
-                if (mazeAttempt(net, polishDeadline)) {
-                    ++patternPolishAccepted;
-                    const auto& nextPrepared = state[net].prepared;
-                    patternPolishWireSaved += oldPrepared->wirelength() - nextPrepared->wirelength();
-                    patternPolishViaSaved += static_cast<long long>(oldPrepared->vias()) -
-                                             static_cast<long long>(nextPrepared->vias());
-                    patternPolishHbtSaved += static_cast<long long>(oldPrepared->hbtSites().size()) -
-                                             static_cast<long long>(nextPrepared->hbtSites().size());
-                    patternPolishCostSaved += oldPrepared->cost() - nextPrepared->cost();
+            const int polishThreads = std::max(1, std::min(64,
+                cfg.value("pattern_polish_threads", Json(1)).get<int>()));
+            const int polishBatch = std::max(polishThreads, std::min(4096,
+                cfg.value("pattern_polish_batch", Json(polishThreads * 32)).get<int>()));
+            if (polishThreads == 1) {
+                for (const auto& item : polishWork) {
+                    if (polishDeadline.expired() || completionDeadline.expired()) break;
+                    const int net = item.second;
+                    if (!state[net].prepared) continue;
+                    const bool stillPolishable = state[net].method == "local_pattern" ||
+                        (state[net].method == "coroute_dual_forest" &&
+                         state[net].prepared->hbtSites().empty());
+                    if (!stillPolishable) continue;
+                    ++patternPolishAttempts;
+                    const auto oldPrepared = state[net].prepared;
+                    if (mazeAttempt(net, polishDeadline)) {
+                        ++patternPolishAccepted;
+                        const auto& nextPrepared = state[net].prepared;
+                        patternPolishWireSaved += oldPrepared->wirelength() - nextPrepared->wirelength();
+                        patternPolishViaSaved += static_cast<long long>(oldPrepared->vias()) -
+                                                 static_cast<long long>(nextPrepared->vias());
+                        patternPolishHbtSaved += static_cast<long long>(oldPrepared->hbtSites().size()) -
+                                                 static_cast<long long>(nextPrepared->hbtSites().size());
+                        patternPolishCostSaved += oldPrepared->cost() - nextPrepared->cost();
+                    }
+                }
+            } else {
+                ReusableParallelFor polishPool(polishThreads);
+                for (size_t begin = 0; begin < polishWork.size() &&
+                       !polishDeadline.expired() && !completionDeadline.expired();
+                     begin += size_t(polishBatch)) {
+                    const int count = int(std::min(size_t(polishBatch),
+                                                   polishWork.size() - begin));
+                    std::vector<MazeCandidate> batch(static_cast<size_t>(count));
+                    const auto polishComputeStart = Clock::now();
+                    polishPool.run(count, [&](int index) {
+                        graph->setThreadSearchPrices(Occupancy{});
+                        batch[size_t(index)] = computeMaze(
+                            polishWork[begin + size_t(index)].second, polishDeadline);
+                        graph->clearThreadSearchPrices();
+                    });
+                    patternPolishComputeSeconds += secondsSince(polishComputeStart);
+                    const auto polishCommitStart = Clock::now();
+                    for (int index = 0; index < count; ++index) {
+                        if (completionDeadline.expired()) break;
+                        const int net = polishWork[begin + size_t(index)].second;
+                        if (!state[net].prepared) continue;
+                        const bool stillPolishable = state[net].method == "local_pattern" ||
+                            (state[net].method == "coroute_dual_forest" &&
+                             state[net].prepared->hbtSites().empty());
+                        if (!stillPolishable) continue;
+                        auto& candidate = batch[size_t(index)];
+                        ++patternPolishAttempts;
+                        ++attemptMazeCalls;
+                        ++counters.stage3Attempts;
+                        mazeSeconds += candidate.mazeSeconds;
+                        validationSeconds += candidate.validationSeconds;
+                        if (candidate.timeout) ++counters.mazeTimeouts;
+                        if (!candidate.solved) continue;
+                        const auto oldPrepared = state[net].prepared;
+                        const auto& nextPrepared = candidate.prepared;
+                        const double deltaOverflow =
+                            graph->overflowSquaredDelta(oldPrepared, nextPrepared);
+                        const double deltaCost =
+                            nextPrepared->cost() - oldPrepared->cost();
+                        const bool better = deltaOverflow < -1e-12 ||
+                            (std::abs(deltaOverflow) <= 1e-12 && deltaCost < -1e-9);
+                        if (!better) continue;
+                        if (!graph->replacePrepared(net, nextPrepared)) continue;
+                        state[net].route = std::make_shared<Route>(std::move(candidate.route));
+                        state[net].prepared = nextPrepared;
+                        state[net].method = "sparse_maze";
+                        state[net].reason.clear();
+                        state[net].proxy = jdag::infinity;
+                        ++counters.stage3Accepted;
+                        ++patternPolishAccepted;
+                        patternPolishWireSaved +=
+                            oldPrepared->wirelength() - nextPrepared->wirelength();
+                        patternPolishViaSaved += static_cast<long long>(oldPrepared->vias()) -
+                                                 static_cast<long long>(nextPrepared->vias());
+                        patternPolishHbtSaved += static_cast<long long>(oldPrepared->hbtSites().size()) -
+                                                 static_cast<long long>(nextPrepared->hbtSites().size());
+                        patternPolishCostSaved += oldPrepared->cost() - nextPrepared->cost();
+                    }
+                    patternPolishCommitSeconds += secondsSince(polishCommitStart);
                 }
             }
         }
@@ -5273,11 +5519,20 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         report["coroute_stage4_completion_passes"] = completionPasses;
         report["coroute_stage4_completion_work_build_seconds"] = completionWorkBuildWall;
         report["coroute_stage4_completion_pass_work"] = completionPassWork;
+        report["coroute_stage4_completion_pass_large"] = completionPassLarge;
         report["coroute_stage4_completion_cleanup_seconds"] = completionCleanupWall;
         report["coroute_stage4_completion_cleanup_attempts"] = completionCleanupAttempts;
+        report["coroute_stage4_completion_cleanup_cross_die"] = cleanupCrossDie;
+        report["coroute_stage4_completion_cleanup_large"] = cleanupLarge;
+        report["coroute_stage4_completion_cleanup_hbt"] = cleanupHbt;
+        report["coroute_stage4_completion_cleanup_pins_sum"] = cleanupPinsSum;
+        report["coroute_stage4_completion_cleanup_pins_max"] = cleanupMaxPins;
         report["coroute_stage4_completion_attempts"] = corouteStage4CompletionAttempts;
         report["coroute_stage4_completion_accepted"] = corouteStage4CompletionAccepted;
         report["coroute_pattern_polish_seconds"] = patternPolishSeconds;
+        report["coroute_pattern_polish_scan_seconds"] = patternPolishScanSeconds;
+        report["coroute_pattern_polish_compute_seconds"] = patternPolishComputeSeconds;
+        report["coroute_pattern_polish_commit_seconds"] = patternPolishCommitSeconds;
         report["coroute_pattern_polish_attempts"] = patternPolishAttempts;
         report["coroute_pattern_polish_accepted"] = patternPolishAccepted;
         report["coroute_pattern_polish_wire_saved"] = patternPolishWireSaved;
@@ -6128,6 +6383,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         double wireSaved = 0.0, costSaved = 0.0;
         long long viaSaved = 0, hbtSaved = 0;
         std::string stopReason = "COMPLETED";
+        double componentPrepWall = 0.0, componentSolveWall = 0.0,
+               componentCommitWall = 0.0, componentSaveWall = 0.0;
         bool incomplete = graph->overflowSquared() > 1e-20;
         for (const auto& st : state) if (!st.prepared) { incomplete = true; break; }
         if (incomplete) {
@@ -6135,6 +6392,12 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         } else {
             graph->capacityPolicy(CapacityPolicy::JDAGFinalStrict);
             graph->setThreadSearchPrices(Occupancy{});
+            const auto componentPrepStart = Clock::now();
+            const int componentThreads = std::max(1, std::min(64,
+                cfg.value("component_flute_dp_threads", Json(1)).get<int>()));
+            const int componentPrepThreads = std::max(1, std::min(componentThreads,
+                cfg.value("component_flute_dp_prep_threads",
+                          Json(componentThreads)).get<int>()));
             const int maxComponents = std::max(1,
                 cfg.value("component_flute_dp_max_components", Json(500)).get<int>());
             const int minPins = std::max(2,
@@ -6147,58 +6410,83 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 return a.gap > b.gap;
             };
             std::priority_queue<DieComponent, std::vector<DieComponent>, decltype(worse)> pool(worse);
-            for (int net : order) {
-                if (!state[net].prepared || !state[net].route) continue;
-                std::vector<DieComponent> components;
-                try {
-                    components = decomposeDieComponents(*graph, net, *state[net].route);
-                } catch (const std::exception&) {
-                    ++buildFailed;
-                    continue;
-                }
-                for (auto& component : components) {
-                    const int pins = int(component.terminals.size());
-                    if (pins < minPins || pins > maxPins || component.edges.empty()) continue;
-                    ++considered;
+            std::vector<int> prepNets;
+            prepNets.reserve(order.size());
+            for (int net : order)
+                if (state[net].prepared && state[net].route) prepNets.push_back(net);
+            std::unique_ptr<ReusableParallelFor> prepPool;
+            if (componentPrepThreads > 1)
+                prepPool.reset(new ReusableParallelFor(componentPrepThreads));
+            const int prepBlock = std::max(1,
+                cfg.value("component_flute_dp_prep_block", Json(4096)).get<int>());
+            for (size_t blockBegin = 0; blockBegin < prepNets.size();
+                 blockBegin += size_t(prepBlock)) {
+                const int count = int(std::min(size_t(prepBlock),
+                                               prepNets.size() - blockBegin));
+                struct ScreenPart {
+                    std::vector<DieComponent> passed;
+                    long long considered = 0, hpwlSkipped = 0, buildFailed = 0;
+                };
+                std::vector<ScreenPart> parts(static_cast<size_t>(count));
+                auto screenTask = [&](int i) {
+                    const int net = prepNets[blockBegin + size_t(i)];
+                    auto& part = parts[size_t(i)];
+                    std::vector<DieComponent> components;
                     try {
-                        // FLUTE's projected tree length is bounded below by the
-                        // half-perimeter of its terminal bounding box.  When the
-                        // incumbent already beats that bound by less than the
-                        // requested gap, no FLUTE call can enter the pool.
-                        int64_t loX = INT64_MAX, loY = INT64_MAX;
-                        int64_t hiX = INT64_MIN, hiY = INT64_MIN;
-                        for (const auto& terminal : component.terminals) {
-                            const XY xy = graph->center(terminal.front());
-                            loX = std::min(loX, xy[0]); hiX = std::max(hiX, xy[0]);
-                            loY = std::min(loY, xy[1]); hiY = std::max(hiY, xy[1]);
-                        }
-                        const int64_t rangeSum = (hiX - loX) + (hiY - loY);
-                        const bool unquantized = rangeSum >= 0 &&
-                            (rangeSum + 2) * int64_t(pins) <= INT64_C(2000000000);
-                        const double hpwl = double(rangeSum) / (2.0 * graph->model.units);
-                        if (unquantized && component.wire - hpwl <= minGap) {
-                            ++hpwlSkipped;
-                            continue;
-                        }
-                        component.topology = projectTopologyForTerminals(*graph, component.terminals);
-                        double fluteWire = 0.0;
-                        for (const auto& item : component.topology->adjacent)
-                            for (const XY& next : item.second) if (item.first < next) {
-                                fluteWire += double(std::abs(item.first[0] - next[0]) +
-                                                    std::abs(item.first[1] - next[1])) /
-                                             graph->model.units;
+                        components = decomposeDieComponents(
+                            *graph, net, *state[net].route);
+                    } catch (const std::exception&) {
+                        ++part.buildFailed;
+                        return;
+                    }
+                    for (auto& component : components) {
+                        const int pins = int(component.terminals.size());
+                        if (pins < minPins || pins > maxPins || component.edges.empty()) continue;
+                        ++part.considered;
+                        try {
+                            // FLUTE's projected tree length is bounded below by the
+                            // half-perimeter of its terminal bounding box.  When the
+                            // incumbent already beats that bound by less than the
+                            // requested gap, no FLUTE call can enter the pool.
+                            int64_t loX = INT64_MAX, loY = INT64_MAX;
+                            int64_t hiX = INT64_MIN, hiY = INT64_MIN;
+                            for (const auto& terminal : component.terminals) {
+                                const XY xy = graph->center(terminal.front());
+                                loX = std::min(loX, xy[0]); hiX = std::max(hiX, xy[0]);
+                                loY = std::min(loY, xy[1]); hiY = std::max(hiY, xy[1]);
                             }
-                        component.fluteWire = fluteWire;
-                        component.gap = component.wire - fluteWire;
-                        if (!(component.gap > minGap)) continue;
+                            const int64_t rangeSum = (hiX - loX) + (hiY - loY);
+                            const bool unquantized = rangeSum >= 0 &&
+                                (rangeSum + 2) * int64_t(pins) <= INT64_C(2000000000);
+                            const double hpwl = double(rangeSum) / (2.0 * graph->model.units);
+                            if (unquantized && component.wire - hpwl <= minGap) {
+                                ++part.hpwlSkipped;
+                                continue;
+                            }
+                            component.fluteWire =
+                                fluteWireLengthForTerminals(*graph, component.terminals);
+                            component.gap = component.wire - component.fluteWire;
+                            if (!(component.gap > minGap)) continue;
+                            part.passed.push_back(std::move(component));
+                        } catch (const std::exception&) {
+                            ++part.buildFailed;
+                        }
+                    }
+                };
+                if (prepPool) prepPool->run(count, screenTask);
+                else for (int i = 0; i < count; ++i) screenTask(i);
+                for (int i = 0; i < count; ++i) {
+                    auto& part = parts[size_t(i)];
+                    considered += part.considered;
+                    hpwlSkipped += part.hpwlSkipped;
+                    buildFailed += part.buildFailed;
+                    for (auto& component : part.passed) {
                         if (int(pool.size()) < maxComponents) {
                             pool.push(std::move(component));
                         } else if (component.gap > pool.top().gap) {
                             pool.pop();
                             pool.push(std::move(component));
                         }
-                    } catch (const std::exception&) {
-                        ++buildFailed;
                     }
                 }
             }
@@ -6213,12 +6501,16 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 return a.gap > b.gap || (a.gap == b.gap && a.net < b.net) ||
                        (a.gap == b.gap && a.net == b.net && a.id < b.id);
             });
+            // Only the selected top components need a full projected FLUTE
+            // topology (tree + adjacency) for the portal DAG.
+            for (auto& component : work)
+                component.topology = projectTopologyForTerminals(*graph,
+                                                                 component.terminals);
+            componentPrepWall = secondsSince(componentPrepStart);
             const double seconds = positive(cfg, "component_flute_dp_seconds", 20.0);
             Deadline deadline(seconds);
             const uint64_t maxChecks = std::max<uint64_t>(1,
                 cfg.value("component_flute_dp_max_checks", Json(2000000)).get<uint64_t>());
-            const int componentThreads = std::max(1, std::min(64,
-                cfg.value("component_flute_dp_threads", Json(1)).get<int>()));
             if (componentThreads == 1) deadline.limitChecks(maxChecks);
             struct BuiltComponent {
                 Edges oldEdges, newEdges;
@@ -6233,6 +6525,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 BuiltComponent built;
             };
             std::vector<BuildResult> results(work.size());
+            const auto componentSolveStart = Clock::now();
             parallelFor(int(work.size()), componentThreads, [&](int index) {
                 const auto& component = work[index];
                 auto& result = results[index];
@@ -6280,6 +6573,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 }
                 graph->clearThreadSearchPrices();
             });
+            componentSolveWall = secondsSince(componentSolveStart);
+            const auto componentCommitStart = Clock::now();
             std::map<int, std::vector<BuiltComponent>> candidates;
             bool sawTimeout = false;
             for (auto& result : results) {
@@ -6340,38 +6635,112 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                     return false;
                 }
             };
+            std::vector<int> candidateNets;
+            candidateNets.reserve(candidates.size());
             for (int net : order) {
                 const auto found = candidates.find(net);
-                if (found == candidates.end() || found->second.empty()) continue;
-                std::vector<const BuiltComponent*> selection;
-                selection.reserve(found->second.size());
-                for (const auto& candidate : found->second) selection.push_back(&candidate);
-                bool anyAccepted = commitComponents(net, selection);
-                if (!anyAccepted) {
-                    ++commitRejected;
-                    if (selection.size() > 1) {
-                        std::stable_sort(selection.begin(), selection.end(),
-                            [](const BuiltComponent* a, const BuiltComponent* b) {
-                                return a->oldWire - a->newWire > b->oldWire - b->newWire;
-                            });
-                        size_t recovered = 0, attempts = 0;
-                        for (const BuiltComponent* candidate : selection) {
-                            if (attempts >= maxRecovery) break;
-                            ++attempts;
-                            ++recoveryAttempts;
-                            if (commitComponents(net, {candidate})) ++recovered;
-                        }
-                        if (recovered) {
-                            ++recoveredNets;
-                            recoveredComponents += recovered;
-                            anyAccepted = true;
+                if (found != candidates.end() && !found->second.empty())
+                    candidateNets.push_back(net);
+            }
+            const int commitBatch = std::max(1,
+                cfg.value("component_flute_dp_commit_batch",
+                          Json(componentThreads == 1 ? 1 : 32)).get<int>());
+            std::unique_ptr<ReusableParallelFor> componentCommitPool;
+            if (componentThreads > 1)
+                componentCommitPool.reset(new ReusableParallelFor(componentThreads));
+            struct BuiltSelection {
+                bool built = false;
+                Route route{{0, 0, 0}, {}};
+                PreparedRoute prepared;
+            };
+            auto tryCommitBatch = [&](size_t batchBegin, int batchCount) {
+                std::vector<BuiltSelection> builds(static_cast<size_t>(batchCount));
+                auto buildTask = [&](int index) {
+                    const int net = candidateNets[batchBegin + size_t(index)];
+                    const auto& found = candidates.find(net)->second;
+                    auto& build = builds[size_t(index)];
+                    Route combined = *state[net].route;
+                    for (const auto& candidate : found) {
+                        for (const auto& edge : candidate.oldEdges) combined.edges.erase(edge);
+                        combined.edges.insert(candidate.newEdges.begin(), candidate.newEdges.end());
+                    }
+                    if (!normalizeRoute(*graph, net, combined)) return;
+                    const auto& incumbent = state[net].prepared;
+                    const PathQuality quality = graph->physicalQuality(combined.edges);
+                    if (!(quality.wire + 1e-7 < incumbent->wirelength() &&
+                          quality.cost + 1e-7 < incumbent->cost() &&
+                          quality.hbt.size() <= incumbent->hbtSites().size() &&
+                          quality.vias <= incumbent->vias() + maxViaGrowth)) return;
+                    try {
+                        const auto view = graph->readView(net);
+                        PreparedRoute prepared = graph->prepareRoute(net, combined);
+                        graph->validatePrepared(net, combined, prepared, &view);
+                        build.route = std::move(combined);
+                        build.prepared = std::move(prepared);
+                        build.built = true;
+                    } catch (const std::exception&) {
+                    }
+                };
+                if (componentCommitPool) componentCommitPool->run(batchCount, buildTask);
+                else for (int i = 0; i < batchCount; ++i) buildTask(i);
+                for (int index = 0; index < batchCount; ++index) {
+                    const int net = candidateNets[batchBegin + size_t(index)];
+                    const auto& found = candidates.find(net)->second;
+                    auto& build = builds[size_t(index)];
+                    bool anyAccepted = false;
+                    if (build.built && graph->replacePrepared(net, build.prepared)) {
+                        const auto& incumbent = state[net].prepared;
+                        wireSaved += incumbent->wirelength() - build.prepared->wirelength();
+                        viaSaved += static_cast<long long>(incumbent->vias()) -
+                                    static_cast<long long>(build.prepared->vias());
+                        hbtSaved += static_cast<long long>(incumbent->hbtSites().size()) -
+                                    static_cast<long long>(build.prepared->hbtSites().size());
+                        costSaved += incumbent->cost() - build.prepared->cost();
+                        state[net].route = std::make_shared<Route>(std::move(build.route));
+                        state[net].prepared = build.prepared;
+                        state[net].method = "portal_cut_flute_dp";
+                        state[net].reason.clear();
+                        acceptedComponents += found.size();
+                        anyAccepted = true;
+                    }
+                    if (!anyAccepted) {
+                        ++commitRejected;
+                        if (found.size() > 1) {
+                            std::vector<const BuiltComponent*> selection;
+                            selection.reserve(found.size());
+                            for (const auto& candidate : found) selection.push_back(&candidate);
+                            std::stable_sort(selection.begin(), selection.end(),
+                                [](const BuiltComponent* a, const BuiltComponent* b) {
+                                    return a->oldWire - a->newWire > b->oldWire - b->newWire;
+                                });
+                            size_t recovered = 0, attempts = 0;
+                            for (const BuiltComponent* candidate : selection) {
+                                if (attempts >= maxRecovery) break;
+                                ++attempts;
+                                ++recoveryAttempts;
+                                if (commitComponents(net, {candidate})) ++recovered;
+                            }
+                            if (recovered) {
+                                ++recoveredNets;
+                                recoveredComponents += recovered;
+                                anyAccepted = true;
+                            }
                         }
                     }
+                    if (anyAccepted) ++acceptedNets;
                 }
-                if (anyAccepted) ++acceptedNets;
+            };
+            for (size_t batchBegin = 0; batchBegin < candidateNets.size();
+                 batchBegin += size_t(commitBatch)) {
+                const int batchCount = int(std::min(size_t(commitBatch),
+                                                    candidateNets.size() - batchBegin));
+                tryCommitBatch(batchBegin, batchCount);
             }
+            componentCommitWall = secondsSince(componentCommitStart);
             graph->clearThreadSearchPrices();
+            const auto componentSaveStart = Clock::now();
             saveBest();
+            componentSaveWall = secondsSince(componentSaveStart);
         }
         report["component_dp_seconds"] = secondsSince(componentStart);
         report["component_dp_considered"] = considered;
@@ -6393,6 +6762,10 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         report["component_dp_hbt_saved"] = hbtSaved;
         report["component_dp_cost_saved"] = costSaved;
         report["component_dp_stop_reason"] = stopReason;
+        report["component_dp_prep_wall_seconds"] = componentPrepWall;
+        report["component_dp_solve_wall_seconds"] = componentSolveWall;
+        report["component_dp_commit_wall_seconds"] = componentCommitWall;
+        report["component_dp_save_wall_seconds"] = componentSaveWall;
     }
 
     // Realization-space layer/access refinement.  This is deliberately after
@@ -6407,11 +6780,15 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         double wireSaved = 0.0, costSaved = 0.0;
         long long viaSaved = 0, hbtSaved = 0;
         std::string stopReason = "COMPLETED";
+        double realizationPrepWall = 0.0, realizationComputeWall = 0.0,
+               realizationCommitWall = 0.0, realizationSaveWall = 0.0;
+        size_t realizationBatches = 0;
         bool incomplete = graph->overflowSquared() > 1e-20;
         for (const auto& st : state) if (!st.prepared) { incomplete = true; break; }
         if (incomplete) {
             stopReason = "INCOMPLETE_INPUT";
         } else {
+            const auto realizationPrepStart = Clock::now();
             graph->capacityPolicy(CapacityPolicy::JDAGFinalStrict);
             // Optimize the physical realization rather than the current search
             // prices.  Group/resource exchanges remain separate later stages.
@@ -6431,11 +6808,15 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             if (netLimited) work.resize(size_t(maxNets));
             const double seconds = positive(cfg, "realization_layer_dp_seconds", 20.0);
             Deadline deadline(seconds);
+            realizationPrepWall = secondsSince(realizationPrepStart);
             const uint64_t maxChecks = std::max<uint64_t>(1,
                 cfg.value("realization_layer_dp_max_checks", Json(4000000)).get<uint64_t>());
             const int realizationThreads = std::max(1, std::min(64,
                 cfg.value("realization_layer_dp_threads", Json(1)).get<int>()));
             if (realizationThreads == 1) deadline.limitChecks(maxChecks);
+            std::unique_ptr<ReusableParallelFor> realizationPool;
+            if (realizationThreads > 1)
+                realizationPool.reset(new ReusableParallelFor(realizationThreads));
             struct RealizationResult {
                 bool started = false, solved = false, buildFailed = false, solveFailed = false;
                 bool validationRejected = false, qualityRejected = false, timeout = false;
@@ -6451,8 +6832,10 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                 if (deadline.expired()) { stopReason = "TIME_LIMIT"; break; }
                 const int batchSize = int(std::min(size_t(realizationThreads),
                                                    work.size() - batchBegin));
+                ++realizationBatches;
                 std::vector<RealizationResult> results(static_cast<size_t>(batchSize));
-                parallelFor(batchSize, realizationThreads, [&](int index) {
+                const auto realizationComputeStart = Clock::now();
+                realizationPool->run(batchSize, [&](int index) {
                     const int net = work[batchBegin + size_t(index)].second;
                     auto& result = results[index];
                     if (deadline.expired() ||
@@ -6523,6 +6906,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                     }
                     graph->clearThreadSearchPrices();
                 });
+                realizationComputeWall += secondsSince(realizationComputeStart);
+                const auto realizationCommitStart = Clock::now();
                 bool sawTimeout = false;
                 for (auto& result : results) {
                     if (result.started) ++attempted;
@@ -6563,6 +6948,7 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                     state[net].reason.clear();
                     ++accepted;
                 }
+                realizationCommitWall += secondsSince(realizationCommitStart);
                 if (sawTimeout) {
                     stopReason = realizationThreads == 1 && deadline.checks() >= maxChecks
                         ? "WORK_LIMIT" : "TIME_LIMIT";
@@ -6571,7 +6957,9 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
             if (stopReason == "COMPLETED" && netLimited) stopReason = "NET_LIMIT";
             report["realization_dp_threads"] = realizationThreads;
             graph->clearThreadSearchPrices();
+            const auto realizationSaveStart = Clock::now();
             saveBest();
+            realizationSaveWall = secondsSince(realizationSaveStart);
         }
         report["realization_dp_seconds"] = secondsSince(realizationStart);
         report["realization_dp_attempted"] = attempted;
@@ -6590,6 +6978,11 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         report["realization_dp_hbt_saved"] = hbtSaved;
         report["realization_dp_cost_saved"] = costSaved;
         report["realization_dp_stop_reason"] = stopReason;
+        report["realization_dp_prep_wall_seconds"] = realizationPrepWall;
+        report["realization_dp_compute_wall_seconds"] = realizationComputeWall;
+        report["realization_dp_commit_wall_seconds"] = realizationCommitWall;
+        report["realization_dp_save_wall_seconds"] = realizationSaveWall;
+        report["realization_dp_batches"] = realizationBatches;
     }
 
     // Final safety fallback: only runs if any net is still unrouted or any

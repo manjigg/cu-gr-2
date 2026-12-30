@@ -1,4 +1,12 @@
 #include "PatternRoute.h"
+#include <mutex>
+
+namespace {
+std::mutex& patternFluteMutex() {
+    static std::mutex lock;
+    return lock;
+}
+}
 
 void SteinerTreeNode::preorder(
     std::shared_ptr<SteinerTreeNode> node, 
@@ -67,7 +75,11 @@ void PatternRoute::constructSteinerTree() {
             ys[i] = accessPoint.second.first.y;
             i++;
         }
-        Tree flutetree = flute(degree, xs, ys, ACCURACY);
+        Tree flutetree;
+        {
+            std::lock_guard<std::mutex> lock(patternFluteMutex());
+            flutetree = flute(degree, xs, ys, ACCURACY);
+        }
         const int numBranches = degree + degree - 2;
         vector<utils::PointT<int>> steinerPoints;
         steinerPoints.reserve(numBranches);
@@ -221,7 +233,11 @@ void PatternRoute::constructRoutingDAG() {
             ys[i] = accessPoint.second.first.y;
             i++;
         }
-        Tree flutetree = flute(degree, xs, ys, ACCURACY);
+        Tree flutetree;
+        {
+            std::lock_guard<std::mutex> lock(patternFluteMutex());
+            flutetree = flute(degree, xs, ys, ACCURACY);
+        }
         const int numBranches = degree + degree - 2;
         vector<utils::PointT<int>> steinerPoints;
         steinerPoints.reserve(numBranches);
