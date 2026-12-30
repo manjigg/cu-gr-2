@@ -1998,9 +1998,9 @@ SHA-256 `afca23a321f466806509eeadb5c6932137f3ae34d9b3818d58ea694ed36736f2`）。
   GR 输出，复制后重新 validator 7/7 `PASSED`）。
 - 10 轮驱动复用临时 work 目录，因此最快的 R8（57.664 s）完整 guide 未保留；保存的
   完整 GR 输出为 R10（RT 58.687 s，WL 11,355,902.62 µm / via 3,631,907 / HBT 61,292，
-  为该 10 轮同配置/同二进制结果，与 R8 差异极小）。详细布线基于保存的
-  `GR/selected_R10` 启动，输出位于 `result-3/timeopt-realization-coroute/DR/`，
-  详细结果待运行结束后补录。
+  为该 10 轮同配置/同二进制结果，与 R8 差异极小）。详细布线已基于保存的
+  `GR/selected_R10` 完成，输出位于 `result-3/timeopt-realization-coroute/DR/`，
+  完整结果见 §32.5。
 - 回归测试：`paper4_dp_equivalence` PASSED、`coroute_math_test` PASSED。
 
 ### 32.4 时间下降的量化拆解（R15 R10 → R16 R10 同轮对照）
@@ -2037,3 +2037,51 @@ SHA-256 `afca23a321f466806509eeadb5c6932137f3ae34d9b3818d58ea694ed36736f2`）。
   60.506→44.558 s（−26.4%）；WL 11,358,844.7→11,355,241.1 µm（−0.032%），
   via 3,631,564.5→3,631,702.0（+0.004%），HBT 61,270.5→61,288.5（+0.029%）。
   即时间下降来自并行化与调度优化，质量基本持平且 WL 略好，没有用降低质量换时间。
+
+### 32.5 完整 7-case 详细布线结果
+
+详细布线使用 OpenROAD/TritonRoute（`/home/wanghh/h3d/OpenROAD/detailroute-3dchange/bin/openroad`，
+SHA-256 `5d70e3bb581451c436721b66017e51aaf5fcede96cc94f9c9671b0808ec043e7`），
+参数 `--jobs 7 --threads 8 --or-seed 0 --geometry-tool /home/wanghh/h3d/OpenROAD/detailroute-3dchange`，
+输入为 `result-3/timeopt-realization-coroute/GR/selected_R10`（GR RT 合计 58.687 s；
+分支 10 轮最快 GR RT 为 R8 的 57.664 s）。批次运行时间约 **3 小时 27 分 27 秒（12,447 s）**；
+各 case `detail_wall_seconds` 合计 43,762.6 s（12.16 h）。
+
+| case | Detailed WL (µm) | Detailed Via | HBT | DRC | joint | geometry | provenance | 状态 |
+|---|---:|---:|---:|---:|---|---|---|---|
+| aes | 151,427 | 122,063 | 408 | 0 | passed | passed | PASSED | PASSED |
+| tinyRocket | 329,163 | 201,354 | 1,971 | 0 | passed | passed | PASSED | PASSED |
+| ethmac | 395,971 | 209,061 | 3,784 | 0 | passed | passed | PASSED | PASSED |
+| mor1kx | 1,326,999 | 518,221 | 4,667 | 0 | passed | passed | PASSED | PASSED |
+| jpegencode | 2,479,118 | 1,382,723 | 17,439 | 0 | passed | passed | PASSED | PASSED |
+| ariane | 3,077,487 | 1,324,323 | 15,778 | 0 | passed | passed | PASSED | PASSED |
+| bp | 4,399,134 | 1,858,867 | 17,245 | 0 | passed | passed | PASSED | PASSED |
+| **合计** | **12,159,299** | **5,616,612** | **61,292** | **0** | **7/7 passed** | **7/7 passed** | **7/7 PASSED** | **7/7 PASSED** |
+
+与已完整验证的分支详细结果对比：
+
+| 版本 | Detailed WL (µm) | Detailed Via | HBT | DRC | 详细验证 | 相对 timeopt 的 dWL | dVia | dHBT |
+|---|---:|---:|---:|---:|---|---:|---:|---:|
+| `finaltry-time3` W_r6 | 12,192,065 | 5,644,613 | 61,175 | 0 | 7/7 PASSED | +0.269% | +0.496% | −0.191% |
+| `f2f-coroute` v3 R_r2 | 12,182,988 | 5,643,157 | 61,207 | 0 | 7/7 PASSED | +0.194% | +0.470% | −0.139% |
+| `realization-coroute`（R10 GR） | 12,162,358 | 5,619,821 | 61,278 | 0 | 7/7 PASSED | +0.025% | +0.057% | −0.023% |
+| **`timeopt-realization-coroute`（R10 GR）** | **12,159,299** | **5,616,612** | 61,292 | 0 | **7/7 PASSED** | — | — | — |
+
+- 当前分支详细 WL 为四者最低：比 `realization-coroute` 低 3,059 µm（−0.025%），
+  比 `f2f-coroute` 低 23,689 µm（−0.194%），比 `finaltry-time3` 低 32,766 µm（−0.269%）；
+- 详细 via 也为四者最低：比 `realization-coroute` 少 3,209（−0.057%），
+  比 `f2f-coroute` 少 26,545（−0.470%），比 `finaltry-time3` 少 28,001（−0.496%）；
+- HBT 比 `realization-coroute` 多 14（+0.023%），比 `f2f-coroute` 多 85（+0.139%），
+  比 `finaltry-time3` 多 117（+0.191%）；
+- 按固定成本 WL + via + 4×HBT：当前分支 **18,021,079**，比 `realization-coroute`
+  低 0.035%，比 `f2f-coroute` 低 0.276%，比 `finaltry-time3` 低 0.334%；
+- 详细布线批次 wall 约 3h27m，也短于 `realization-coroute`（3h51m）、
+  `finaltry-time3`（4h33m）和 `f2f-coroute`（5h25m）。
+
+产物：
+
+- 汇总表：`result-3/timeopt-realization-coroute/DR/DR_results.xlsx`
+  （`DR_summary` / `totals` / `info` 三个 sheet，含 top/bottom WL、via、HBT、GR 对比、
+  DRC、joint/geometry/provenance、耗时）及 `final_dr_summary.json`；
+- 详细布线直接结果：`result-3/timeopt-realization-coroute/DR/<case>/`；
+- 7/7 均 top/bottom DRC 0、joint connectivity passed、geometry passed、provenance PASSED。
