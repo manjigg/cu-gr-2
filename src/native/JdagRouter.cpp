@@ -5132,6 +5132,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
     // pipeline before CoRoute: Stages 2/3 have already run on the prepared
     // subset, and Stage 4 now feeds back into local topology/exchange below.
     if (corouteActive) {
+        report["maze_sections_pre_stage4"] = mazeSectionProfile();
+        resetMazeSectionProfile();
         const auto completionStart = Clock::now();
         double completionStartPrice = 0.0, completionStartSync = 0.0;
         if (coroute.dynamic_prices) {
@@ -5182,6 +5184,13 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         std::vector<long long> completionPassWork, completionPassLarge;
         double completionComputeWall = 0.0, completionCommitWall = 0.0,
                completionWorkBuildWall = 0.0;
+        double completionMazeThreadSeconds = 0.0,
+               completionValidationThreadSeconds = 0.0;
+        uint64_t completionRejectHbt = 0, completionRejectLanding = 0,
+                 completionRejectWireVia = 0, completionRejectOther = 0;
+        double completionClassifySeconds = 0.0;
+        std::unordered_map<int, std::vector<int>> completionHbtConflictSites;
+        size_t completionHbtSpreadReordered = 0;
         std::unique_ptr<ReusableParallelFor> completionPool;
         if (completionThreads > 1)
             completionPool.reset(new ReusableParallelFor(completionThreads));
@@ -5242,6 +5251,87 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                     work.swap(mixed);
                 }
             }
+            if (cfg.value("completion_spread_hbt_conflict", true) &&
+                !completionHbtConflictSites.empty() && completionThreads > 1 &&
+                work.size() > size_t(completionBatch)) {
+                const size_t N = work.size();
+                const size_t B = size_t(std::max(1, completionBatch));
+                const size_t G = (N + B - 1) / B;
+                std::vector<std::vector<int>> batches(G);
+                std::vector<std::vector<int>> batchSites(G);
+                std::vector<size_t> capacity(G, B);
+                if (N > (G - 1) * B) capacity[G - 1] = N - (G - 1) * B;
+                std::vector<int> ordered;
+                ordered.reserve(N);
+                std::vector<int> conflicted, regular;
+                for (int net : work) {
+                    auto at = completionHbtConflictSites.find(net);
+                    if (at != completionHbtConflictSites.end() && !at->second.empty())
+                        conflicted.push_back(net);
+                    else
+                        regular.push_back(net);
+                }
+                std::stable_sort(conflicted.begin(), conflicted.end(),
+                    [&](int a, int b) {
+                        const auto& sa = completionHbtConflictSites.at(a);
+                        const auto& sb = completionHbtConflictSites.at(b);
+                        return sa.size() > sb.size() ||
+                               (sa.size() == sb.size() && a < b);
+                    });
+                ordered.insert(ordered.end(), conflicted.begin(), conflicted.end());
+                ordered.insert(ordered.end(), regular.begin(), regular.end());
+                auto overlapCount = [&](const std::vector<int>& hot,
+                                        const std::vector<int>& used) {
+                    size_t hits = 0;
+                    for (int site : hot)
+                        if (std::binary_search(used.begin(), used.end(), site)) ++hits;
+                    return hits;
+                };
+                for (int net : ordered) {
+                    std::vector<int> empty;
+                    const auto at = completionHbtConflictSites.find(net);
+                    const std::vector<int>& hot =
+                        at == completionHbtConflictSites.end() ? empty : at->second;
+                    size_t best = G;
+                    size_t bestOverlap = std::numeric_limits<size_t>::max();
+                    size_t bestSize = std::numeric_limits<size_t>::max();
+                    for (size_t g = 0; g < G; ++g) {
+                        if (batches[g].size() >= capacity[g]) continue;
+                        const size_t ov = overlapCount(hot, batchSites[g]);
+                        if (ov < bestOverlap ||
+                            (ov == bestOverlap && batches[g].size() < bestSize)) {
+                            best = g;
+                            bestOverlap = ov;
+                            bestSize = batches[g].size();
+                            if (ov == 0 && bestSize == 0) break;
+                        }
+                    }
+                    if (best == G) {
+                        // Capacity fallback (should not happen because sizes sum
+                        // to N); keep the net in the least loaded batch.
+                        for (size_t g = 0; g < G; ++g)
+                            if (best == G || batches[g].size() < batches[best].size()) best = g;
+                    }
+                    batches[best].push_back(net);
+                    for (int site : hot) {
+                        auto it = std::lower_bound(batchSites[best].begin(),
+                                                   batchSites[best].end(), site);
+                        if (it == batchSites[best].end() || *it != site)
+                            batchSites[best].insert(it, site);
+                    }
+                }
+                std::vector<int> mixed;
+                mixed.reserve(N);
+                for (const auto& batch : batches)
+                    mixed.insert(mixed.end(), batch.begin(), batch.end());
+                size_t moved = 0;
+                for (size_t i = 0; i < N; ++i)
+                    if (mixed[i] != work[i]) ++moved;
+                if (moved) {
+                    work.swap(mixed);
+                    ++completionHbtSpreadReordered;
+                }
+            }
             completionWorkBuildWall += secondsSince(workBuildStart);
             completionPassWork.push_back(static_cast<long long>(work.size()));
             if (work.empty()) break;
@@ -5280,6 +5370,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                         ++counters.stage3Attempts;
                         mazeSeconds += candidate.mazeSeconds;
                         validationSeconds += candidate.validationSeconds;
+                        completionMazeThreadSeconds += candidate.mazeSeconds;
+                        completionValidationThreadSeconds += candidate.validationSeconds;
                         if (candidate.timeout) ++counters.mazeTimeouts;
                         if (!candidate.solved) {
                             state[net].reason = candidate.reason;
@@ -5323,9 +5415,40 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                         }
                         if (commitOutcome == 0) continue;
                         // The batch snapshot is stale after an earlier commit
-                        // in the same batch.  Defer to the next pass instead of
-                        // re-running a serial search here: the next pass reads
-                        // a fresh snapshot and batches the survivors together.
+                        // in the same batch.  Attribute the rejection from the
+                        // live ledger before deferring it to the next pass.
+                        {
+                            const auto classifyStart = Clock::now();
+                            auto liveView = graph->readView(net);
+                            std::vector<int> conflictSites;
+                            uint64_t landingHits = 0, wireViaHits = 0;
+                            const auto kind = graph->diagnoseCommitConflict(
+                                net, candidate.route, candidate.prepared, &liveView,
+                                &conflictSites, &landingHits, &wireViaHits);
+                            switch (kind) {
+                                case RoutingGraph::CommitConflictKind::HbtExclusive:
+                                    ++completionRejectHbt; break;
+                                case RoutingGraph::CommitConflictKind::LandingResource:
+                                    ++completionRejectLanding; break;
+                                case RoutingGraph::CommitConflictKind::WireViaCapacity:
+                                    ++completionRejectWireVia; break;
+                                case RoutingGraph::CommitConflictKind::Other:
+                                    ++completionRejectOther; break;
+                                case RoutingGraph::CommitConflictKind::None:
+                                default:
+                                    // Commit can still fail on a stale batch
+                                    // snapshot without a single dominant
+                                    // resource category; keep it separate.
+                                    ++completionRejectOther; break;
+                            }
+                            if (!conflictSites.empty()) {
+                                auto& hot = completionHbtConflictSites[net];
+                                hot.insert(hot.end(), conflictSites.begin(), conflictSites.end());
+                                std::sort(hot.begin(), hot.end());
+                                hot.erase(std::unique(hot.begin(), hot.end()), hot.end());
+                            }
+                            completionClassifySeconds += secondsSince(classifyStart);
+                        }
                         ++completionBatchConflicts;
                         if (!state[net].prepared)
                             state[net].reason = "RESOURCE_CONFLICT";
@@ -5452,6 +5575,8 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
                         ++counters.stage3Attempts;
                         mazeSeconds += candidate.mazeSeconds;
                         validationSeconds += candidate.validationSeconds;
+                        completionMazeThreadSeconds += candidate.mazeSeconds;
+                        completionValidationThreadSeconds += candidate.validationSeconds;
                         if (candidate.timeout) ++counters.mazeTimeouts;
                         if (!candidate.solved) continue;
                         const auto oldPrepared = state[net].prepared;
@@ -5509,8 +5634,22 @@ int routeF2fJdag(MultiDieDesign& model, const std::string& output) {
         report["coroute_stage4_completion_threads"] = completionThreads;
         report["coroute_stage4_completion_batches"] = completionParallelBatches;
         report["coroute_stage4_completion_batch_conflicts"] = completionBatchConflicts;
+        report["coroute_stage4_commit_reject_hbt_exclusive"] = completionRejectHbt;
+        report["coroute_stage4_commit_reject_landing_resource"] = completionRejectLanding;
+        report["coroute_stage4_commit_reject_wire_via_capacity"] = completionRejectWireVia;
+        report["coroute_stage4_commit_reject_other"] = completionRejectOther;
+        report["coroute_stage4_commit_reject_diagnose_seconds"] = completionClassifySeconds;
+        report["coroute_stage4_commit_conflict_hbt_nets"] = completionHbtConflictSites.size();
+        report["coroute_stage4_spread_hbt_conflict"] =
+            cfg.value("completion_spread_hbt_conflict", true);
+        report["coroute_stage4_spread_hbt_conflict_reordered_passes"] =
+            completionHbtSpreadReordered;
         report["coroute_stage4_completion_compute_wall_seconds"] = completionComputeWall;
         report["coroute_stage4_completion_commit_wall_seconds"] = completionCommitWall;
+        report["coroute_stage4_completion_maze_thread_seconds"] = completionMazeThreadSeconds;
+        report["coroute_stage4_completion_validation_thread_seconds"] =
+            completionValidationThreadSeconds;
+        report["maze_sections_scope"] = "stage4_strict_completion_and_later_stage4";
         report["coroute_stage4_completion_start_price_seconds"] = completionStartPrice;
         report["coroute_stage4_completion_start_sync_seconds"] = completionStartSync;
         report["coroute_stage4_completion_end_save_seconds"] = polishSaveSeconds;

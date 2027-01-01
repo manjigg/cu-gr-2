@@ -352,6 +352,29 @@ public:
         }
         return double(g.getEdgeLength(dir,edge.a[dir]))/g.getLibDBU();
     }
+    // Base physical cost of one unit edge without capacity, congestion or
+    // dynamic search prices.  Used by the admissible coarse lower bound and
+    // by lower-bound exports; never used as a routing decision cost.
+    double baseEdgeCost(const Edge& edge) const {
+        if(edge.type==GREdgeType::WIRE) return wireWeight*wireUm(edge);
+        if(edge.type==GREdgeType::VIA) return viaWeight;
+        return hbtWeight;
+    }
+    double wireWeightValue() const {return wireWeight;}
+    double viaWeightValue() const {return viaWeight;}
+    double hbtWeightValue() const {return hbtWeight;}
+    double congestionWeightValue() const {return congestionWeight;}
+    enum class CommitConflictKind {
+        None, HbtExclusive, LandingResource, WireViaCapacity, Other
+    };
+    // Best-effort attribution of why committing `prepared` would be rejected
+    // under the current ledger/view.  Used only for diagnostics; it does not
+    // alter routing or commit behavior.
+    CommitConflictKind diagnoseCommitConflict(
+        int net,const Route& route,const PreparedRoute& prepared,
+        const ResourceReadView* view=nullptr,
+        std::vector<int>* conflictingSites=nullptr,
+        uint64_t* landingConflicts=nullptr,uint64_t* wireViaConflicts=nullptr) const;
     Demand resources(const Edges& edges) const;
     double capacity(Resource id) const;
     ResourceLocation location(Resource id) const;

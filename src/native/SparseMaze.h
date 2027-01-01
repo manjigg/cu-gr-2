@@ -22,6 +22,7 @@ struct MazeEffort {
 // the calling thread's counters are reported; single-thread runs see all of
 // it.  No routing decision depends on these values.
 Json mazeSectionProfile();
+void resetMazeSectionProfile();
 class SparseMaze {
 public:
     SparseMaze(const RoutingGraph& graph,int netId,const Deadline& deadline,const ResourceReadView* snapshot=nullptr,MazeEffort* counters=nullptr,

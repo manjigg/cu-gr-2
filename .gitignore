@@ -42,3 +42,5 @@ experiments/gpu_maze_probe/gpu_*
 resopen3dbench
 resopen3dbench_wr6
 docs/realization-coroute
+build-gpu-maze/
+build-maze-cpu-check/

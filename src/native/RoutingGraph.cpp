@@ -1332,6 +1332,53 @@ bool RoutingGraph::strictAvailable(const RouteResourceSummary& summary,const Res
         if(r.second+externalDemand(r.first,view)>capacity(r.first)+1e-12) return false;
     return true;
 }
+RoutingGraph::CommitConflictKind RoutingGraph::diagnoseCommitConflict(
+        int net,const Route& route,const PreparedRoute& prepared,
+        const ResourceReadView* view,std::vector<int>* conflictingSites,
+        uint64_t* landingConflicts,uint64_t* wireViaConflicts) const {
+    if(!prepared || prepared->graph!=this || prepared->net!=net) return CommitConflictKind::Other;
+    if(view) checkView(net,view);
+    const std::vector<int>* released=releasedSites(view);
+    if(!availableSites(prepared->sites,released,view)) {
+        for(int site:prepared->sites) {
+            if(!availableSites(std::vector<int>{site},released,view)) {
+                if(conflictingSites) conflictingSites->push_back(site);
+            }
+        }
+        return CommitConflictKind::HbtExclusive;
+    }
+    std::unordered_set<Resource> landingResources;
+    for(const auto& edge:route.edges) {
+        if(edge.type!=GREdgeType::VIA) continue;
+        for(GRPoint p:{edge.a,edge.b}) {
+            const Footprint fp=landingFootprint(p);
+            if(fp.demand<=0) continue;
+            if(fp.high) landingResources.insert(pointId(p));
+            if(fp.low) {
+                GRPoint q=p;
+                --q[model.dies[q.dieIdx]->grid.getLayerDirection(q.layerIdx)];
+                landingResources.insert(pointId(q));
+            }
+        }
+    }
+    uint64_t landing=0,wireVia=0;
+    CommitConflictKind result=CommitConflictKind::None;
+    for(const auto& r:prepared->demand) {
+        if(capacityAllows(r.first,r.second+externalDemand(r.first,view))) continue;
+        if(r.first>=2*volume) return CommitConflictKind::HbtExclusive;
+        if(landingResources.count(r.first)) {
+            ++landing;
+            if(result==CommitConflictKind::None) result=CommitConflictKind::LandingResource;
+        } else {
+            ++wireVia;
+            if(result==CommitConflictKind::None) result=CommitConflictKind::WireViaCapacity;
+        }
+    }
+    if(landingConflicts) *landingConflicts=landing;
+    if(wireViaConflicts) *wireViaConflicts=wireVia;
+    if(result!=CommitConflictKind::None) return result;
+    return CommitConflictKind::None;
+}
 double RoutingGraph::searchCost(const RouteResourceSummary& summary) const {
     if(summary.graph!=this) throw std::invalid_argument("Foreign route summary");
     double value=summary.cost();

@@ -1,10 +1,19 @@
 #include "SparseMaze.h"
 #include "Profile.h"
 #include "JdagTypes.h"
+#include "MazeTask.h"
 #include <algorithm>
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <queue>
+#include <unordered_map>
 #ifdef HAVE_CUDA_SELECT
 #include "GpuSelect.h"
+#endif
+#ifdef HAVE_CUDA_MAZE
+#include "GpuMaze.h"
 #endif
 
 namespace native3d {
@@ -37,14 +46,49 @@ void MazeEffort::observe(const std::vector<Resource>& resources) {
     }
 }
 namespace {
-struct MazeSections {
-    double select=0,setup=0,seed=0,search=0,validate=0;
-    uint64_t passes=0,seeds=0;
-};
-thread_local MazeSections mazeSections;
-double elapsed(std::chrono::steady_clock::time_point a,std::chrono::steady_clock::time_point b) {
-    return std::chrono::duration<double>(b-a).count();
+using MazeClock=std::chrono::steady_clock;
+inline uint64_t elapsedNs(MazeClock::time_point a,MazeClock::time_point b) {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(b-a).count());
 }
+inline void addNs(std::atomic<uint64_t>& slot,uint64_t ns) {
+    if(ns) slot.fetch_add(ns,std::memory_order_relaxed);
+}
+// Worker threads update these atomics directly, so the final report includes
+// all completion/polish/reconnect threads rather than only the main thread.
+struct MazeProfile {
+    std::atomic<uint64_t> selectNs{0},setupNs{0},seedNs{0},searchNs{0},validateNs{0},retryNs{0};
+    std::atomic<uint64_t> passes{0},seeds{0},growCalls{0},validateFailures{0},retries{0};
+    std::atomic<uint64_t> lbBuildNs{0},lbQueryNs{0},lbQueries{0},lbBuilds{0};
+    std::atomic<uint64_t> gpuBuildNs{0},gpuCalls{0},gpuSuccess{0},gpuFallback{0},
+                          gpuTimeout{0},gpuOom{0},gpuTransferNs{0},gpuComputeNs{0},
+                          gpuBacktrackNs{0},gpuRounds{0};
+    std::atomic<uint64_t> windowBuckets[8] = {};
+    std::atomic<uint64_t> maxWindowNodes{0};
+    std::mutex wallMutex;
+    int activeGrow=0;
+    MazeClock::time_point activeStart{};
+    uint64_t activeWallNs=0;
+};
+MazeProfile& mazeProfile() {
+    static MazeProfile profile;
+    return profile;
+}
+struct GrowWallScope {
+    MazeProfile& profile;
+    explicit GrowWallScope(MazeProfile& p):profile(p) {
+        std::lock_guard<std::mutex> lock(profile.wallMutex);
+        if(profile.activeGrow++==0) profile.activeStart=MazeClock::now();
+        profile.growCalls.fetch_add(1,std::memory_order_relaxed);
+    }
+    ~GrowWallScope() {
+        const auto end=MazeClock::now();
+        std::lock_guard<std::mutex> lock(profile.wallMutex);
+        if(--profile.activeGrow==0)
+            profile.activeWallNs+=elapsedNs(profile.activeStart,end);
+    }
+    GrowWallScope(const GrowWallScope&)=delete;
+    GrowWallScope& operator=(const GrowWallScope&)=delete;
+};
 // Compact A* label (16 bytes vs 40): predecessor is encoded as a unit move
 // direction for WIRE/VIA, or (site, transition index) for HBT, and recovered
 // during path backtrace.  Layout of Label::meta:
@@ -216,8 +260,430 @@ public:
     }
 };
 }
+
+namespace {
+struct DualHbtCacheEntry {
+    GRPoint a, b;
+    int site=-1;
+    double cost=0.0;
+};
+struct DualHbtCache {
+    bool built=false;
+    std::vector<DualHbtCacheEntry> edges;
+};
+int estimateWindowNodes(const RoutingGraph& graph,const int64_t insideLow[2],
+                        const int64_t insideHigh[2],bool bounded);
+// Build a self-contained dual-die task from the exact online search state.
+// The crop is the intersection of the real insideXY window with each die's
+// grid; costs are produced with the same stepCostStage3(Strict) call used by
+// the A* loop, and HBT transitions remain a separate explicit edge table.
+bool buildDualMazeTask(
+        const RoutingGraph& graph,int net,const ResourceReadView* view,
+        const std::vector<GRPoint>& sources,const std::vector<GRPoint>& targets,
+        const std::vector<int> (&lines)[2][2],
+        bool cross,bool allowDieDetour,bool bounded,
+        const int64_t insideLow[2],const int64_t insideHigh[2],
+        const int64_t lo[2],const int64_t hi[2],
+        const int64_t treeLow[2],const int64_t treeHigh[2],
+        const Edges& excluded,bool strictStage3,int stride,int expansionLevel,
+        int64_t nearestL1,double bondDistancePrice,MazeSearchTask& task,
+        DualHbtCache* hbtCache=nullptr) {
+    task = MazeSearchTask();
+    task.version=3;
+    task.net=net;
+    task.pins=int(graph.terminals(net).size());
+    task.stride=stride;
+    task.expansionLevel=expansionLevel;
+    task.strictStage3=strictStage3;
+    task.hbtEnabled=(cross||allowDieDetour);
+    task.bounded=bounded;
+    task.nearestL1=nearestL1;
+    task.distancePrice=bondDistancePrice;
+    task.wireWeight=graph.wireWeightValue();
+    task.viaWeight=graph.viaWeightValue();
+    task.hbtWeight=graph.hbtWeightValue();
+    for(int a:{0,1}) {
+        task.insideLow[a]=insideLow[a];
+        task.insideHigh[a]=insideHigh[a];
+        task.lo[a]=lo[a];
+        task.hi[a]=hi[a];
+        task.treeLow[a]=treeLow[a];
+        task.treeHigh[a]=treeHigh[a];
+    }
+    const int layers0=int(graph.model.dies[0]->grid.getNumLayers());
+    const int layers1=int(graph.model.dies[1]->grid.getNumLayers());
+    task.layerOffset[0]=0;
+    task.layerOffset[1]=layers0;
+    task.nGlobalLayers=layers0+layers1;
+    task.layerDistance.assign(size_t(task.nGlobalLayers)*task.nGlobalLayers,0.0);
+    for(int i=0;i<task.nGlobalLayers;++i)
+        for(int j=0;j<task.nGlobalLayers;++j)
+            task.layerDistance[size_t(i)*task.nGlobalLayers+j]=graph.layerDistance(i,j);
+    for(int d=0;d<2;++d) {
+        const auto& grid=graph.model.dies[d]->grid;
+        auto& die=task.dies[d];
+        die.fullW=int(grid.getSize(0));
+        die.fullH=int(grid.getSize(1));
+        die.layers=int(grid.getNumLayers());
+        die.layerDir.resize(size_t(die.layers));
+        for(int l=0;l<die.layers;++l)
+            die.layerDir[size_t(l)]=int(grid.getLayerDirection(l));
+        int xlo=0,xhi=die.fullW-1,ylo=0,yhi=die.fullH-1;
+        if(bounded) {
+            const auto& tr=graph.model.dies[d]->transform;
+            int localAxisForBondedAxis[2]={0,0};
+            for(int a=0;a<2;++a) {
+                if(tr.axes[a]<0||tr.axes[a]>1) return false;
+                localAxisForBondedAxis[tr.axes[a]]=a;
+            }
+            auto rangeForLocal=[&](int localAxis,int fullSize,int& outLo,int& outHi){
+                const int bondedAxis=localAxisForBondedAxis[localAxis];
+                outLo=INT_MAX;outHi=INT_MIN;
+                for(int q=0;q<fullSize;++q) {
+                    GRPoint p(d,0,localAxis==0?q:0,localAxis==1?q:0);
+                    const XY c=graph.center(p);
+                    const int64_t v=c[bondedAxis];
+                    if(v>=insideLow[bondedAxis]&&v<=insideHigh[bondedAxis]) {
+                        outLo=std::min(outLo,q);
+                        outHi=std::max(outHi,q);
+                    }
+                }
+                return outLo<=outHi;
+            };
+            if(!rangeForLocal(0,die.fullW,xlo,xhi)||
+               !rangeForLocal(1,die.fullH,ylo,yhi)) {
+                die.w=0;die.h=0;die.x0=0;die.y0=0;
+            } else {
+                die.x0=xlo;die.y0=ylo;die.w=xhi-xlo+1;die.h=yhi-ylo+1;
+            }
+        } else {
+            die.x0=0;die.y0=0;die.w=die.fullW;die.h=die.fullH;
+        }
+    }
+    task.dies[0].offset=0;
+    task.dies[1].offset=task.dies[0].nodeCount();
+    task.totalNodes=task.dies[0].nodeCount()+task.dies[1].nodeCount();
+    if(task.totalNodes<=0) return false;
+    auto onLineAt=[&](int d,int axis,int pos) {
+        const auto& vec=lines[d][axis];
+        if(std::binary_search(vec.begin(),vec.end(),pos)) return true;
+        return (cross||allowDieDetour)&&graph.landingLine(d,axis,pos);
+    };
+    for(int d=0;d<2;++d) {
+        auto& die=task.dies[d];
+        if(die.w<=0||die.h<=0) continue;
+        die.lineX.assign(size_t(die.w),0);
+        die.lineY.assign(size_t(die.h),0);
+        for(int i=0;i<die.w;++i)
+            die.lineX[size_t(i)]=onLineAt(d,0,die.x0+i)?1:0;
+        for(int j=0;j<die.h;++j)
+            die.lineY[size_t(j)]=onLineAt(d,1,die.y0+j)?1:0;
+        const size_t count=size_t(die.nodeCount());
+        die.wireCost.assign(count,std::numeric_limits<double>::infinity());
+        die.viaCost.assign(count,std::numeric_limits<double>::infinity());
+        die.centerX.resize(size_t(die.w)*die.h);
+        die.centerY.resize(size_t(die.w)*die.h);
+        for(int ly=0;ly<die.h;++ly) for(int lx=0;lx<die.w;++lx) {
+            const XY c=graph.center(GRPoint(d,0,die.x0+lx,die.y0+ly));
+            die.centerX[size_t(ly)*die.w+lx]=c[0];
+            die.centerY[size_t(ly)*die.w+lx]=c[1];
+        }
+        const auto& grid=graph.model.dies[d]->grid;
+        for(int l=0;l<die.layers;++l) {
+            const int dir=die.layerDir[size_t(l)];
+            for(int ly=0;ly<die.h;++ly) for(int lx=0;lx<die.w;++lx) {
+                const int fullX=die.x0+lx,fullY=die.y0+ly;
+                const GRPoint p(d,l,fullX,fullY);
+                const int li=die.localIndex(l,lx,ly);
+                if(l>=1) {
+                    const bool lineOK=dir==0?die.lineY[size_t(ly)]!=0
+                                             :die.lineX[size_t(lx)]!=0;
+                    const bool neighborInside=dir==0?(lx+1<die.w):(ly+1<die.h);
+                    if(lineOK&&neighborInside) {
+                        GRPoint q=p;q[dir]+=1;
+                        const Edge e(p,q,GREdgeType::WIRE);
+                        const double cost=strictStage3
+                            ?graph.stepCostStage3Strict(net,e,view)
+                            :graph.stepCostStage3(net,e,view);
+                        if(std::isfinite(cost)) die.wireCost[size_t(li)]=cost;
+                    }
+                }
+                if(l+1<die.layers&&die.lineX[size_t(lx)]&&die.lineY[size_t(ly)]) {
+                    const bool exists=graph.model.dies[d]->design->viaTypes().count({l,l+1});
+                    if(exists) {
+                        GRPoint q=p;q.layerIdx=l+1;
+                        const Edge e(p,q,GREdgeType::VIA);
+                        const double cost=strictStage3
+                            ?graph.stepCostStage3Strict(net,e,view)
+                            :graph.stepCostStage3(net,e,view);
+                        if(std::isfinite(cost)) die.viaCost[size_t(li)]=cost;
+                    }
+                }
+            }
+        }
+    }
+    for(const auto& p:sources) {
+        const int node=task.pointToNode(p.dieIdx,p.layerIdx,p.x,p.y);
+        if(node<0) return false;
+        task.sources.push_back(node);
+    }
+    for(const auto& p:targets) {
+        const int node=task.pointToNode(p.dieIdx,p.layerIdx,p.x,p.y);
+        if(node<0) return false;
+        task.targets.push_back(node);
+    }
+    if(task.hbtEnabled) {
+        if(hbtCache) {
+            if(!hbtCache->built) {
+                for(const auto& item:graph.sites) {
+                    for(const auto& e:item.second.transitions) {
+                        if(e.type!=GREdgeType::HBT) continue;
+                        const double cost=strictStage3
+                            ?graph.stepCostStage3Strict(net,e,view)
+                            :graph.stepCostStage3(net,e,view);
+                        if(!std::isfinite(cost)) continue;
+                        hbtCache->edges.push_back({e.a,e.b,e.site,cost});
+                    }
+                }
+                hbtCache->built=true;
+            }
+            for(const auto& entry:hbtCache->edges) {
+                const int na=task.pointToNode(entry.a.dieIdx,entry.a.layerIdx,entry.a.x,entry.a.y);
+                const int nb=task.pointToNode(entry.b.dieIdx,entry.b.layerIdx,entry.b.x,entry.b.y);
+                if(na<0||nb<0) continue;
+                task.hbtEdges.push_back({na,nb,entry.site,entry.cost});
+            }
+        } else {
+            for(const auto& item:graph.sites) {
+                for(const auto& e:item.second.transitions) {
+                    if(e.type!=GREdgeType::HBT) continue;
+                    const int na=task.pointToNode(e.a.dieIdx,e.a.layerIdx,e.a.x,e.a.y);
+                    const int nb=task.pointToNode(e.b.dieIdx,e.b.layerIdx,e.b.x,e.b.y);
+                    if(na<0||nb<0) continue;
+                    const double cost=strictStage3
+                        ?graph.stepCostStage3Strict(net,e,view)
+                        :graph.stepCostStage3(net,e,view);
+                    if(!std::isfinite(cost)) continue;
+                    task.hbtEdges.push_back({na,nb,e.site,cost});
+                }
+            }
+        }
+    }
+    for(const auto& e:excluded) {
+        MazeTaskExcluded ex;
+        ex.type=int(e.type);
+        ex.site=e.site;
+        ex.a=task.pointToNode(e.a.dieIdx,e.a.layerIdx,e.a.x,e.a.y);
+        ex.b=task.pointToNode(e.b.dieIdx,e.b.layerIdx,e.b.x,e.b.y);
+        if(ex.type==2) {
+            if(ex.a<0||ex.b<0) continue;
+        } else if(ex.a<0||ex.b<0) continue;
+        task.excluded.push_back(ex);
+    }
+    applyMazeTaskExclusions(task);
+    return true;
+}
+
+struct DualExportState {
+    bool init=false;
+    std::string dir;
+    int remaining=0,minPins=1,maxPins=1<<30,minWindow=0,maxNodes=0;
+    int skip=0;
+    int64_t minL1=0;
+    bool stage4Only=false;
+    int counter=0;
+};
+
+bool exportDualMazeTask(
+        const RoutingGraph& graph,int net,const ResourceReadView* view,
+        const std::vector<GRPoint>& sources,const std::vector<GRPoint>& targets,
+        const std::vector<int> (&lines)[2][2],
+        bool cross,bool allowDieDetour,bool bounded,
+        const int64_t insideLow[2],const int64_t insideHigh[2],
+        const int64_t lo[2],const int64_t hi[2],
+        const int64_t treeLow[2],const int64_t treeHigh[2],
+        const Edges& excluded,bool strictStage3,int stride,int expansionLevel,
+        int64_t nearestL1,double bondDistancePrice) {
+    static DualExportState state;
+    static std::mutex stateMutex;
+    std::lock_guard<std::mutex> stateLock(stateMutex);
+    const auto& cfg=graph.model.config;
+    if(!state.init) {
+        state.init=true;
+        state.dir=cfg.value("jdag_maze_export_dir",std::string());
+        state.remaining=cfg.value("jdag_maze_export_max",Json(0)).get<int>();
+        state.minPins=cfg.value("jdag_maze_export_min_pins",Json(1)).get<int>();
+        state.maxPins=cfg.value("jdag_maze_export_max_pins",Json(1<<30)).get<int>();
+        state.skip=cfg.value("jdag_maze_export_skip",Json(0)).get<int>();
+        state.minL1=cfg.value("jdag_maze_export_min_l1",Json(0)).get<int64_t>();
+        state.minWindow=cfg.value("jdag_maze_export_min_window_nodes",Json(0)).get<int>();
+        state.maxNodes=cfg.value("jdag_maze_export_max_window_nodes",Json(0)).get<int>();
+        state.stage4Only=cfg.value("jdag_maze_export_stage4_only",Json(false)).get<bool>();
+    }
+    if(state.remaining<=0||state.dir.empty()) return false;
+    if(state.stage4Only&&graph.capacityPolicy()!=CapacityPolicy::JDAGFinalStrict) return false;
+    const int pinCount=int(graph.terminals(net).size());
+    if(pinCount<state.minPins||pinCount>state.maxPins) return false;
+    if(nearestL1<state.minL1) return false;
+    if(state.skip>0) {--state.skip;return false;}
+    const int estimatedNodes=estimateWindowNodes(graph,insideLow,insideHigh,bounded);
+    if(state.minWindow>0&&estimatedNodes<state.minWindow) return false;
+    if(state.maxNodes>0&&estimatedNodes>state.maxNodes) return false;
+    MazeSearchTask task;
+    if(!buildDualMazeTask(graph,net,view,sources,targets,lines,cross,allowDieDetour,
+                          bounded,insideLow,insideHigh,lo,hi,treeLow,treeHigh,
+                          excluded,strictStage3,stride,expansionLevel,nearestL1,
+                          bondDistancePrice,task)) return false;
+    if(state.minWindow>0&&task.totalNodes<state.minWindow) return false;
+    if(state.maxNodes>0&&task.totalNodes>state.maxNodes) return false;
+    char name[1024];
+    std::snprintf(name,sizeof(name),"%s/dual_%d_%d.bin",state.dir.c_str(),net,state.counter++);
+    std::string error;
+    if(!saveMazeTask(name,task,&error)) return false;
+    --state.remaining;
+    return true;
+}
+} // namespace
+
+
+namespace {
+// Admissible production lower bound: coarse graph over (die, layer, spatial
+// block).  Coarse wire edges use the minimum base cost of all real wire edges
+// crossing the block boundary; via edges use viaWeight; HBT edges keep every
+// physical cross-die transition as a separate weighted edge.  Capacity,
+// sparse-line masks and dynamic search prices can only increase real costs,
+// so the reverse-Dijkstra distance to the target blocks is a safe lower bound.
+struct OnlineCoarseGraph {
+    int blockSize=16;
+    int layers[2]={0,0}, w[2]={0,0}, h[2]={0,0};
+    int nbx[2]={0,0}, nby[2]={0,0};
+    int offset[2]={0,0};
+    int total=0;
+    double buildSeconds=0.0;
+    std::vector<std::vector<std::pair<int,double>>> adj;
+    int index(int d,int layer,int bx,int by) const {
+        if(d<0||d>1||bx<0||by<0||bx>=nbx[d]||by>=nby[d]||layer<0||layer>=layers[d]) return -1;
+        return offset[d]+(layer*nby[d]+by)*nbx[d]+bx;
+    }
+    int indexOfPoint(GRPoint p) const {
+        if(p.dieIdx<0||p.dieIdx>1) return -1;
+        return index(p.dieIdx,p.layerIdx,p.x/blockSize,p.y/blockSize);
+    }
+};
+
+std::shared_ptr<const OnlineCoarseGraph> getOnlineCoarseGraph(const RoutingGraph& graph,int blockSize) {
+    static std::mutex cacheMutex;
+    static std::map<std::pair<const RoutingGraph*,int>,std::shared_ptr<const OnlineCoarseGraph>> cache;
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    auto key=std::make_pair(&graph,blockSize);
+    auto it=cache.find(key);
+    if(it!=cache.end()) return it->second;
+    auto coarse=std::make_shared<OnlineCoarseGraph>();
+    const auto buildStart=MazeClock::now();
+    coarse->blockSize=std::max(1,blockSize);
+    int total=0;
+    for(int d=0;d<2;++d) {
+        const auto& grid=graph.model.dies[d]->grid;
+        coarse->w[d]=int(grid.getSize(0)); coarse->h[d]=int(grid.getSize(1));
+        coarse->layers[d]=int(grid.getNumLayers());
+        coarse->nbx[d]=coarse->w[d]>0?(coarse->w[d]+coarse->blockSize-1)/coarse->blockSize:0;
+        coarse->nby[d]=coarse->h[d]>0?(coarse->h[d]+coarse->blockSize-1)/coarse->blockSize:0;
+        coarse->offset[d]=total;
+        total+=coarse->layers[d]*coarse->nbx[d]*coarse->nby[d];
+    }
+    coarse->total=total;
+    std::unordered_map<uint64_t,double> edgeMin;
+    edgeMin.reserve(size_t(total)*8+1);
+    auto addEdge=[&](int a,int b,double c) {
+        if(a<0||b<0||a==b||!std::isfinite(c)) return;
+        const int lo=std::min(a,b),hi=std::max(a,b);
+        const uint64_t key=(uint64_t(uint32_t(lo))<<32)|uint32_t(hi);
+        auto at=edgeMin.find(key);
+        if(at==edgeMin.end()) edgeMin.emplace(key,c);
+        else if(c<at->second) at->second=c;
+    };
+    for(int d=0;d<2;++d) {
+        const auto& grid=graph.model.dies[d]->grid;
+        const int W=coarse->w[d],H=coarse->h[d],L=coarse->layers[d];
+        for(int l=1;l<L;++l) {
+            const int dir=grid.getLayerDirection(l);
+            for(int y=0;y<H;++y) for(int x=0;x<W;++x) {
+                int nx=x,ny=y;
+                if(dir==0) ++nx; else ++ny;
+                if(nx>=W||ny>=H) continue;
+                const GRPoint p(d,l,x,y);
+                GRPoint q=p;q[dir]+=1;
+                const double c=graph.baseEdgeCost(Edge(p,q,GREdgeType::WIRE));
+                const int a=coarse->index(d,l,x/coarse->blockSize,y/coarse->blockSize);
+                const int b=coarse->index(d,l,nx/coarse->blockSize,ny/coarse->blockSize);
+                addEdge(a,b,c);
+            }
+        }
+        for(int l=0;l+1<L;++l) {
+            if(!graph.model.dies[d]->design->viaTypes().count({l,l+1})) continue;
+            const double c=graph.viaWeightValue();
+            for(int by=0;by<coarse->nby[d];++by)
+                for(int bx=0;bx<coarse->nbx[d];++bx)
+                    addEdge(coarse->index(d,l,bx,by),coarse->index(d,l+1,bx,by),c);
+        }
+    }
+    for(const auto& item:graph.sites) {
+        for(const auto& e:item.second.transitions) {
+            if(e.type!=GREdgeType::HBT) continue;
+            if(!graph.validPoint(e.a)||!graph.validPoint(e.b)) continue;
+            const int a=coarse->indexOfPoint(e.a);
+            const int b=coarse->indexOfPoint(e.b);
+            addEdge(a,b,graph.hbtWeightValue());
+        }
+    }
+    coarse->adj.resize(static_cast<size_t>(total));
+    for(const auto& item:edgeMin) {
+        const int a=int(item.first>>32), b=int(item.first&0xffffffffu);
+        coarse->adj[size_t(a)].emplace_back(b,item.second);
+        coarse->adj[size_t(b)].emplace_back(a,item.second);
+    }
+    coarse->buildSeconds=std::chrono::duration<double>(MazeClock::now()-buildStart).count();
+    mazeProfile().lbBuildNs.fetch_add(uint64_t(coarse->buildSeconds*1e9),std::memory_order_relaxed);
+    mazeProfile().lbBuilds.fetch_add(1,std::memory_order_relaxed);
+    cache[key]=coarse;
+    return coarse;
+}
+
+int estimateWindowNodes(const RoutingGraph& graph,const int64_t insideLow[2],
+                        const int64_t insideHigh[2],bool bounded) {
+    if(!bounded) return int(std::min<int64_t>(INT_MAX,graph.nodeCount()));
+    int64_t total=0;
+    for(int d=0;d<2;++d) {
+        const auto& grid=graph.model.dies[d]->grid;
+        const auto& tr=graph.model.dies[d]->transform;
+        int localAxisForBondedAxis[2]={0,0};
+        for(int a=0;a<2;++a)
+            if(tr.axes[a]>=0&&tr.axes[a]<2) localAxisForBondedAxis[tr.axes[a]]=a;
+        auto countRange=[&](int localAxis,int fullSize) {
+            int lo=INT_MAX,hi=INT_MIN;
+            const int bondedAxis=localAxisForBondedAxis[localAxis];
+            for(int q=0;q<fullSize;++q) {
+                GRPoint p(d,0,localAxis==0?q:0,localAxis==1?q:0);
+                const XY c=graph.center(p);
+                const int64_t v=c[bondedAxis];
+                if(v>=insideLow[bondedAxis]&&v<=insideHigh[bondedAxis]) {
+                    lo=std::min(lo,q);hi=std::max(hi,q);
+                }
+            }
+            return lo<=hi?hi-lo+1:0;
+        };
+        const int nx=countRange(0,int(grid.getSize(0)));
+        const int ny=countRange(1,int(grid.getSize(1)));
+        total+=int64_t(nx)*ny*int(grid.getNumLayers());
+    }
+    return int(std::min<int64_t>(INT_MAX,total));
+}
+} // namespace
+
 void SparseMaze::setBaseTree(const Route* base) { baseTree=base; }
 bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded,int expansionLevel) const {
+    GrowWallScope wallScope(mazeProfile());
+    const auto& cfg=graph.model.config;
     // Line membership and the connected set are sorted vectors / generation
     // flags rather than node-allocating std::sets.  Only membership is used,
     // so the search result is unchanged.
@@ -482,6 +948,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded,in
             }
         }
     };
+    DualHbtCache dualHbtCache;
     while(true) {
         time.check();
         const auto sectionStart=std::chrono::steady_clock::now();
@@ -651,8 +1118,8 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded,in
             giantScanned=indexPoints.size();
             if(nextPin) targets.insert(targets.end(),nextPin->begin(),nextPin->end());
         }
-        const auto selectEnd=std::chrono::steady_clock::now();
-        mazeSections.select+=elapsed(sectionStart,selectEnd);
+        const auto selectEnd=MazeClock::now();
+        addNs(mazeProfile().selectNs,elapsedNs(sectionStart,selectEnd));
         if(targets.empty()) break;
         // O(1) target membership for the A* pop check.  The target set is
         // fixed for this growth pass; generation stamps avoid clearing.
@@ -692,12 +1159,24 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded,in
             layerBound[from]=std::min(layerBound[from],graph.layerDistance(from,to));
         // 任何边的代价至少是其 bonded L1 位移乘 distancePrice，
         // 包含两侧网格错位导致的 HBT 格中心跳跃。到目标包围盒的距离是一致下界。
+        bool hbtLbActive=false;
+        std::shared_ptr<const OnlineCoarseGraph> onlineCoarse;
+        thread_local std::vector<double> hbtLbDist;
+        int estimatedWindowNodes=0;
         auto remainingXY=[&](GRPoint p,const XY& xy) {
             if(!astarActive) return 0.;
             int64_t distance=0;
             for(int a:{0,1}) distance+=std::max<int64_t>({0,lo[a]-xy[a],xy[a]-hi[a]});
-            return distance*bondDistancePrice+
+            double value=distance*bondDistancePrice+
                    layerBound[p.layerIdx+(p.dieIdx?die0Layers:0)];
+            if(hbtLbActive&&onlineCoarse) {
+                const int ci=onlineCoarse->indexOfPoint(p);
+                if(ci>=0&&ci<int(hbtLbDist.size())) {
+                    const double bound=hbtLbDist[size_t(ci)];
+                    if(std::isfinite(bound)) value=std::max(value,bound);
+                }
+            }
+            return value;
         };
         auto remaining=[&](GRPoint p) { return remainingXY(p,graph.center(p)); };
         int64_t insideLow[2],insideHigh[2];
@@ -720,15 +1199,198 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded,in
                    xy[1]>=insideLow[1] && xy[1]<=insideHigh[1];
         };
         auto inside=[&](GRPoint p) { return insideXY(graph.center(p)); };
+        estimatedWindowNodes=estimateWindowNodes(graph,insideLow,insideHigh,bounded);
+        {
+            static const int tails[8]={1000,5000,20000,50000,200000,500000,1000000,INT_MAX};
+            int bucket=0;
+            while(bucket<7&&estimatedWindowNodes>=tails[bucket]) ++bucket;
+            mazeProfile().windowBuckets[bucket].fetch_add(1,std::memory_order_relaxed);
+            uint64_t cur=mazeProfile().maxWindowNodes.load(std::memory_order_relaxed);
+            while(uint64_t(estimatedWindowNodes)>cur&&
+                  !mazeProfile().maxWindowNodes.compare_exchange_weak(cur,uint64_t(estimatedWindowNodes),
+                      std::memory_order_relaxed)) {}
+        }
         // Debug-only: export this search task (the production result is not
         // changed; the export is off by default and limited by a budget).
-        exportMazeTask(graph,net,view,connected,targets,lo,hi,treeLow,treeHigh,bounded,nearestL1);
-        const auto setupEnd=std::chrono::steady_clock::now();
-        mazeSections.setup+=elapsed(selectEnd,setupEnd);
+        if(graph.model.config.value("jdag_maze_export_v3",false))
+            exportDualMazeTask(graph,net,view,connected,targets,lines,cross,allowDieDetour,
+                               bounded,insideLow,insideHigh,lo.data(),hi.data(),
+                               treeLow.data(),treeHigh.data(),
+                               excluded,strictStage3,stride,expansionLevel,nearestL1,
+                               bondDistancePrice);
+        else
+            exportMazeTask(graph,net,view,connected,targets,lo,hi,treeLow,treeHigh,bounded,nearestL1);
+        const auto setupEnd=MazeClock::now();
+        addNs(mazeProfile().setupNs,elapsedNs(selectEnd,setupEnd));
+        bool reached=false,restart=false;
+        bool skipCpuSearch=false;
+#ifdef HAVE_CUDA_MAZE
+        if(strictStage3&&graph.model.config.value("jdag_maze_gpu_maze",false)&&
+           multiTarget<=1&&!queued) {
+            const int minNodes=std::max(0,cfg.value(
+                "jdag_maze_gpu_min_window_nodes",Json(0)).get<int>());
+            const int maxCalls=cfg.value("jdag_maze_gpu_max_calls",Json(0)).get<int>();
+            const double minRemain=std::max(0.0,cfg.value(
+                "jdag_maze_gpu_min_remaining_seconds",Json(0.05)).get<double>());
+            const bool budgetOk=maxCalls<=0||
+                int(mazeProfile().gpuCalls.load(std::memory_order_relaxed))<maxCalls;
+            if(estimatedWindowNodes>=minNodes&&budgetOk&&
+               !time.expired()&&time.remainingSeconds()>=minRemain) {
+                auto buildStart=MazeClock::now();
+                MazeSearchTask gtask;
+                const bool built=buildDualMazeTask(
+                    graph,net,view,connected,targets,lines,cross,allowDieDetour,
+                    bounded,insideLow,insideHigh,lo.data(),hi.data(),
+                    treeLow.data(),treeHigh.data(),excluded,strictStage3,
+                    stride,expansionLevel,nearestL1,bondDistancePrice,gtask,
+                    &dualHbtCache);
+                addNs(mazeProfile().gpuBuildNs,elapsedNs(buildStart,MazeClock::now()));
+                const bool remainingOk=!time.expired()&&
+                    time.remainingSeconds()>=std::max(0.001,minRemain*0.5);
+                if(built&&gtask.totalNodes>=minNodes&&remainingOk&&
+                   (maxCalls<=0||
+                    int(mazeProfile().gpuCalls.load(std::memory_order_relaxed))<maxCalls)) {
+                    GpuMazeOptions options;
+                    const std::string scanMode=cfg.value(
+                        "jdag_maze_gpu_mode",std::string("local"));
+                    options.useLocalScan=(scanMode!="full");
+                    options.tileSize=std::max(1,cfg.value(
+                        "jdag_maze_gpu_tile",Json(16)).get<int>());
+                    options.maxRounds=std::max(0,cfg.value(
+                        "jdag_maze_gpu_max_rounds",Json(0)).get<int>());
+                    mazeProfile().gpuCalls.fetch_add(1,std::memory_order_relaxed);
+                    const double sliceSeconds=std::max(0.001,cfg.value(
+                        "jdag_maze_gpu_slice_seconds",Json(0.02)).get<double>());
+                    Deadline gpuDeadline(time,sliceSeconds);
+                    const int gpuBatchSize=std::max(1,cfg.value(
+                        "jdag_maze_gpu_batch_size",Json(1)).get<int>());
+                    GpuMazeResult gpuResult = gpuBatchSize>1
+                        ? GpuMazeBatchExecutor::instance().submit(
+                              std::move(gtask),options,&gpuDeadline,gpuBatchSize)
+                        : solveMazeTaskGpu(gtask,options,&gpuDeadline);
+                    auto addGpuSeconds=[&](std::atomic<uint64_t>& slot,double seconds) {
+                        if(seconds>0&&std::isfinite(seconds))
+                            addNs(slot,uint64_t(seconds*1e9));
+                    };
+                    addGpuSeconds(mazeProfile().gpuTransferNs,gpuResult.transferSeconds);
+                    addGpuSeconds(mazeProfile().gpuComputeNs,gpuResult.computeSeconds);
+                    addGpuSeconds(mazeProfile().gpuBacktrackNs,gpuResult.backtrackSeconds);
+                    mazeProfile().gpuRounds.fetch_add(gpuResult.rounds,std::memory_order_relaxed);
+                    if(gpuResult.ok&&gpuResult.converged&&!gpuResult.fallback&&
+                       gpuResult.reachable) {
+                        Edges path;
+                        for(const auto& pe:gpuResult.solve.path) {
+                            const GRPoint pa(pe.a.die,pe.a.layer,pe.a.x,pe.a.y);
+                            const GRPoint pb(pe.b.die,pe.b.layer,pe.b.x,pe.b.y);
+                            path.emplace(pa,pb,GREdgeType(pe.type),pe.site);
+                        }
+                        Edges combined;
+                        if(!cached) {
+                            combined=tree.edges;
+                            combined.insert(path.begin(),path.end());
+                        }
+                        const auto validStart=MazeClock::now();
+                        const bool valid=cached
+                            ?graph.extendPath(net,path,tree.edges,treeDemand,
+                                              chosenSites,view,true)
+                            :graph.available(net,combined,view);
+                        addNs(mazeProfile().validateNs,elapsedNs(validStart,MazeClock::now()));
+                        if(!valid) {
+                            mazeProfile().validateFailures.fetch_add(1,std::memory_order_relaxed);
+                            mazeProfile().retries.fetch_add(1,std::memory_order_relaxed);
+                            Profile::count(Event::MazeRetries);
+                            Profile::retry();
+                            Edges trial=tree.edges;
+                            for(const auto& edge:path) {
+                                trial.insert(edge);
+                                if(!graph.available(net,trial,view)) {
+                                    if(!excluded.insert(edge).second)
+                                        throw std::logic_error("Repeated excluded branch");
+                                    restart=true;
+                                    break;
+                                }
+                            }
+                            if(!restart) throw std::logic_error("Missing conflicting edge");
+                            skipCpuSearch=true;
+                            mazeProfile().gpuSuccess.fetch_add(1,std::memory_order_relaxed);
+                        } else {
+                            const bool needIndexForNext=(pins.size()>2);
+                            std::vector<GRPoint> newPoints;
+                            for(const auto& edge:path) for(auto p:{edge.a,edge.b})
+                                if(addConnected(p)) {
+                                    newPoints.push_back(p);
+                                    if(needIndexForNext) {
+                                        indexVertex(p);
+                                        const auto xy=graph.center(p);
+                                        for(unsigned axis:{0,1}) {
+                                            treeLow[axis]=std::min(treeLow[axis],xy[axis]);
+                                            treeHigh[axis]=std::max(treeHigh[axis],xy[axis]);
+                                        }
+                                    }
+                                }
+                            if(needIndexForNext&&!newPoints.empty()) refreshInsideBounds();
+                            excluded.clear();
+                            if(!cached) tree.edges.swap(combined);
+                            reached=true;
+                            skipCpuSearch=true;
+                            mazeProfile().gpuSuccess.fetch_add(1,std::memory_order_relaxed);
+                        }
+                    } else {
+                        mazeProfile().gpuFallback.fetch_add(1,std::memory_order_relaxed);
+                        if(gpuResult.timeout)
+                            mazeProfile().gpuTimeout.fetch_add(1,std::memory_order_relaxed);
+                        if(gpuResult.outOfMemory)
+                            mazeProfile().gpuOom.fetch_add(1,std::memory_order_relaxed);
+                    }
+                } else {
+                    mazeProfile().gpuFallback.fetch_add(1,std::memory_order_relaxed);
+                }
+            }
+        }
+#endif
+        if(strictStage3&&cfg.value("jdag_maze_hbt_lb",false)) {
+            const int minNodes=std::max(0,cfg.value(
+                "jdag_maze_hbt_lb_min_window_nodes",Json(0)).get<int>());
+            const int maxQueries=cfg.value("jdag_maze_hbt_lb_max_queries",Json(0)).get<int>();
+            const bool queryBudget=maxQueries<=0||
+                int(mazeProfile().lbQueries.load(std::memory_order_relaxed))<maxQueries;
+            if(estimatedWindowNodes>=minNodes&&queryBudget) {
+                const int blockSize=std::max(1,cfg.value(
+                    "jdag_maze_hbt_lb_block",Json(16)).get<int>());
+                onlineCoarse=getOnlineCoarseGraph(graph,blockSize);
+                const auto queryStart=MazeClock::now();
+                const double inf=std::numeric_limits<double>::infinity();
+                hbtLbDist.assign(size_t(onlineCoarse->total),inf);
+                using CoarseItem=std::pair<double,int>;
+                std::priority_queue<CoarseItem,std::vector<CoarseItem>,
+                                    std::greater<CoarseItem>> pq;
+                for(const auto& t:targets) {
+                    const int ci=onlineCoarse->indexOfPoint(t);
+                    if(ci>=0&&hbtLbDist[size_t(ci)]>0.0) {
+                        hbtLbDist[size_t(ci)]=0.0;
+                        pq.emplace(0.0,ci);
+                    }
+                }
+                while(!pq.empty()) {
+                    const auto item=pq.top();pq.pop();
+                    if(item.first!=hbtLbDist[size_t(item.second)]) continue;
+                    for(const auto& edge:onlineCoarse->adj[size_t(item.second)]) {
+                        const double next=item.first+edge.second;
+                        if(next<hbtLbDist[size_t(edge.first)]) {
+                            hbtLbDist[size_t(edge.first)]=next;
+                            pq.emplace(next,edge.first);
+                        }
+                    }
+                }
+                addNs(mazeProfile().lbQueryNs,elapsedNs(queryStart,MazeClock::now()));
+                mazeProfile().lbQueries.fetch_add(1,std::memory_order_relaxed);
+                hbtLbActive=true;
+            }
+        }
         using Item=MazeItem;
         thread_local MazeHeap queue;
         queue.clear();
-        const auto seedStart=std::chrono::steady_clock::now();
+        const auto seedStart=MazeClock::now();
         workspace.next(graph.nodeCount(),denseWorkspace);
         bool lazyPending=lazySeed;
         int64_t seededRadius=lazySeed?nearestL1:0;
@@ -750,15 +1412,15 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded,in
             lazyPending=false;
         };
         if(!lazyPending) seedAll();
-        const auto seedEnd=std::chrono::steady_clock::now();
-        mazeSections.seed+=elapsed(seedStart,seedEnd);
-        mazeSections.seeds+=lazyPending?0:connected.size();
-        ++mazeSections.passes;
+        const auto seedEnd=MazeClock::now();
+        addNs(mazeProfile().seedNs,elapsedNs(seedStart,seedEnd));
+        mazeProfile().seeds.fetch_add(lazyPending?0:connected.size(),std::memory_order_relaxed);
+        mazeProfile().passes.fetch_add(1,std::memory_order_relaxed);
         // Extend the seeded shell up to `radius` around the target box.  Only
         // not-yet-seeded tree vertices are inserted, so every source appears
         // at most once.
         auto seedShell=[&](int64_t radius) {
-            const auto shellStart=std::chrono::steady_clock::now();
+            const auto shellStart=MazeClock::now();
             const double x0=double(lo[0])-double(radius),x1=double(hi[0])+double(radius);
             const double y0=double(lo[1])-double(radius),y1=double(hi[1])+double(radius);
             const boostBox area(boostPoint(x0,y0),boostPoint(x1,y1));
@@ -784,12 +1446,12 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded,in
                 for(auto it=index.qbegin(bgi::intersects(area));it!=index.qend();++it)
                     addSeedPoint(it->second);
             }
-            mazeSections.seed+=elapsed(shellStart,std::chrono::steady_clock::now());
-            mazeSections.seeds+=added;
+            addNs(mazeProfile().seedNs,elapsedNs(shellStart,MazeClock::now()));
+            mazeProfile().seeds.fetch_add(added,std::memory_order_relaxed);
         };
-        bool reached=false,restart=false;
         uint64_t deadlineChecks=0;
         while(true) {
+            if(skipCpuSearch) break;
             // The cooperative deadline is a millisecond-scale budget; polling
             // steady_clock once per 64 pops keeps the overrun below ~64 us on
             // this loop while removing a clock read from every expansion.
@@ -827,11 +1489,15 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded,in
                     combined.insert(path.begin(),path.end());
                 }
                 // 单条边合法不保证整段路径的 Via 金属需求可容纳。
-                const auto validStart=std::chrono::steady_clock::now();
+                const auto validStart=MazeClock::now();
                 const bool valid=cached?graph.extendPath(net,path,tree.edges,treeDemand,chosenSites,view,true):
                                         graph.available(net,combined,view);
-                mazeSections.validate+=elapsed(validStart,std::chrono::steady_clock::now());
+                const auto validEnd=MazeClock::now();
+                addNs(mazeProfile().validateNs,elapsedNs(validStart,validEnd));
                 if(!valid) {
+                    const auto retryStart=MazeClock::now();
+                    mazeProfile().validateFailures.fetch_add(1,std::memory_order_relaxed);
+                    mazeProfile().retries.fetch_add(1,std::memory_order_relaxed);
                     Profile::count(Event::MazeRetries);
                     Profile::retry();
                     Edges trial=tree.edges;
@@ -843,6 +1509,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded,in
                         }
                     }
                     if(!restart) throw std::logic_error("Missing conflicting edge");
+                    addNs(mazeProfile().retryNs,elapsedNs(retryStart,MazeClock::now()));
                     break;
                 }
                 std::vector<GRPoint> newPoints;
@@ -931,7 +1598,7 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded,in
                 queue.push(MazeItem{next+remainingXY(v,vxy),-next,packPoint(v)});
             }
         }
-        mazeSections.search+=elapsed(seedEnd,std::chrono::steady_clock::now());
+        addNs(mazeProfile().searchNs,elapsedNs(seedEnd,MazeClock::now()));
         if(restart) continue;
         if(!reached) {pushFailureBounds(); return false;}
     }
@@ -944,15 +1611,66 @@ bool SparseMaze::grow(Route& tree,int stride,bool allowDieDetour,bool bounded,in
     }
     return true;
 }
+void resetMazeSectionProfile() {
+    auto& p=mazeProfile();
+    auto zero=[](std::atomic<uint64_t>& a){a.store(0,std::memory_order_relaxed);};
+    zero(p.selectNs);zero(p.setupNs);zero(p.seedNs);zero(p.searchNs);
+    zero(p.validateNs);zero(p.retryNs);zero(p.passes);zero(p.seeds);
+    zero(p.growCalls);zero(p.validateFailures);zero(p.retries);
+    zero(p.lbBuildNs);zero(p.lbQueryNs);zero(p.lbQueries);zero(p.lbBuilds);
+    zero(p.gpuBuildNs);zero(p.gpuCalls);zero(p.gpuSuccess);zero(p.gpuFallback);
+    zero(p.gpuTimeout);zero(p.gpuOom);zero(p.gpuTransferNs);zero(p.gpuComputeNs);
+    zero(p.gpuBacktrackNs);zero(p.gpuRounds);
+    for(int i=0;i<8;++i) zero(p.windowBuckets[i]);
+    zero(p.maxWindowNodes);
+    std::lock_guard<std::mutex> lock(p.wallMutex);
+    p.activeWallNs=0;
+    if(p.activeGrow==0) p.activeStart=MazeClock::now();
+}
 Json mazeSectionProfile() {
+    auto& p=mazeProfile();
+    auto sec=[](const std::atomic<uint64_t>& ns){return double(ns.load(std::memory_order_relaxed))*1e-9;};
+    uint64_t activeWallNs=0;
+    int active=0;
+    {
+        std::lock_guard<std::mutex> lock(p.wallMutex);
+        activeWallNs=p.activeWallNs;
+        active=p.activeGrow;
+    }
     Json j;
-    j["select_seconds"]=mazeSections.select;
-    j["setup_seconds"]=mazeSections.setup;
-    j["seed_seconds"]=mazeSections.seed;
-    j["search_seconds"]=mazeSections.search;
-    j["validate_seconds"]=mazeSections.validate;
-    j["passes"]=mazeSections.passes;
-    j["seeds"]=mazeSections.seeds;
+    j["select_seconds"]=sec(p.selectNs);
+    j["setup_seconds"]=sec(p.setupNs);
+    j["seed_seconds"]=sec(p.seedNs);
+    j["search_seconds"]=sec(p.searchNs);
+    j["validate_seconds"]=sec(p.validateNs);
+    j["retry_seconds"]=sec(p.retryNs);
+    j["thread_seconds_sum"]=sec(p.selectNs)+sec(p.setupNs)+sec(p.seedNs)+
+        sec(p.searchNs)+sec(p.validateNs)+sec(p.retryNs);
+    j["active_grow_wall_seconds"]=double(activeWallNs)*1e-9;
+    j["active_grow_threads"]=active;
+    j["passes"]=p.passes.load(std::memory_order_relaxed);
+    j["seeds"]=p.seeds.load(std::memory_order_relaxed);
+    j["grow_calls"]=p.growCalls.load(std::memory_order_relaxed);
+    j["validate_failures"]=p.validateFailures.load(std::memory_order_relaxed);
+    j["retries"]=p.retries.load(std::memory_order_relaxed);
+    j["hbt_lb_build_seconds"]=sec(p.lbBuildNs);
+    j["hbt_lb_query_seconds"]=sec(p.lbQueryNs);
+    j["hbt_lb_queries"]=p.lbQueries.load(std::memory_order_relaxed);
+    j["hbt_lb_builds"]=p.lbBuilds.load(std::memory_order_relaxed);
+    j["gpu_maze_build_seconds"]=sec(p.gpuBuildNs);
+    j["gpu_maze_calls"]=p.gpuCalls.load(std::memory_order_relaxed);
+    j["gpu_maze_success"]=p.gpuSuccess.load(std::memory_order_relaxed);
+    j["gpu_maze_fallback"]=p.gpuFallback.load(std::memory_order_relaxed);
+    j["gpu_maze_timeout"]=p.gpuTimeout.load(std::memory_order_relaxed);
+    j["gpu_maze_oom"]=p.gpuOom.load(std::memory_order_relaxed);
+    j["gpu_maze_transfer_seconds"]=sec(p.gpuTransferNs);
+    j["gpu_maze_compute_seconds"]=sec(p.gpuComputeNs);
+    j["gpu_maze_backtrack_seconds"]=sec(p.gpuBacktrackNs);
+    j["gpu_maze_rounds"]=p.gpuRounds.load(std::memory_order_relaxed);
+    j["window_buckets"]=Json::array();
+    for(int i=0;i<8;++i)
+        j["window_buckets"].push_back(p.windowBuckets[i].load(std::memory_order_relaxed));
+    j["max_window_nodes"]=p.maxWindowNodes.load(std::memory_order_relaxed);
     return j;
 }
 namespace {

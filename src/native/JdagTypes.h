@@ -36,6 +36,12 @@ public:
         return std::max(0., std::chrono::duration<double>(
             std::chrono::steady_clock::now() - end).count());
     }
+    double remainingSeconds() const {
+        if(cancelled && cancelled->load(std::memory_order_relaxed)) return 0.0;
+        const auto now=std::chrono::steady_clock::now();
+        if(now>=end) return 0.0;
+        return std::chrono::duration<double>(end-now).count();
+    }
     // Reproducible experiments can cap cooperative checks as well as wall time.
     void limitChecks(uint64_t count) { workLimit = count; consumed = 0; }
     uint64_t checks() const { return consumed; }
